@@ -46,6 +46,12 @@ output. A typed resource diagnostic preserves the kind of failure rather than
 reporting every case as a memory shortage. A failed destination can already have
 accepted a prefix; see [output preparation](../ops/storage.md#output-preparation).
 
+An Aggregate that cannot write its temporary groups also ends the run under
+either strategy, with exit `4`. A full disk or an unavailable spill directory
+cannot be recovered by skipping the row that triggered the write: those groups
+include earlier rows. The run never reports successful totals after that failure.
+Free space or restore access to the spill directory, then rerun the pipeline.
+
 Malformed JSON/XML input encoding is a data failure, including when discovered
 during schema discovery or envelope pre-scan. Under `fail_fast`, the CLI returns
 exit `4` and machine code `source.data.invalid`. It does not report a compilation
