@@ -363,6 +363,26 @@ fn a_destination_that_will_refuse_every_retry_is_not_retryable() {
 }
 
 #[test]
+fn aggregate_spill_storage_failures_use_infrastructure_exit_code() {
+    use clinker_plan::SpillError;
+
+    for kind in [
+        std::io::ErrorKind::StorageFull,
+        std::io::ErrorKind::PermissionDenied,
+    ] {
+        let error = PipelineError::Spill(SpillError::from_spill_dir_io(
+            std::path::Path::new("spill"),
+            std::io::Error::from(kind),
+        ));
+        assert_eq!(pipeline_error_exit_code(&error), 4);
+        assert_eq!(
+            classify_pipeline_error(&error).code(),
+            "runtime.resource.spill_failed"
+        );
+    }
+}
+
+#[test]
 fn classify_dispatch_mismatch() {
     use clinker_core_types::{FailureCategory, RetryAdvice};
 

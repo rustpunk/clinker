@@ -3446,6 +3446,7 @@ nodes:
         );
     }
 
+    mod aggregate_spill_failure;
     mod aggregation;
     mod combine_consumer_lifecycle;
     mod combine_kernel_dead_letters;
