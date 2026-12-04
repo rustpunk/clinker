@@ -26,7 +26,8 @@ use clinker_plan::config::{NullOrder, SortField, SortOrder};
 
 use super::error::HashAggError;
 use super::spill::{
-    AggMergeEntry, AggSpillEntry, AggSpillFile, AggSpillReader, AggSpillWriter, SpillState,
+    AggMergeEntry, AggSpillEntryRef, AggSpillFile, AggSpillReader, AggSpillWriter, SpillState,
+    SpillStateRef,
 };
 use super::{
     AggregateEvalScope, AggregatorGroupState, BufferedGroupState, CompiledBindingArg, SortRow,
@@ -1368,8 +1369,8 @@ impl HashAggregator {
 
     /// Spill the in-memory groups to disk as postcard, optionally LZ4.
     ///
-    /// 1. Drain `self.groups` (fold-mode) or `self.buffered_groups`
-    ///    (buffer-mode) into a Vec, wrapping each state in `SpillState`.
+    /// 1. Borrow `self.groups` (fold-mode) or `self.buffered_groups`
+    ///    (buffer-mode) until the spill file is committed.
     /// 2. Encode sort keys and sort by memcmp bytes so the k-way merge
     ///    can walk entries in group-key order.
     /// 3. Write each `AggSpillEntry` (sort_key + group_key + state) as a
@@ -1382,21 +1383,19 @@ impl HashAggregator {
     ///    arbitrator's disk-spill accounting; a cap breach returns
     ///    [`HashAggError::SpillCapExceeded`] (E320). Otherwise push the
     ///    `AggSpillFile` onto `self.spill_files`.
-    /// 5. Reset `value_heap_bytes = 0`.
+    /// 5. Clear the committed groups, lineage, and value-heap tally.
     fn spill(&mut self) -> Result<(), HashAggError> {
-        // 1. Drain. Buffer-mode aggregators write `SpillState::Buffered`
-        //    entries, fold-mode write `Folded`. Both modes flow through
-        //    one writer pipeline so the postcard+LZ4 framing and sort-key
-        //    encoding stay shared.
-        let drained: Vec<(Vec<GroupByKey>, SpillState)> = if self.buffer_mode {
+        // Keep the authoritative table intact until every write and the
+        // final flush succeed. These references do not clone group state.
+        let entries: Vec<(_, SpillStateRef<'_>)> = if self.buffer_mode {
             self.buffered_groups
-                .drain()
-                .map(|(k, s)| (k, SpillState::Buffered(s)))
+                .iter()
+                .map(|(k, s)| (k, SpillStateRef::Buffered(s)))
                 .collect()
         } else {
             self.groups
-                .drain()
-                .map(|(k, s)| (k, SpillState::Folded(s)))
+                .iter()
+                .map(|(k, s)| (k, SpillStateRef::Folded(s)))
                 .collect()
         };
 
@@ -1407,10 +1406,10 @@ impl HashAggregator {
 
         let gb_count = self.group_by_indices.len();
         let schema_cols = self.spill_schema.column_count();
-        let mut prepared: Vec<(Vec<u8>, usize)> = Vec::with_capacity(drained.len());
-        for (idx, (key, _state)) in drained.iter().enumerate() {
+        let mut prepared: Vec<(Vec<u8>, usize)> = Vec::with_capacity(entries.len());
+        for (idx, (key, _state)) in entries.iter().enumerate() {
             let mut values: Vec<Value> = Vec::with_capacity(schema_cols);
-            for gk in key {
+            for gk in key.iter() {
                 values.push(gk.to_value());
             }
             // Pad the non-group-by tail (`__acc_state`, `__meta_tracker`) with
@@ -1432,11 +1431,11 @@ impl HashAggregator {
         //    resolved `[storage.spill] compress` decision.
         let mut writer = AggSpillWriter::new(self.spill_dir.as_deref(), self.spill_compress)?;
         for (sort_key, idx) in prepared {
-            let (key, state) = &drained[idx];
-            let entry = AggSpillEntry {
-                sort_key,
-                group_key: key.clone(),
-                state: state.clone(),
+            let (key, state) = &entries[idx];
+            let entry = AggSpillEntryRef {
+                sort_key: &sort_key,
+                group_key: key,
+                state,
             };
             writer.write_entry(&entry)?;
         }
@@ -1460,6 +1459,9 @@ impl HashAggregator {
             });
         }
         self.spill_files.push(spill_file);
+        drop(entries);
+        self.groups.drain().for_each(drop);
+        self.buffered_groups.drain().for_each(drop);
 
         // 5. All per-group value heap bytes are now off-process.
         self.reset_value_heap_bytes();
@@ -3320,6 +3322,86 @@ mod spill_trigger_tests {
                 );
             }
             other => panic!("expected OversizedRow, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn failed_spill_write_preserves_groups_and_allows_retry() {
+        for compress in [false, true] {
+            for buffered in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let mut agg = build_test_aggregator_relaxed(
+                    &[("k", Type::String), ("v", Type::Int)],
+                    &["k"],
+                    if buffered {
+                        "emit k = k\nemit n = min(v)"
+                    } else {
+                        "emit k = k\nemit n = count(*)"
+                    },
+                    10_000_000,
+                    Some(dir.path().to_path_buf()),
+                    true,
+                );
+                agg.spill_compress = compress;
+                let input = make_schema(&["k", "v"]);
+                let stable = StableEvalContext::test_default();
+                let file: Arc<str> = Arc::from("t.csv");
+                for i in 0..32u64 {
+                    let r = make_record(
+                        &input,
+                        vec![
+                            Value::String(format!("k{}", i % 8).into()),
+                            Value::Integer(i as i64),
+                        ],
+                    );
+                    agg.add_record(&r, i, &ctx_for(&stable, &file, i)).unwrap();
+                }
+                let snapshot = |agg: &HashAggregator| {
+                    let mut entries: Vec<Vec<u8>> = if buffered {
+                        agg.buffered_groups
+                            .iter()
+                            .map(|entry| postcard::to_stdvec(&entry).unwrap())
+                            .collect()
+                    } else {
+                        agg.groups
+                            .iter()
+                            .map(|entry| postcard::to_stdvec(&entry).unwrap())
+                            .collect()
+                    };
+                    entries.sort();
+                    entries
+                };
+                let before = snapshot(&agg);
+                assert_eq!(before.len(), 8);
+                let heap_before = agg.value_heap_bytes();
+                let lineage_before = agg.lineage.clone();
+                let fault = super::super::fail_next_spill_write_for_test(dir.path().to_path_buf());
+                agg.spill()
+                    .expect_err("injected write failure must be returned");
+                assert!(fault.fired());
+                assert_eq!(
+                    snapshot(&agg),
+                    before,
+                    "a failed write must retain every accepted group"
+                );
+                assert_eq!(agg.value_heap_bytes(), heap_before);
+                assert_eq!(agg.lineage, lineage_before);
+                assert!(agg.spill_files().is_empty());
+                agg.spill()
+                    .expect("the one-shot failure permits a subsequent successful spill");
+                assert!(agg.groups.is_empty() && agg.buffered_groups.is_empty());
+                let mut out = Vec::new();
+                agg.finalize(&ctx_for(&stable, &file, 0), &mut out).unwrap();
+                assert_eq!(out.len(), 8);
+                for (row, _) in out {
+                    let key = row.values()[0].to_string();
+                    let i: i64 = key.trim_start_matches('k').parse().unwrap();
+                    assert_eq!(
+                        row.values()[1],
+                        Value::Integer(if buffered { i } else { 4 })
+                    );
+                }
+            }
         }
     }
 
