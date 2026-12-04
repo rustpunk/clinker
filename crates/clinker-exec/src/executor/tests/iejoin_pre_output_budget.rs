@@ -50,9 +50,9 @@ const SPILL_FRAC: f64 = 0.80;
 
 /// Arbitrator configured at [`ROOMY_LIMIT`] and held to `limit` bytes of ledger
 /// capacity, with `NoOpPolicy` so no victim is ever paused or asked to spill —
-/// the block-band path spills on its own byte threshold. `peak_rss` is left
-/// unseeded; the real reading would only matter on the output poll, which
-/// these fixtures keep under its 10K cadence.
+/// the block-band path spills on its own byte threshold. Ignore process memory
+/// so sibling tests cannot make the output handoff spill: these fixtures test
+/// the run's charged capacity, including batches below the 10K output poll.
 fn no_op_arbitrator(limit: u64) -> Arc<crate::pipeline::memory::MemoryArbitrator> {
     let arb = Arc::new(crate::pipeline::memory::MemoryArbitrator::with_policy(
         ROOMY_LIMIT,
@@ -61,6 +61,7 @@ fn no_op_arbitrator(limit: u64) -> Arc<crate::pipeline::memory::MemoryArbitrator
         Box::new(crate::pipeline::memory::NoOpPolicy),
     ));
     arb.set_test_capacity(limit);
+    arb.read_no_process_memory();
     arb
 }
 
