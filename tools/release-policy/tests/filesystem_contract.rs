@@ -48,7 +48,7 @@ jobs:
         run: cargo run --quiet --manifest-path tools/release-policy/Cargo.toml --locked --offline -- filesystem teardown --profile "${{ matrix.profile }}" --evidence "${EVIDENCE_PATH}"
       - name: Upload profile evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: filesystem-${{ matrix.profile }}-evidence
           path: ${{ runner.temp }}/filesystem-${{ matrix.profile }}*
@@ -143,7 +143,7 @@ fn self_test_rejects_invalid_runner_topology_or_missing_direct_teardown() {
         (
             "missing-upload",
             base.replace(
-                "      - name: Upload profile evidence\n        if: always()\n        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a\n        with:\n          name: filesystem-${{ matrix.profile }}-evidence\n          path: ${{ runner.temp }}/filesystem-${{ matrix.profile }}*\n          if-no-files-found: error\n          retention-days: 14\n",
+                "      - name: Upload profile evidence\n        if: always()\n        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9\n        with:\n          name: filesystem-${{ matrix.profile }}-evidence\n          path: ${{ runner.temp }}/filesystem-${{ matrix.profile }}*\n          if-no-files-found: error\n          retention-days: 14\n",
                 "",
             ),
         ),
