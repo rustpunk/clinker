@@ -2969,7 +2969,7 @@ fn validate_workflow(workflow: &Value) -> Result<(), GateError> {
         let Some(step) = step.as_object() else {
             return Err(policy("filesystem matrix step must be an object"));
         };
-        let upload_action = "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a";
+        let upload_action = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9";
         if step
             .get("uses")
             .and_then(Value::as_str)
