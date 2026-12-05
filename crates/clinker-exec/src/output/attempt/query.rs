@@ -24,6 +24,7 @@ use super::PurgeSelector;
 use super::QueryBudget;
 use super::containment_kind;
 use super::read_manifest_bytes_from_anchor;
+use super::reconcile::AdmissionLocks;
 use super::reconcile::cleanup_eligible;
 use super::reconcile::continuation_binding;
 use super::reconcile::inspect_owned_attempt;
@@ -31,6 +32,7 @@ use super::reconcile::is_budget_debt;
 use super::reconcile::manifest_cleanup_debt;
 use super::reconcile::owned_root_identifier;
 use super::reconcile::purge_selector_name;
+use super::reconcile::try_lock_admission_namespace;
 use super::reconcile::validate_continuation;
 use super::validate_execution_id;
 use crate::output::containment::AnchoredDirectory;
@@ -492,7 +494,32 @@ impl AttemptQuery {
         observed_unix_ms: u64,
         continuation: Option<&AttemptContinuation>,
         shutdown: &ShutdownToken,
+        elapsed_ms: F,
+    ) -> Result<PurgeReport, AttemptError>
+    where
+        F: FnMut() -> u64,
+    {
+        self.execute_with_elapsed_inner(
+            request,
+            observed_unix_ms,
+            continuation,
+            shutdown,
+            elapsed_ms,
+            None,
+        )
+    }
+
+    // Admission already holds every root lock, in canonical order. Its purge
+    // must share that transaction instead of attempting to lock a root twice.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn execute_with_elapsed_inner<F>(
+        &self,
+        request: &PurgeRequest,
+        observed_unix_ms: u64,
+        continuation: Option<&AttemptContinuation>,
+        shutdown: &ShutdownToken,
         mut elapsed_ms: F,
+        admission_locks: Option<&AdmissionLocks>,
     ) -> Result<PurgeReport, AttemptError>
     where
         F: FnMut() -> u64,
@@ -514,6 +541,7 @@ impl AttemptQuery {
                     shutdown,
                     &mut elapsed_ms,
                     AttemptQueryBounds::default(),
+                    admission_locks,
                 )
             }
             PurgeSelector::Expired => {
@@ -562,6 +590,7 @@ impl AttemptQuery {
                         shutdown,
                         &mut elapsed_ms,
                         report.bounds,
+                        admission_locks,
                     )?;
                     report.removed_artifact_count = report
                         .removed_artifact_count
@@ -607,6 +636,7 @@ impl AttemptQuery {
         shutdown: &ShutdownToken,
         elapsed_ms: &mut F,
         initial_bounds: AttemptQueryBounds,
+        admission_locks: Option<&AdmissionLocks>,
     ) -> Result<PurgeReport, AttemptError>
     where
         F: FnMut() -> u64,
@@ -648,6 +678,34 @@ impl AttemptQuery {
             report.kept_execution_ids.clear();
             report.bounds = budget.bounds();
             return Ok(report);
+        };
+
+        let _root_lock = if admission_locks.is_some() {
+            None
+        } else {
+            match try_lock_admission_namespace(&attempt_root.namespace) {
+                Ok(Some(lock)) => Some(lock),
+                result => {
+                    if cursor.as_deref() == Some(OWNER_METADATA_CURSOR) {
+                        report.disposition = PurgeDisposition::Partial;
+                        report.continuation = Some(self.continuation(
+                            &request.root_identifier,
+                            &selector_name,
+                            Some(OWNER_METADATA_CURSOR.to_owned()),
+                        ));
+                    }
+                    report.cleanup_debt.push(CleanupDebt::new(
+                        CleanupDebtKind::Operational,
+                        if result.is_ok() {
+                            "owned root inventory is being changed by another operation"
+                        } else {
+                            "owned root inventory lock could not be opened"
+                        },
+                    ));
+                    report.bounds = budget.bounds();
+                    return Ok(report);
+                }
+            }
         };
 
         if cursor.as_deref() == Some(OWNER_METADATA_CURSOR) {
@@ -1230,7 +1288,7 @@ impl AttemptQuery {
             ))
     }
 
-    fn continuation(
+    pub(super) fn continuation(
         &self,
         root_identifier: &str,
         selector: &str,

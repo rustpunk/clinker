@@ -146,6 +146,13 @@ destination copies both count while both exist; an uninspectable size fails
 admission instead of being treated as zero. Count and byte inventory, expiry
 cleanup, the limit check, and attempt-root creation are serialized across the
 same root set, so concurrent runs cannot both consume the final retained slot.
+Manifest replacements, publication renames, and removal of owned files and
+metadata use that same boundary. Admission therefore observes a complete
+ownership state instead of an intermediate publication or cleanup step.
+Pipeline writers remain concurrent: ordinary artifact writes and the
+local-to-destination copy do not hold admission locks. A live attempt still
+counts toward both retained limits, including physical bytes beyond its
+reservation; malformed or uninspectable ownership still fails admission.
 Before releasing that serialization boundary, Clinker records the admitted
 estimate in every owned attempt root. A later process charges at least one
 copy of that reservation for the execution until exact artifact sizes replace

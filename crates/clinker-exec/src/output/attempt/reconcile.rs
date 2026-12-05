@@ -35,11 +35,13 @@ use fs4::FileExt;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::Path;
+use std::time::Instant;
 
 pub(super) fn enforce_retained_attempt_admission(
     policy: &ResolvedPublicationPolicy,
     roots: Vec<ValidatedPath>,
     observed_unix_ms: u64,
+    admission_locks: &AdmissionLocks,
 ) -> Result<(), AttemptError> {
     let query = AttemptQuery::for_admission(policy, roots.clone())?;
     let mut retained_by_execution = BTreeMap::new();
@@ -58,11 +60,14 @@ pub(super) fn enforce_retained_attempt_admission(
             let mut continuation = None;
             let mut seen = std::collections::BTreeSet::new();
             loop {
-                let report = query.execute(
+                let started = Instant::now();
+                let report = query.execute_with_elapsed_inner(
                     &request,
                     observed_unix_ms,
                     continuation.as_ref(),
                     &ShutdownToken::detached(),
+                    || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    Some(admission_locks),
                 )?;
                 if matches!(
                     report.disposition(),
@@ -131,7 +136,7 @@ pub(super) fn enforce_retained_attempt_admission(
 
 #[derive(Debug)]
 pub(super) struct AdmissionLocks {
-    _files: Vec<File>,
+    pub(super) _files: Vec<File>,
 }
 
 pub(super) fn lock_admission_roots(
@@ -153,24 +158,46 @@ pub(super) fn lock_admission_roots(
             }
             Err(error) => return Err(error.into()),
         };
-        let file = match namespace.create_file(ADMISSION_LOCK_LEAF) {
-            Ok(file) => file,
-            Err(error) if containment_kind(&error) == Some(std::io::ErrorKind::AlreadyExists) => {
-                namespace.open_file(ADMISSION_LOCK_LEAF)?
-            }
-            Err(error) => return Err(error.into()),
-        };
-        FileExt::lock(&file).map_err(|source| AttemptError::Io {
-            operation: "lock retained-attempt admission root",
-            path: root
-                .as_path()
-                .join(ATTEMPT_NAMESPACE_LEAF)
-                .join(ADMISSION_LOCK_LEAF),
-            source,
-        })?;
-        files.push(file);
+        files.push(lock_admission_namespace(&namespace)?);
     }
     Ok(AdmissionLocks { _files: files })
+}
+
+fn open_admission_lock(namespace: &AnchoredDirectory) -> Result<File, AttemptError> {
+    Ok(match namespace.create_file(ADMISSION_LOCK_LEAF) {
+        Ok(file) => file,
+        Err(error) if containment_kind(&error) == Some(std::io::ErrorKind::AlreadyExists) => {
+            namespace.open_file(ADMISSION_LOCK_LEAF)?
+        }
+        Err(error) => return Err(error.into()),
+    })
+}
+
+pub(super) fn lock_admission_namespace(
+    namespace: &AnchoredDirectory,
+) -> Result<File, AttemptError> {
+    let file = open_admission_lock(namespace)?;
+    FileExt::lock(&file).map_err(|source| AttemptError::Io {
+        operation: "lock retained-attempt admission root",
+        path: namespace.path().join(ADMISSION_LOCK_LEAF),
+        source,
+    })?;
+    Ok(file)
+}
+
+pub(super) fn try_lock_admission_namespace(
+    namespace: &AnchoredDirectory,
+) -> Result<Option<File>, AttemptError> {
+    let file = open_admission_lock(namespace)?;
+    match FileExt::try_lock(&file) {
+        Ok(()) => Ok(Some(file)),
+        Err(fs4::TryLockError::WouldBlock) => Ok(None),
+        Err(error) => Err(AttemptError::Io {
+            operation: "lock retained-attempt inventory for cleanup",
+            path: namespace.path().join(ADMISSION_LOCK_LEAF),
+            source: error.into(),
+        }),
+    }
 }
 
 fn collect_retained_inventory(

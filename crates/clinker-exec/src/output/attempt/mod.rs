@@ -1993,6 +1993,9 @@ fn validate_bounded_text(
 }
 
 #[cfg(test)]
+mod admission_tests;
+
+#[cfg(test)]
 mod destination_root_key_tests {
     use super::destination_root_key;
 

@@ -34,10 +34,13 @@ use super::destination_root_key;
 use super::digest_file;
 use super::persist_manifest_in_root;
 use super::read_manifest_from_anchor;
+use super::reconcile::AdmissionLocks;
 use super::reconcile::enforce_retained_attempt_admission;
 use super::reconcile::legacy_inspection;
+use super::reconcile::lock_admission_namespace;
 use super::reconcile::lock_admission_roots;
 use super::reconcile::owned_root_identifier;
+use super::reconcile::try_lock_admission_namespace;
 use super::validate_execution_id;
 use crate::output::containment::ContainedEntryKind;
 use crate::output::containment::OutputContainment;
@@ -102,7 +105,7 @@ pub struct AttemptPublication {
     artifacts: Vec<ArtifactRuntime>,
     policy: Option<ResolvedPublicationPolicy>,
     terminal: bool,
-    fault: Option<AttemptFault>,
+    pub(super) fault: Option<AttemptFault>,
     test_hook: Option<Box<dyn FnOnce(AttemptTestEvent) + Send>>,
     #[cfg(target_os = "linux")]
     qualification_stage_control: Option<QualificationStageControl>,
@@ -344,6 +347,8 @@ impl AttemptPublication {
         created_unix_ms: u64,
         eligible_after_unix_ms: u64,
     ) -> Result<Self, AttemptError> {
+        validate_execution_id(execution_id)?;
+        let _admission_locks = lock_admission_roots(std::slice::from_ref(&destination_root))?;
         Self::create_with_owner_profile(
             destination_root,
             DestinationProfile::Local,
@@ -609,6 +614,7 @@ impl AttemptPublication {
             &policy,
             admission_roots.clone(),
             admission_observed_unix_ms,
+            &admission_locks,
         )?;
         let owner_profile = match policy.mode() {
             PublicationMode::Direct => policy.destination_profile(),
@@ -832,6 +838,7 @@ impl AttemptPublication {
             } else {
                 publication_leaf.as_str()
             };
+            drop(file);
             let _ = self.remove_artifact_in_root(source_key, source_leaf);
             return Err(error.into());
         }
@@ -895,7 +902,12 @@ impl AttemptPublication {
             .map_err(AttemptError::from)
     }
 
-    fn remove_artifact_in_root(&self, root_key: &str, leaf: &str) -> Result<(), AttemptError> {
+    pub(super) fn remove_artifact_in_root(
+        &self,
+        root_key: &str,
+        leaf: &str,
+    ) -> Result<(), AttemptError> {
+        let _admission_locks = self.lock_inventory()?;
         if root_key == self.owner_root_key {
             return self
                 .attempt_root
@@ -998,6 +1010,7 @@ impl AttemptPublication {
             reservation,
             source.clone(),
         ) {
+            drop(file);
             let _ = self.remove_artifact_in_root(&self.owner_root_key, &artifact_id);
             return Err(error.into());
         }
@@ -1014,6 +1027,13 @@ impl AttemptPublication {
         Ok((artifact_id, file))
     }
 
+    /// Synchronize one closed writer and mark its artifact ready.
+    ///
+    /// Callers must drop the corresponding [`AttemptArtifactWriter`] before
+    /// invoking this method. In `local_then_publish` mode, removing the local
+    /// spool copy uses delete-on-close semantics on Windows; an open writer
+    /// handle leaves the entry visible in a delete-pending state that cannot be
+    /// reopened during retained-inventory reconciliation.
     pub fn mark_ready(&mut self, artifact_id: &str) -> Result<(), AttemptError> {
         if self.fault == Some(AttemptFault::Write) {
             return Err(AttemptError::Injected("artifact write"));
@@ -1156,6 +1176,7 @@ impl AttemptPublication {
             }
             digest_file(&mut local_file, local_path)?
         };
+        drop(local_file);
         let mut next = self.manifest.clone();
         let entry = next
             .artifacts
@@ -1192,7 +1213,12 @@ impl AttemptPublication {
             next.state = AttemptState::Ready;
             next.admitted_bytes = 0;
         }
-        self.persist_replacement(next, self.fault == Some(AttemptFault::ManifestReplace))?;
+        let admission_locks = self.lock_inventory()?;
+        self.persist_replacement_locked(
+            next,
+            self.fault == Some(AttemptFault::ManifestReplace),
+            &admission_locks,
+        )?;
 
         if copied_from_local {
             let owner = self
@@ -1215,16 +1241,17 @@ impl AttemptPublication {
                 "attempt is not eligible for publication",
             ));
         }
+        let admission_locks = self.lock_inventory()?;
         if !shutdown.try_begin_publication() {
             let mut abandoned = self.manifest.clone();
             abandoned.state = AttemptState::Abandoned;
-            self.persist_replacement(abandoned, false)?;
+            self.persist_replacement_locked(abandoned, false, &admission_locks)?;
             self.terminal = true;
             return Ok(None);
         }
         let mut publishing = self.manifest.clone();
         publishing.state = AttemptState::Publishing;
-        self.persist_replacement(publishing, false)?;
+        self.persist_replacement_locked(publishing, false, &admission_locks)?;
         let mode = self.publication_mode();
         let artifact_ids = self
             .artifacts
@@ -1242,7 +1269,7 @@ impl AttemptPublication {
                     std::io::Error::other("publication intent referenced an unknown artifact")
                 })?;
                 artifact.state = ArtifactState::Promoting;
-                self.persist_replacement(intent, false)
+                self.persist_replacement_locked(intent, false, &admission_locks)
                     .map_err(|error| std::io::Error::other(error.to_string()))?;
                 if fault == Some(AttemptFault::PromotionInterrupted)
                     || (matches!(
@@ -1302,7 +1329,7 @@ impl AttemptPublication {
                         None => {}
                     }
                 }
-                self.persist_replacement(incomplete, false)?;
+                self.persist_replacement_locked(incomplete, false, &admission_locks)?;
                 self.terminal = true;
                 return Err(error.into());
             }
@@ -1333,11 +1360,13 @@ impl AttemptPublication {
                 }
             }
         }
-        self.persist_replacement(
+        self.persist_replacement_locked(
             finished,
             fault == Some(AttemptFault::DirectorySyncThenManifestReplace),
+            &admission_locks,
         )?;
         self.terminal = true;
+        drop(admission_locks);
         if outcome.is_complete() {
             for artifact_id in artifact_ids {
                 self.await_qualification_release(
@@ -1460,6 +1489,11 @@ impl AttemptPublication {
                 execution_id,
                 CleanupDisposition::AlreadyAbsent,
             ));
+        };
+
+        let _admission_lock = match try_lock_admission_namespace(&attempt_root.namespace) {
+            Ok(Some(lock)) => lock,
+            _ => return Ok(kept()),
         };
 
         let lock = match attempt_root.directory.open_file("live.lock") {
@@ -1617,6 +1651,16 @@ impl AttemptPublication {
         manifest: AttemptManifest,
         inject_replace_failure: bool,
     ) -> Result<(), AttemptError> {
+        let admission_locks = self.lock_inventory()?;
+        self.persist_replacement_locked(manifest, inject_replace_failure, &admission_locks)
+    }
+
+    fn persist_replacement_locked(
+        &mut self,
+        manifest: AttemptManifest,
+        inject_replace_failure: bool,
+        _admission_locks: &AdmissionLocks,
+    ) -> Result<(), AttemptError> {
         manifest.validate(None)?;
         let old = std::mem::replace(&mut self.manifest, manifest);
         if let Err(error) = self.persist_manifest(inject_replace_failure) {
@@ -1645,6 +1689,7 @@ impl AttemptPublication {
     }
 
     fn remove_completed_attempt(&mut self) -> Result<(), AttemptError> {
+        let _admission_locks = self.lock_inventory()?;
         let additional_roots = std::mem::take(&mut self.additional_roots);
         for (_, mut additional) in additional_roots {
             additional.root.directory.remove_file("manifest.json")?;
@@ -1662,6 +1707,8 @@ impl AttemptPublication {
             .as_ref()
             .ok_or(AttemptError::InvalidTransition("attempt root was removed"))?;
         attempt_root.directory.remove_file("manifest.json")?;
+        #[cfg(test)]
+        super::admission_tests::during_completed_metadata_removal();
         attempt_root.directory.sync()?;
         attempt_root.directory.remove_file("live.lock")?;
         attempt_root.directory.sync()?;
@@ -1674,5 +1721,25 @@ impl AttemptPublication {
             .take()
             .ok_or(AttemptError::InvalidTransition("attempt root was removed"))?;
         attempt_root.remove_empty()
+    }
+
+    // Use the same canonical order as admission, but retain the already-open
+    // namespace capabilities. Only ownership transitions take these locks;
+    // pipeline writes and local-to-destination copying remain concurrent.
+    fn lock_inventory(&self) -> Result<AdmissionLocks, AttemptError> {
+        let owner = self
+            .attempt_root
+            .as_ref()
+            .ok_or(AttemptError::InvalidTransition("attempt root was removed"))?;
+        let mut roots = BTreeMap::new();
+        roots.insert(&self.owner_root_key, &owner.namespace);
+        for (key, additional) in &self.additional_roots {
+            roots.insert(key, &additional.root.namespace);
+        }
+        let files = roots
+            .into_values()
+            .map(lock_admission_namespace)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(AdmissionLocks { _files: files })
     }
 }
