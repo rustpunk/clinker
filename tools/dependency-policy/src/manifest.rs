@@ -114,7 +114,7 @@ const LINEAGE_METADATA_DEPENDENCIES: [ExpectedMetadataDependency; 7] = [
 /// what its own failure reports as `found`.
 const LOCK_PACKAGE_COUNT: usize = 318;
 pub const LOCK_PACKAGE_DIGEST: &str =
-    "5e1d03c444012e1d53688f0ebdcd9004f779a0912db04ce4a10b192eaeb1c1c1";
+    "3d313aedb0c44d79f7204452e8d4421811f0371616150bc2242f2f533c3ae6c3";
 
 #[derive(Clone, Copy)]
 struct ExpectedMetadataDependency {
