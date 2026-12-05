@@ -1925,7 +1925,32 @@ impl AttemptQuery {
         observed_unix_ms: u64,
         continuation: Option<&AttemptContinuation>,
         shutdown: &ShutdownToken,
+        elapsed_ms: F,
+    ) -> Result<PurgeReport, AttemptError>
+    where
+        F: FnMut() -> u64,
+    {
+        self.execute_with_elapsed_inner(
+            request,
+            observed_unix_ms,
+            continuation,
+            shutdown,
+            elapsed_ms,
+            None,
+        )
+    }
+
+    // Admission already holds every root lock, in canonical order. Its purge
+    // must share that transaction instead of attempting to lock a root twice.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_with_elapsed_inner<F>(
+        &self,
+        request: &PurgeRequest,
+        observed_unix_ms: u64,
+        continuation: Option<&AttemptContinuation>,
+        shutdown: &ShutdownToken,
         mut elapsed_ms: F,
+        admission_locks: Option<&AdmissionLocks>,
     ) -> Result<PurgeReport, AttemptError>
     where
         F: FnMut() -> u64,
@@ -1947,6 +1972,7 @@ impl AttemptQuery {
                     shutdown,
                     &mut elapsed_ms,
                     AttemptQueryBounds::default(),
+                    admission_locks,
                 )
             }
             PurgeSelector::Expired => {
@@ -1995,6 +2021,7 @@ impl AttemptQuery {
                         shutdown,
                         &mut elapsed_ms,
                         report.bounds,
+                        admission_locks,
                     )?;
                     report.removed_artifact_count = report
                         .removed_artifact_count
@@ -2040,6 +2067,7 @@ impl AttemptQuery {
         shutdown: &ShutdownToken,
         elapsed_ms: &mut F,
         initial_bounds: AttemptQueryBounds,
+        admission_locks: Option<&AdmissionLocks>,
     ) -> Result<PurgeReport, AttemptError>
     where
         F: FnMut() -> u64,
@@ -2081,6 +2109,26 @@ impl AttemptQuery {
             report.kept_execution_ids.clear();
             report.bounds = budget.bounds();
             return Ok(report);
+        };
+
+        let _root_lock = if admission_locks.is_some() {
+            None
+        } else {
+            match try_lock_admission_namespace(&attempt_root.namespace) {
+                Ok(Some(lock)) => Some(lock),
+                result => {
+                    report.cleanup_debt.push(CleanupDebt::new(
+                        CleanupDebtKind::Operational,
+                        if result.is_ok() {
+                            "owned root inventory is being changed by another operation"
+                        } else {
+                            "owned root inventory lock could not be opened"
+                        },
+                    ));
+                    report.bounds = budget.bounds();
+                    return Ok(report);
+                }
+            }
         };
 
         if cursor.as_deref() == Some(OWNER_METADATA_CURSOR) {
@@ -2861,6 +2909,7 @@ fn enforce_retained_attempt_admission(
     policy: &ResolvedPublicationPolicy,
     roots: Vec<ValidatedPath>,
     observed_unix_ms: u64,
+    admission_locks: &AdmissionLocks,
 ) -> Result<(), AttemptError> {
     let query = AttemptQuery::for_admission(policy, roots.clone())?;
     let mut retained_by_execution = BTreeMap::new();
@@ -2879,11 +2928,14 @@ fn enforce_retained_attempt_admission(
             let mut continuation = None;
             let mut seen = std::collections::BTreeSet::new();
             loop {
-                let report = query.execute(
+                let started = Instant::now();
+                let report = query.execute_with_elapsed_inner(
                     &request,
                     observed_unix_ms,
                     continuation.as_ref(),
                     &ShutdownToken::detached(),
+                    || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    Some(admission_locks),
                 )?;
                 if matches!(
                     report.disposition(),
@@ -2972,24 +3024,44 @@ fn lock_admission_roots(roots: &[ValidatedPath]) -> Result<AdmissionLocks, Attem
             }
             Err(error) => return Err(error.into()),
         };
-        let file = match namespace.create_file(ADMISSION_LOCK_LEAF) {
-            Ok(file) => file,
-            Err(error) if containment_kind(&error) == Some(std::io::ErrorKind::AlreadyExists) => {
-                namespace.open_file(ADMISSION_LOCK_LEAF)?
-            }
-            Err(error) => return Err(error.into()),
-        };
-        FileExt::lock(&file).map_err(|source| AttemptError::Io {
-            operation: "lock retained-attempt admission root",
-            path: root
-                .as_path()
-                .join(ATTEMPT_NAMESPACE_LEAF)
-                .join(ADMISSION_LOCK_LEAF),
-            source,
-        })?;
-        files.push(file);
+        files.push(lock_admission_namespace(&namespace)?);
     }
     Ok(AdmissionLocks { _files: files })
+}
+
+fn open_admission_lock(namespace: &AnchoredDirectory) -> Result<File, AttemptError> {
+    Ok(match namespace.create_file(ADMISSION_LOCK_LEAF) {
+        Ok(file) => file,
+        Err(error) if containment_kind(&error) == Some(std::io::ErrorKind::AlreadyExists) => {
+            namespace.open_file(ADMISSION_LOCK_LEAF)?
+        }
+        Err(error) => return Err(error.into()),
+    })
+}
+
+fn lock_admission_namespace(namespace: &AnchoredDirectory) -> Result<File, AttemptError> {
+    let file = open_admission_lock(namespace)?;
+    FileExt::lock(&file).map_err(|source| AttemptError::Io {
+        operation: "lock retained-attempt admission root",
+        path: namespace.path().join(ADMISSION_LOCK_LEAF),
+        source,
+    })?;
+    Ok(file)
+}
+
+fn try_lock_admission_namespace(
+    namespace: &AnchoredDirectory,
+) -> Result<Option<File>, AttemptError> {
+    let file = open_admission_lock(namespace)?;
+    match FileExt::try_lock(&file) {
+        Ok(()) => Ok(Some(file)),
+        Err(fs4::TryLockError::WouldBlock) => Ok(None),
+        Err(error) => Err(AttemptError::Io {
+            operation: "lock retained-attempt inventory for cleanup",
+            path: namespace.path().join(ADMISSION_LOCK_LEAF),
+            source: error.into(),
+        }),
+    }
 }
 
 fn collect_retained_inventory(
@@ -4008,6 +4080,8 @@ impl AttemptPublication {
         created_unix_ms: u64,
         eligible_after_unix_ms: u64,
     ) -> Result<Self, AttemptError> {
+        validate_execution_id(execution_id)?;
+        let _admission_locks = lock_admission_roots(std::slice::from_ref(&destination_root))?;
         Self::create_with_owner_profile(
             destination_root,
             DestinationProfile::Local,
@@ -4273,6 +4347,7 @@ impl AttemptPublication {
             &policy,
             admission_roots.clone(),
             admission_observed_unix_ms,
+            &admission_locks,
         )?;
         let owner_profile = match policy.mode() {
             PublicationMode::Direct => policy.destination_profile(),
@@ -4560,6 +4635,7 @@ impl AttemptPublication {
     }
 
     fn remove_artifact_in_root(&self, root_key: &str, leaf: &str) -> Result<(), AttemptError> {
+        let _admission_locks = self.lock_inventory()?;
         if root_key == self.owner_root_key {
             return self
                 .attempt_root
@@ -4856,7 +4932,12 @@ impl AttemptPublication {
             next.state = AttemptState::Ready;
             next.admitted_bytes = 0;
         }
-        self.persist_replacement(next, self.fault == Some(AttemptFault::ManifestReplace))?;
+        let admission_locks = self.lock_inventory()?;
+        self.persist_replacement_locked(
+            next,
+            self.fault == Some(AttemptFault::ManifestReplace),
+            &admission_locks,
+        )?;
 
         if copied_from_local {
             let owner = self
@@ -4879,16 +4960,17 @@ impl AttemptPublication {
                 "attempt is not eligible for publication",
             ));
         }
+        let admission_locks = self.lock_inventory()?;
         if !shutdown.try_begin_publication() {
             let mut abandoned = self.manifest.clone();
             abandoned.state = AttemptState::Abandoned;
-            self.persist_replacement(abandoned, false)?;
+            self.persist_replacement_locked(abandoned, false, &admission_locks)?;
             self.terminal = true;
             return Ok(None);
         }
         let mut publishing = self.manifest.clone();
         publishing.state = AttemptState::Publishing;
-        self.persist_replacement(publishing, false)?;
+        self.persist_replacement_locked(publishing, false, &admission_locks)?;
         let mode = self.publication_mode();
         let artifact_ids = self
             .artifacts
@@ -4906,7 +4988,7 @@ impl AttemptPublication {
                     std::io::Error::other("publication intent referenced an unknown artifact")
                 })?;
                 artifact.state = ArtifactState::Promoting;
-                self.persist_replacement(intent, false)
+                self.persist_replacement_locked(intent, false, &admission_locks)
                     .map_err(|error| std::io::Error::other(error.to_string()))?;
                 if fault == Some(AttemptFault::PromotionInterrupted)
                     || (matches!(
@@ -4966,7 +5048,7 @@ impl AttemptPublication {
                         None => {}
                     }
                 }
-                self.persist_replacement(incomplete, false)?;
+                self.persist_replacement_locked(incomplete, false, &admission_locks)?;
                 self.terminal = true;
                 return Err(error.into());
             }
@@ -4997,11 +5079,13 @@ impl AttemptPublication {
                 }
             }
         }
-        self.persist_replacement(
+        self.persist_replacement_locked(
             finished,
             fault == Some(AttemptFault::DirectorySyncThenManifestReplace),
+            &admission_locks,
         )?;
         self.terminal = true;
+        drop(admission_locks);
         if outcome.is_complete() {
             for artifact_id in artifact_ids {
                 self.await_qualification_release(
@@ -5124,6 +5208,11 @@ impl AttemptPublication {
                 execution_id,
                 CleanupDisposition::AlreadyAbsent,
             ));
+        };
+
+        let _admission_lock = match try_lock_admission_namespace(&attempt_root.namespace) {
+            Ok(Some(lock)) => lock,
+            _ => return Ok(kept()),
         };
 
         let lock = match attempt_root.directory.open_file("live.lock") {
@@ -5281,6 +5370,16 @@ impl AttemptPublication {
         manifest: AttemptManifest,
         inject_replace_failure: bool,
     ) -> Result<(), AttemptError> {
+        let admission_locks = self.lock_inventory()?;
+        self.persist_replacement_locked(manifest, inject_replace_failure, &admission_locks)
+    }
+
+    fn persist_replacement_locked(
+        &mut self,
+        manifest: AttemptManifest,
+        inject_replace_failure: bool,
+        _admission_locks: &AdmissionLocks,
+    ) -> Result<(), AttemptError> {
         manifest.validate(None)?;
         let old = std::mem::replace(&mut self.manifest, manifest);
         if let Err(error) = self.persist_manifest(inject_replace_failure) {
@@ -5309,6 +5408,7 @@ impl AttemptPublication {
     }
 
     fn remove_completed_attempt(&mut self) -> Result<(), AttemptError> {
+        let _admission_locks = self.lock_inventory()?;
         let additional_roots = std::mem::take(&mut self.additional_roots);
         for (_, mut additional) in additional_roots {
             additional.root.directory.remove_file("manifest.json")?;
@@ -5326,6 +5426,8 @@ impl AttemptPublication {
             .as_ref()
             .ok_or(AttemptError::InvalidTransition("attempt root was removed"))?;
         attempt_root.directory.remove_file("manifest.json")?;
+        #[cfg(test)]
+        admission_tests::during_completed_metadata_removal();
         attempt_root.directory.sync()?;
         attempt_root.directory.remove_file("live.lock")?;
         attempt_root.directory.sync()?;
@@ -5338,6 +5440,26 @@ impl AttemptPublication {
             .take()
             .ok_or(AttemptError::InvalidTransition("attempt root was removed"))?;
         attempt_root.remove_empty()
+    }
+
+    // Use the same canonical order as admission, but retain the already-open
+    // namespace capabilities. Only ownership transitions take these locks;
+    // pipeline writes and local-to-destination copying remain concurrent.
+    fn lock_inventory(&self) -> Result<AdmissionLocks, AttemptError> {
+        let owner = self
+            .attempt_root
+            .as_ref()
+            .ok_or(AttemptError::InvalidTransition("attempt root was removed"))?;
+        let mut roots = BTreeMap::new();
+        roots.insert(&self.owner_root_key, &owner.namespace);
+        for (key, additional) in &self.additional_roots {
+            roots.insert(key, &additional.root.namespace);
+        }
+        let files = roots
+            .into_values()
+            .map(lock_admission_namespace)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(AdmissionLocks { _files: files })
     }
 }
 
@@ -5619,6 +5741,9 @@ fn validate_bounded_text(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod admission_tests;
 
 #[cfg(test)]
 mod destination_root_key_tests {
