@@ -63,19 +63,16 @@ pub enum HashAggError {
         row: u64,
         message: String,
     },
-    /// A spill write, read, or decode raised a genuine byte-stream
-    /// fault (a short read, an `ENOSPC`, a postcard/LZ4 decode error).
-    /// Distinct from [`HashAggError::SpillDir`]: this is a fault on the
-    /// bytes, not on the directory hosting them.
+    /// An aggregate spill encoding, decoding, or state invariant failed.
+    /// Classified write I/O failures use [`HashAggError::SpillDir`], preserving
+    /// disk-full and unavailable-directory diagnostics.
     #[error("spill failed: {0}")]
     Spill(String),
-    /// The spill root directory became unusable mid-run while creating a
-    /// spill file (removed, unmounted, remounted read-only, permissions
-    /// revoked) after the run validated it at startup. Carries the
-    /// classified [`SpillError::DirUnavailable`] so the executor surfaces
-    /// the same directory-level diagnostic that the node-buffer and sort
-    /// spill paths emit, rather than folding a directory fault into a
-    /// generic internal error.
+    /// A spill I/O failure, classified against its directory. This includes
+    /// disk-full writes and finalization failures, and a spill root that
+    /// became unusable after startup validation. Carries the same classified
+    /// [`SpillError`] as node-buffer and sort spills, instead of folding a
+    /// storage failure into a generic internal error.
     #[error("{0}")]
     SpillDir(SpillError),
     /// An accumulator's `finalize()` failed (e.g. `SumOverflow`). `binding`
@@ -155,6 +152,21 @@ pub enum HashAggError {
 }
 
 impl HashAggError {
+    /// Only errors attributable to the current input record may continue.
+    /// Storage failures and invalid engine/order state abort both ingest paths.
+    pub(crate) fn is_record_error(&self) -> bool {
+        match self {
+            Self::EvalFailed(_) | Self::GroupKey { .. } | Self::OversizedRow { .. } => true,
+            Self::Spill(_)
+            | Self::SpillDir(_)
+            | Self::Accumulator { .. }
+            | Self::Residual(_)
+            | Self::SortOrderViolation { .. }
+            | Self::MergeSortOrderViolation { .. }
+            | Self::SpillCapExceeded { .. } => false,
+        }
+    }
+
     /// This error of the Aggregate `node` as the run's error. An oversized
     /// buffered row is the E310 refusal of the bytes that one row needed for
     /// the Aggregate's group state, reported from `budget`'s ledger: no spill

@@ -1790,17 +1790,8 @@ fn run_streaming_aggregate_ingest(
                     let stream = tables.entry_or_make(record.doc_ctx().id(), &factory)?;
                     match stream.add_record(&record, rn, &eval_ctx, &mut out_rows) {
                         Ok(()) => effects.cursor_advances.push((source_name_arc, rn)),
-                        // A spill-cap breach hard-aborts under every strategy —
-                        // resource exhaustion never routes to the DLQ, matching
-                        // the materialized `handle_aggregate_add_error` arm.
-                        Err(e)
-                            if matches!(
-                                e,
-                                crate::aggregation::HashAggError::SpillCapExceeded { .. }
-                            ) =>
-                        {
-                            return Err(e.into());
-                        }
+                        // Only the current record's data errors can continue.
+                        Err(e) if !e.is_record_error() => return Err(e.into()),
                         Err(e) => match strategy {
                             // An `OversizedRow` becomes the E310 naming this
                             // Aggregate, as in the materialized arm.
@@ -2462,7 +2453,7 @@ fn add_to_window(
 /// Shared per-record `add_record` error handler for every materialized
 /// ingest arm — the strict per-document path, the relaxed-CK path, and
 /// the tumbling/hopping/session windowed arms. `FailFast` surfaces the
-/// error; `Continue` routes the failing record to the DLQ.
+/// error; `Continue` routes only record-data errors to the DLQ.
 fn handle_aggregate_add_error(
     ctx: &mut ExecutorContext<'_>,
     name: &str,
@@ -2470,11 +2461,9 @@ fn handle_aggregate_add_error(
     row_num: crate::executor::stream_event::SourceRowId,
     e: crate::aggregation::HashAggError,
 ) -> Result<(), PipelineError> {
-    // A spill-cap breach is resource exhaustion, not a per-record data fault:
-    // writing more spill files cannot recover, so it aborts the run under
-    // every error strategy and never routes to the DLQ — matching the
-    // reshape and cull spill-cap paths.
-    if matches!(e, crate::aggregation::HashAggError::SpillCapExceeded { .. }) {
+    // A failed spill can involve every previously accepted group. It cannot
+    // be recovered by dead-lettering the input record that triggered it.
+    if !e.is_record_error() {
         return Err(e.into());
     }
     match ctx.config.error_handling.strategy {

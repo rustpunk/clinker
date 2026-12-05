@@ -62,14 +62,12 @@ impl AggSpillSink {
     /// Finalize the stream and recover the temp file. For LZ4 this flushes
     /// the frame's buffered tail; for the uncompressed sink it flushes the
     /// `BufWriter`.
-    fn into_temp_file(self) -> Result<tempfile::NamedTempFile, HashAggError> {
+    fn into_temp_file(self) -> std::io::Result<tempfile::NamedTempFile> {
         let buf_writer = match self {
             AggSpillSink::Uncompressed(w) => w,
-            AggSpillSink::Lz4(e) => e.finish().map_err(|e| HashAggError::Spill(e.to_string()))?,
+            AggSpillSink::Lz4(e) => e.finish().map_err(std::io::Error::from)?,
         };
-        buf_writer
-            .into_inner()
-            .map_err(|e| HashAggError::Spill(e.into_error().to_string()))
+        buf_writer.into_inner().map_err(|e| e.into_error())
     }
 }
 
@@ -140,6 +138,21 @@ pub(super) struct AggSpillEntry {
     pub(super) state: SpillState,
 }
 
+/// Borrowed serialization preserves the owned entry's postcard field and
+/// variant order without cloning the resident table during a spill.
+#[derive(Serialize)]
+pub(super) enum SpillStateRef<'a> {
+    Folded(&'a AggregatorGroupState),
+    Buffered(&'a BufferedGroupState),
+}
+
+#[derive(Serialize)]
+pub(super) struct AggSpillEntryRef<'a> {
+    pub(super) sort_key: &'a [u8],
+    pub(super) group_key: &'a [GroupByKey],
+    pub(super) state: &'a SpillStateRef<'a>,
+}
+
 /// Binary aggregation spill writer. Writes `AggSpillEntry` records as
 /// length-prefixed postcard payloads into a temp file — raw or inside an
 /// LZ4 frame per the resolved `compress` decision, recorded in the leading
@@ -149,6 +162,7 @@ pub(super) struct AggSpillEntry {
 /// at construction time.
 pub(super) struct AggSpillWriter {
     sink: AggSpillSink,
+    spill_dir: std::path::PathBuf,
 }
 
 impl AggSpillWriter {
@@ -168,24 +182,15 @@ impl AggSpillWriter {
         // read-only). Classify it through the shared `from_spill_dir_io`
         // helper so the aggregate path surfaces the same `DirUnavailable`
         // diagnostic the node-buffer and sort spill paths do, rather than
-        // folding a directory fault into a generic spill-failed string. With
-        // no configured dir (OS temp), a create failure is environment-level
-        // and stays a generic spill error.
-        let temp_file = match spill_dir {
-            Some(dir) => {
-                // Test-only seam: when a test has armed the mid-run spill-root
-                // fault for this root, this removes the live spill directory
-                // right before the open below, so the open fails with `NotFound`
-                // and classifies as `DirUnavailable`. Compiled out of release
-                // builds; an unarmed seam is a no-op.
-                #[cfg(test)]
-                crate::executor::spill_purge::maybe_invalidate_spill_root_for_test(dir);
-                tempfile::NamedTempFile::new_in(dir)
-                    .map_err(|e| HashAggError::SpillDir(SpillError::from_spill_dir_io(dir, e)))?
-            }
-            None => {
-                tempfile::NamedTempFile::new().map_err(|e| HashAggError::Spill(e.to_string()))?
-            }
+        // folding a directory fault into a generic spill-failed string. The
+        // OS temp directory uses the same classification when unconfigured.
+        let spill_dir = spill_dir.map_or_else(std::env::temp_dir, std::path::Path::to_path_buf);
+        let temp_file = {
+            let dir = spill_dir.as_path();
+            #[cfg(test)]
+            crate::executor::spill_purge::maybe_invalidate_spill_root_for_test(dir);
+            tempfile::NamedTempFile::new_in(dir)
+                .map_err(|e| HashAggError::SpillDir(SpillError::from_spill_dir_io(dir, e)))?
         };
         let mut buf_writer = std::io::BufWriter::new(temp_file);
         // The format tag is the very first on-disk byte and sits ahead of the
@@ -198,25 +203,29 @@ impl AggSpillWriter {
         };
         buf_writer
             .write_all(&[tag])
-            .map_err(|e| HashAggError::Spill(e.to_string()))?;
+            .map_err(|e| HashAggError::SpillDir(SpillError::from_spill_dir_io(&spill_dir, e)))?;
         let sink = if compress {
             AggSpillSink::Lz4(lz4_flex::frame::FrameEncoder::new(buf_writer))
         } else {
             AggSpillSink::Uncompressed(buf_writer)
         };
-        Ok(Self { sink })
+        Ok(Self { sink, spill_dir })
     }
 
-    pub(super) fn write_entry(&mut self, entry: &AggSpillEntry) -> Result<(), HashAggError> {
+    pub(super) fn write_entry(&mut self, entry: &impl Serialize) -> Result<(), HashAggError> {
+        #[cfg(test)]
+        fault_injection::maybe_fail_write(&self.spill_dir).map_err(|e| {
+            HashAggError::SpillDir(SpillError::from_spill_dir_io(&self.spill_dir, e))
+        })?;
         let bytes = postcard::to_stdvec(entry).map_err(|e| HashAggError::Spill(e.to_string()))?;
         let len = u32::try_from(bytes.len())
             .map_err(|_| HashAggError::Spill("spill entry exceeds 4 GiB".to_string()))?;
-        self.sink
-            .write_all(&len.to_le_bytes())
-            .map_err(|e| HashAggError::Spill(e.to_string()))?;
-        self.sink
-            .write_all(&bytes)
-            .map_err(|e| HashAggError::Spill(e.to_string()))?;
+        self.sink.write_all(&len.to_le_bytes()).map_err(|e| {
+            HashAggError::SpillDir(SpillError::from_spill_dir_io(&self.spill_dir, e))
+        })?;
+        self.sink.write_all(&bytes).map_err(|e| {
+            HashAggError::SpillDir(SpillError::from_spill_dir_io(&self.spill_dir, e))
+        })?;
         Ok(())
     }
 
@@ -227,9 +236,13 @@ impl AggSpillWriter {
     /// accounting in [`super::HashAggregator::spill`] charges against the
     /// arbitrator, mirroring the reshape/cull spill paths.
     pub(super) fn finish(self) -> Result<(AggSpillFile, u64), HashAggError> {
-        let temp_file = self.sink.into_temp_file()?;
+        let temp_file = self.sink.into_temp_file().map_err(|e| {
+            HashAggError::SpillDir(SpillError::from_spill_dir_io(&self.spill_dir, e))
+        })?;
         let path = temp_file.into_temp_path();
-        let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let bytes = std::fs::metadata(&path)
+            .map_err(|e| HashAggError::SpillDir(SpillError::from_spill_dir_io(&self.spill_dir, e)))?
+            .len();
         Ok((AggSpillFile { path }, bytes))
     }
 }
@@ -449,5 +462,51 @@ mod tests {
             rendered.contains("became unavailable mid-run"),
             "{rendered}"
         );
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fault_injection {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, LazyLock, Mutex};
+
+    struct Fault {
+        root: PathBuf,
+        fired: AtomicBool,
+    }
+    static FAULTS: LazyLock<Mutex<Vec<Arc<Fault>>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+    pub(crate) struct SpillWriteFailureGuard(Arc<Fault>);
+    impl SpillWriteFailureGuard {
+        pub(crate) fn fired(&self) -> bool {
+            self.0.fired.load(Ordering::SeqCst)
+        }
+    }
+    impl Drop for SpillWriteFailureGuard {
+        fn drop(&mut self) {
+            FAULTS
+                .lock()
+                .unwrap()
+                .retain(|fault| !Arc::ptr_eq(fault, &self.0));
+        }
+    }
+
+    pub(crate) fn fail_next_spill_write_for_test(root: PathBuf) -> SpillWriteFailureGuard {
+        let fault = Arc::new(Fault {
+            root,
+            fired: AtomicBool::new(false),
+        });
+        FAULTS.lock().unwrap().push(fault.clone());
+        SpillWriteFailureGuard(fault)
+    }
+
+    pub(super) fn maybe_fail_write(dir: &Path) -> std::io::Result<()> {
+        for fault in FAULTS.lock().unwrap().iter() {
+            if dir.starts_with(&fault.root) && !fault.fired.swap(true, Ordering::SeqCst) {
+                return Err(std::io::Error::from(std::io::ErrorKind::StorageFull));
+            }
+        }
+        Ok(())
     }
 }

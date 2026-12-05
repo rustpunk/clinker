@@ -40,6 +40,8 @@ pub use error::{AggregateEvalError, HashAggError};
 pub use hash::{
     AccumulatorFactory, AggregateConsumer, AggregatorConfig, GroupTable, HashAggregator,
 };
+#[cfg(test)]
+pub(crate) use spill::fault_injection::fail_next_spill_write_for_test;
 pub use spill::{AggSpillFile, SpillState};
 
 pub(crate) use hash::{empty_global_fold_row, finalize_group_inner, group_by_sort_fields};

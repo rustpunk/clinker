@@ -86,6 +86,22 @@ unresolved debt remains visible at run teardown. Cleanup still runs when the
 run is cancelled. The [memory contract](memory-arbitration.md#prepared-output-telemetry)
 documents the fixed lifecycle counters and their limits.
 
+## Aggregate spill failures
+
+A hash Aggregate borrows its resident group keys and states while sorting and
+writing a spill run. It clears the table, its value-heap tally and its flat
+lineage only after the writer finishes and the committed file passes disk-cap
+accounting. A failed open, write or final flush retains the accepted groups;
+the unfinished temporary file is removed by its owner. Both folded and buffered
+group states follow this ordering, with raw and LZ4 spill encoding.
+
+The materialized walk and streaming Aggregate worker share one exhaustive
+classification of add-record errors. Only expression failures, invalid group
+keys and oversized input rows may be dead-lettered under `continue`. Storage,
+ordering and engine-state failures abort the run. Spill I/O retains its storage
+classification, including disk-full errors from the LZ4 final flush, so the CLI
+returns exit `4` rather than reporting successful incomplete aggregates.
+
 ## How a file is staged
 
 When `storage.staging` is enabled and a source path matches a configured pattern, the source is copied to a local volume before the pipeline reads it. Each matched source maps to a **stable, content-addressed** set of files directly under the staging `dir`, deterministic across runs of the same source:
