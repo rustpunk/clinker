@@ -2677,6 +2677,125 @@ fn body_binds_grow_linearly_with_nesting_depth() {
     );
 }
 
+/// Every caller narrows `v` again, so each nullable contract needs a
+/// separate check. The leaf's overwrite warns in every enclosing body.
+fn warning_bearing_nullable_chain(depth: usize) -> Vec<(String, String)> {
+    (1..=depth)
+        .map(|level| {
+            let file = if level == 1 {
+                "compositions/c.comp.yaml".to_string()
+            } else {
+                format!("compositions/l{level}.comp.yaml")
+            };
+            let body = if level == depth {
+                r#"  - type: transform
+    name: last
+    input: inp
+    config:
+      cxl: |
+        emit wt = 1
+"#
+                .to_string()
+            } else {
+                format!(
+                    r#"  - type: transform
+    name: norm
+    input: inp
+    config:
+      cxl: |
+        emit v = v ?? 0
+  - type: composition
+    name: last
+    input: norm
+    use: ./l{}.comp.yaml
+    inputs:
+      inp: norm
+"#,
+                    level + 1
+                )
+            };
+            (
+                file,
+                comp_declaring(&["{ name: v, type: { nullable: int } }"], &body),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn warning_bearing_contract_checks_do_not_branch_exponentially() {
+    let counts: Vec<_> = [4, 6, 8]
+        .into_iter()
+        .map(|depth| {
+            let files = warning_bearing_nullable_chain(depth);
+            let refs: Vec<_> = files
+                .iter()
+                .map(|(path, contents)| (path.as_str(), contents.as_str()))
+                .collect();
+            (depth, body_binds_in(PIPELINE, &refs))
+        })
+        .collect();
+    // Producing each ancestor's artifacts still visits its descendants;
+    // successful checks must not multiply those visits into two branches.
+    eprintln!("warning-bearing chain body binds (depth, count): {counts:?}");
+    assert!(
+        counts
+            .iter()
+            .all(|(depth, binds)| *binds <= (depth * depth) as u32),
+        "warning-bearing bodies stay within a quadratic bind budget: {counts:?}"
+    );
+}
+
+#[test]
+fn warning_bearing_contract_checks_preserve_warnings_at_every_call() {
+    let depth = 4;
+    let files = warning_bearing_nullable_chain(depth);
+    let refs: Vec<_> = files
+        .iter()
+        .map(|(path, contents)| (path.as_str(), contents.as_str()))
+        .collect();
+    let diags = bind_in(&pipeline_calling_twice("", "src"), &refs);
+    assert_eq!(diags.len(), 2 * depth, "{:#?}", describe(&diags));
+    assert!(
+        diags.iter().all(|d| d.code == "W101"),
+        "{:#?}",
+        describe(&diags)
+    );
+    for call in ["call", "again"] {
+        assert_eq!(
+            diags
+                .iter()
+                .filter(|d| d.message.starts_with(&format!("composition {call:?} ")))
+                .count(),
+            1,
+            "each top-level call reports its own warning: {:#?}",
+            describe(&diags)
+        );
+    }
+    assert_eq!(
+        diags
+            .iter()
+            .filter(|d| d.message.starts_with("composition \"last\" "))
+            .count(),
+        2 * (depth - 1),
+        "each nested call still warns at both top-level calls: {:#?}",
+        describe(&diags)
+    );
+    // Nested warnings retain their body locations; the two outer warnings
+    // point to their distinct call sites. Both keep their verified help.
+    let first = &diags[..depth];
+    let second = &diags[depth..];
+    for (a, b) in first.iter().zip(second) {
+        if a.message == b.message {
+            assert_eq!(a.primary.span, b.primary.span);
+        } else {
+            assert_ne!(a.primary.span, b.primary.span);
+        }
+        assert_eq!(a.primary.label, b.primary.label);
+        assert_eq!(a.help, b.help);
+    }
+}
+
 #[test]
 fn a_check_that_passed_for_one_call_stands_for_a_call_fed_the_same_columns_from_another_source() {
     // Both Sources declare the same columns with the same types; the check

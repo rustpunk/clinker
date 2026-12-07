@@ -401,8 +401,11 @@ pub(crate) struct BindContext<'a> {
     pub resource_catalog: &'a WorkspaceCatalog,
     /// Every composition body check against its ports' declared types that
     /// has already passed in this bind, so a later call with the same
-    /// inputs does not run it again (see [`ContractCheck`]).
-    pub passed_contract_checks: Vec<ContractCheck>,
+    /// inputs can reuse it when its warnings are not needed.
+    pub passed_contract_checks: Vec<PassedContractCheck>,
+    /// Provided-type passes discard warnings, but still check errors for
+    /// E000. Their nested calls may reuse successful warning-bearing checks.
+    pub warnings_discarded: bool,
     /// The body nodes the composition being bound names as its outputs;
     /// empty at the top level.
     pub body_outputs: HashSet<String>,
@@ -488,6 +491,7 @@ pub fn bind_schema(
         scoped_vars,
         resource_catalog: &resource_catalog,
         passed_contract_checks: Vec::new(),
+        warnings_discarded: false,
         body_outputs: HashSet::new(),
         body_ports: Vec::new(),
         verifying: false,
@@ -4092,6 +4096,7 @@ fn trial_call(
     rows.remove(params.node_name);
     multiple.remove(params.node_name);
     let was_verifying = std::mem::replace(&mut bind_ctx.verifying, true);
+    let warnings_discarded = std::mem::replace(&mut bind_ctx.warnings_discarded, false);
     let checks = bind_ctx.passed_contract_checks.len();
     let mut tried = Vec::new();
     bind_call(
@@ -4103,6 +4108,7 @@ fn trial_call(
         &mut multiple,
     );
     bind_ctx.passed_contract_checks.truncate(checks);
+    bind_ctx.warnings_discarded = warnings_discarded;
     bind_ctx.verifying = was_verifying;
     tried
 }
@@ -7342,6 +7348,7 @@ fn trial_scope(
         multiple.remove(name);
     }
     let was_verifying = std::mem::replace(&mut bind_ctx.verifying, true);
+    let warnings_discarded = std::mem::replace(&mut bind_ctx.warnings_discarded, false);
     let checks = bind_ctx.passed_contract_checks.len();
     let mut tried = Vec::new();
     bind_schema_inner(
@@ -7354,6 +7361,7 @@ fn trial_scope(
         &mut multiple,
     );
     bind_ctx.passed_contract_checks.truncate(checks);
+    bind_ctx.warnings_discarded = warnings_discarded;
     bind_ctx.verifying = was_verifying;
     tried
 }
@@ -7402,8 +7410,9 @@ struct BodyBind<'a> {
 /// sees, where the body sits in the `use:` chain, and which of the names
 /// its nodes read from outside the body belong to an enclosing scope. The
 /// call's name only words the check's diagnostics, so a check that raised
-/// none stands for every call with the same inputs; one that raised any is
-/// run again at each call, so each call's diagnostics name that call.
+/// none stands for every call with the same inputs. A successful check that
+/// may warn is reused only where warnings are discarded; visible checks run
+/// again so their diagnostics name and point to the current call.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ContractCheck {
     body_file: PathBuf,
@@ -7418,6 +7427,13 @@ pub(crate) struct ContractCheck {
     /// Each name a body node reads that is neither a body node nor an input
     /// port, and whether an enclosing scope has a node of that name.
     outside_inputs: Vec<(String, bool)>,
+}
+
+/// A successful check and whether it established the absence of warnings.
+/// Entries stay immutable so diagnostic trials can roll back by truncating.
+pub(crate) struct PassedContractCheck {
+    inputs: ContractCheck,
+    silent: bool,
 }
 
 /// What a body's check reads of a port's seed row: its tail, which decides
@@ -7562,10 +7578,9 @@ impl ContractCheck {
 /// passes the provided-type bind too; a failure there is reported as an
 /// internal error (E000) rather than dropped.
 ///
-/// A check that passed with no diagnostics is not run again for a later
-/// call with the same [`ContractCheck`] inputs: its outcome is the same, and
-/// a passing check has nothing to report. A check that raised anything runs
-/// at every call, so every call reports its own diagnostics.
+/// Successful checks with the same [`ContractCheck`] inputs are reused in
+/// provided-type passes, which discard warnings. Visible passes reuse only
+/// checks proven silent, so every call still reports its own diagnostics.
 fn bind_body(
     bind: &BodyBind<'_>,
     diags: &mut Vec<Diagnostic>,
@@ -7575,11 +7590,23 @@ fn bind_body(
     body_declared_multiple_by_name: &mut HashMap<String, BTreeSet<String>>,
 ) {
     let check = ContractCheck::of(bind, bind_ctx, body_declared_multiple_by_name);
-    let record_passed = |bind_ctx: &mut BindContext<'_>, check: Option<ContractCheck>| {
+    let record_passed = |bind_ctx: &mut BindContext<'_>,
+                         check: Option<ContractCheck>,
+                         diagnostics: &[Diagnostic]| {
         if let Some(check) = check
-            && !bind_ctx.passed_contract_checks.contains(&check)
+            && !diagnostics.iter().any(|d| d.severity == Severity::Error)
+            && !bind_ctx
+                .passed_contract_checks
+                .iter()
+                .any(|passed| passed.inputs == check)
         {
-            bind_ctx.passed_contract_checks.push(check);
+            // A discarded-warning pass may have skipped nested warnings;
+            // an empty diagnostic vector there cannot prove silence.
+            let silent = !bind_ctx.warnings_discarded && diagnostics.is_empty();
+            bind_ctx.passed_contract_checks.push(PassedContractCheck {
+                inputs: check,
+                silent,
+            });
         }
     };
     if bind.contract_seeds == bind.port_seeds {
@@ -7594,14 +7621,15 @@ fn bind_body(
             body_schema_by_name,
             body_declared_multiple_by_name,
         );
-        if diags.len() == checked_from {
-            record_passed(bind_ctx, check);
-        }
+        record_passed(bind_ctx, check, &diags[checked_from..]);
         return;
     }
-    let passed_before = check
-        .as_ref()
-        .is_some_and(|check| bind_ctx.passed_contract_checks.contains(check));
+    let passed_before = check.as_ref().is_some_and(|check| {
+        bind_ctx
+            .passed_contract_checks
+            .iter()
+            .any(|passed| passed.inputs == *check && (passed.silent || bind_ctx.warnings_discarded))
+    });
     let contract_failed = !passed_before && {
         let mut scratch = artifacts.scratch();
         let mut contract_rows = body_schema_by_name.clone();
@@ -7621,15 +7649,14 @@ fn bind_body(
             &mut contract_multiple,
         );
         artifacts.body_binds += scratch.body_binds;
-        if diags.len() == checked_from {
-            record_passed(bind_ctx, check);
-        }
+        record_passed(bind_ctx, check, &diags[checked_from..]);
         diags[checked_from..]
             .iter()
             .any(|d| d.severity == Severity::Error)
     };
     let mut produced: Vec<Diagnostic> = Vec::new();
     artifacts.body_binds += 1;
+    let warnings_discarded = std::mem::replace(&mut bind_ctx.warnings_discarded, true);
     bind_schema_inner(
         bind.nodes,
         bind.node_ids,
@@ -7639,6 +7666,7 @@ fn bind_body(
         body_schema_by_name,
         body_declared_multiple_by_name,
     );
+    bind_ctx.warnings_discarded = warnings_discarded;
     if let Some(internal) =
         unchecked_instantiation_error(bind.call, contract_failed, &produced, bind.span)
     {

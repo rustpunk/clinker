@@ -53,6 +53,11 @@ not say the port was the reason: `E203` for an expression, `E200` for a
 composition writes a column with the name of a caller column its port does
 not declare, not for every column a composition adds.
 
+Warnings no longer make nested nullable-port compositions repeat their
+contract checks exponentially. Successful checks are reused when producing
+the call's artifacts; each call still reports its own warnings with its own
+source locations.
+
 **Breaking:** a column a port declares `any` is now seen by the composition's
 nodes with the type the call provides. Before, it was untyped inside the
 composition, so a node that used it in a way that type does not support
