@@ -229,3 +229,98 @@ fn empty_memory_limit_flag_is_treated_as_unset() {
         );
     }
 }
+
+#[test]
+fn explain_reports_memory_limit_value_and_source() {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    std::fs::write(tmp.path().join("in.csv"), "amount\n1\n").expect("write input csv");
+
+    let threads_only_yaml = r#"pipeline:
+  name: explain_threads_only
+  concurrency:
+    threads: 8
+nodes:
+  - type: source
+    name: src
+    config:
+      name: src
+      type: csv
+      path: in.csv
+      schema:
+        - { name: amount, type: int }
+  - type: sink
+    name: out
+    input: src
+    config:
+      name: out
+      type: csv
+      path: out.csv
+"#;
+    std::fs::write(tmp.path().join("threads_only.yaml"), threads_only_yaml)
+        .expect("write threads_only.yaml");
+
+    let default_out = Command::new(clinker_bin())
+        .args(["run", "threads_only.yaml", "--explain"])
+        .current_dir(tmp.path())
+        .output()
+        .expect("spawn clinker --explain");
+    let default_stdout = String::from_utf8_lossy(&default_out.stdout);
+    assert!(
+        default_out.status.success(),
+        "--explain must succeed; stderr:\n{}",
+        String::from_utf8_lossy(&default_out.stderr)
+    );
+    assert!(
+        default_stdout.contains("Memory limit: 512M (536870912 bytes) [default]\n"),
+        "expected default memory limit in --explain output:\n{default_stdout}"
+    );
+    assert!(
+        default_stdout.contains("Worker threads: 8\n"),
+        "expected worker threads in --explain output:\n{default_stdout}"
+    );
+
+    let yaml_limit_tmp = pipeline_with_limit("2G");
+    let yaml_out = Command::new(clinker_bin())
+        .args(["run", "pipeline.yaml", "--explain"])
+        .current_dir(yaml_limit_tmp.path())
+        .output()
+        .expect("spawn clinker --explain");
+    let yaml_stdout = String::from_utf8_lossy(&yaml_out.stdout);
+    assert!(
+        yaml_out.status.success(),
+        "--explain with YAML memory.limit must succeed; stderr:\n{}",
+        String::from_utf8_lossy(&yaml_out.stderr)
+    );
+    assert!(
+        yaml_stdout.contains("Memory limit: 2G (2147483648 bytes) [pipeline.memory.limit]\n"),
+        "expected pipeline.memory.limit in --explain output:\n{yaml_stdout}"
+    );
+
+    let cli_out = Command::new(clinker_bin())
+        .args(["run", "pipeline.yaml", "--explain", "--memory-limit", "4G"])
+        .current_dir(yaml_limit_tmp.path())
+        .output()
+        .expect("spawn clinker --explain --memory-limit");
+    let cli_stdout = String::from_utf8_lossy(&cli_out.stdout);
+    assert!(
+        cli_out.status.success(),
+        "--explain with --memory-limit must succeed; stderr:\n{}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    assert!(
+        cli_stdout.contains("Memory limit: 4G (4294967296 bytes) [--memory-limit]\n"),
+        "expected --memory-limit source in --explain output:\n{cli_stdout}"
+    );
+
+    let empty_cli_out = Command::new(clinker_bin())
+        .args(["run", "pipeline.yaml", "--explain", "--memory-limit", ""])
+        .current_dir(yaml_limit_tmp.path())
+        .output()
+        .expect("spawn clinker --explain --memory-limit ''");
+    let empty_cli_stdout = String::from_utf8_lossy(&empty_cli_out.stdout);
+    assert!(empty_cli_out.status.success());
+    assert!(
+        empty_cli_stdout.contains("Memory limit: 2G (2147483648 bytes) [pipeline.memory.limit]\n"),
+        "expected empty --memory-limit to preserve YAML source in --explain output:\n{empty_cli_stdout}"
+    );
+}

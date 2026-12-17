@@ -423,6 +423,28 @@ fn format_estimated_rows(
     }
 }
 
+/// Resolve the effective memory limit byte count and its source label for
+/// `--explain`. Mirrors the lenient `memory.limit` fallback to
+/// [`DEFAULT_MEMORY_LIMIT_BYTES`] when the config knob is unset, empty, or
+/// invalid.
+fn resolved_memory_limit_display(config: &PipelineConfig) -> (u64, &'static str) {
+    match config.pipeline.memory.limit.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            match crate::config::utils::parse_memory_limit_bytes_strict(raw) {
+                Ok(bytes) => {
+                    let source = match config.memory_limit_source {
+                        crate::config::MemoryLimitSource::CliFlag => "--memory-limit",
+                        crate::config::MemoryLimitSource::Config => "pipeline.memory.limit",
+                    };
+                    (bytes, source)
+                }
+                Err(_) => (crate::config::utils::DEFAULT_MEMORY_LIMIT_BYTES, "default"),
+            }
+        }
+        _ => (crate::config::utils::DEFAULT_MEMORY_LIMIT_BYTES, "default"),
+    }
+}
+
 /// Format a byte count with the largest binary-prefix unit that keeps
 /// the magnitude under 1024. `64M` / `2G` style — matches the surface
 /// syntax of `pipeline.memory.limit` so users see the value back in the
@@ -1580,14 +1602,13 @@ impl ExecutionPlanDag {
 
         // Memory budget
         out.push_str("=== Memory Budget ===\n\n");
-        let limit_status = config
-            .pipeline
-            .concurrency
-            .as_ref()
-            .and_then(|c| c.threads)
-            .map(|_| "configured")
-            .unwrap_or("default");
-        out.push_str(&format!("Memory limit: {}\n", limit_status));
+        let (limit_bytes, limit_source) = resolved_memory_limit_display(config);
+        out.push_str(&format!(
+            "Memory limit: {} ({} bytes) [{}]\n",
+            format_bytes(limit_bytes),
+            limit_bytes,
+            limit_source
+        ));
         out.push_str(&format!(
             "Worker threads: {}\n",
             self.parallelism.worker_threads
@@ -1681,47 +1702,7 @@ impl ExecutionPlanDag {
             out.truncate(start);
         }
         self.render_retraction_section(&mut out, Some(config));
-
-        // CXL AST (reformatted expressions from config)
-        out.push_str("=== CXL Expressions ===\n\n");
-        for (name, cxl) in transform_cxl_sources(config) {
-            out.push_str(&format!("Transform '{}':\n", name));
-            for line in cxl.lines() {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    out.push_str(&format!("  {}\n", trimmed));
-                }
-            }
-            out.push('\n');
-        }
-
-        // Type annotations (inferred types per output field)
-        out.push_str("=== Type Annotations ===\n\n");
-        for node in self.graph.node_weights() {
-            if let PlanNode::Transform { name, .. } = node {
-                out.push_str(&format!(
-                    "Transform '{name}': (types inferred at compile time)\n"
-                ));
-            }
-        }
-        out.push('\n');
-
-        // Memory budget
-        out.push_str("=== Memory Budget ===\n\n");
-        let limit_status = config
-            .pipeline
-            .concurrency
-            .as_ref()
-            .and_then(|c| c.threads)
-            .map(|_| "configured")
-            .unwrap_or("default");
-        out.push_str(&format!("Memory limit: {}\n", limit_status));
-        out.push_str(&format!(
-            "Worker threads: {}\n",
-            self.parallelism.worker_threads
-        ));
-        out.push('\n');
-
+        self.append_full_sections(&mut out, config);
         out
     }
 
@@ -3029,5 +3010,136 @@ Column sketches:
             out.is_empty(),
             "empty catalog must add nothing; got {out:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod memory_budget_explain_tests {
+    use crate::config::{CompileContext, MemoryLimitSource, PipelineConfig};
+    use crate::plan::statistics::StatisticsCatalog;
+
+    fn compile_yaml(yaml: &str) -> (PipelineConfig, crate::plan::execution::ExecutionPlanDag) {
+        let config: PipelineConfig = serde_saphyr::from_str(yaml).expect("fixture YAML parses");
+        let dag = config
+            .compile(&CompileContext::default())
+            .expect("fixture YAML compiles")
+            .dag()
+            .clone();
+        (config, dag)
+    }
+
+    fn base_nodes() -> &'static str {
+        r#"nodes:
+  - type: source
+    name: src
+    config:
+      name: src
+      type: csv
+      path: in.csv
+      schema:
+        - { name: amount, type: int }
+  - type: sink
+    name: out
+    input: src
+    config:
+      name: out
+      type: csv
+      path: out.csv
+"#
+    }
+
+    #[test]
+    fn explain_reports_default_memory_limit_when_only_threads_is_set() {
+        let yaml = format!(
+            "pipeline:\n  name: threads_only\n  concurrency:\n    threads: 8\n{}",
+            base_nodes()
+        );
+        let (config, dag) = compile_yaml(&yaml);
+        let stats = StatisticsCatalog::new();
+
+        for rendered in [
+            dag.explain_full(&config),
+            dag.explain_text(&config),
+            dag.explain_full_with_statistics(&config, &stats),
+            dag.explain_text_with_statistics(&config, &stats),
+        ] {
+            assert!(
+                rendered.contains("Memory limit: 512M (536870912 bytes) [default]\n"),
+                "expected default memory limit in explain output:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("Worker threads: 8\n"),
+                "expected worker threads in explain output:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn explain_reports_pipeline_yaml_memory_limit_when_only_memory_limit_is_set() {
+        let yaml = format!(
+            "pipeline:\n  name: memory_only\n  memory:\n    limit: 2G\n{}",
+            base_nodes()
+        );
+        let (config, dag) = compile_yaml(&yaml);
+        let stats = StatisticsCatalog::new();
+
+        for rendered in [
+            dag.explain_full(&config),
+            dag.explain_text(&config),
+            dag.explain_full_with_statistics(&config, &stats),
+            dag.explain_text_with_statistics(&config, &stats),
+        ] {
+            assert!(
+                rendered.contains("Memory limit: 2G (2147483648 bytes) [pipeline.memory.limit]\n"),
+                "expected pipeline YAML memory limit in explain output:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn explain_reports_cli_memory_limit_source_when_flag_set() {
+        let yaml = format!(
+            "pipeline:\n  name: cli_override\n  memory:\n    limit: 2G\n{}",
+            base_nodes()
+        );
+        let (mut config, dag) = compile_yaml(&yaml);
+        config.pipeline.memory.limit = Some("4G".to_string());
+        config.memory_limit_source = MemoryLimitSource::CliFlag;
+        let stats = StatisticsCatalog::new();
+
+        for rendered in [
+            dag.explain_full(&config),
+            dag.explain_text(&config),
+            dag.explain_full_with_statistics(&config, &stats),
+            dag.explain_text_with_statistics(&config, &stats),
+        ] {
+            assert!(
+                rendered.contains("Memory limit: 4G (4294967296 bytes) [--memory-limit]\n"),
+                "expected CLI --memory-limit source in explain output:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn explain_full_and_with_statistics_share_trailing_sections() {
+        let yaml = format!(
+            "pipeline:\n  name: shared_sections\n  memory:\n    limit: 1G\n{}",
+            base_nodes()
+        );
+        let (config, dag) = compile_yaml(&yaml);
+        let stats = StatisticsCatalog::new();
+
+        let full = dag.explain_full(&config);
+        let with_stats = dag.explain_full_with_statistics(&config, &stats);
+        let marker = "=== CXL Expressions ===\n";
+        let full_tail = full
+            .split_once(marker)
+            .expect("explain_full must contain CXL Expressions")
+            .1;
+        let stats_tail = with_stats
+            .split_once(marker)
+            .expect("explain_full_with_statistics must contain CXL Expressions")
+            .1;
+        assert_eq!(full_tail, stats_tail);
     }
 }
