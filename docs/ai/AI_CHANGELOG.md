@@ -29,7 +29,7 @@ Representative code and manifest evidence cited by those docs includes:
 
 - [Cargo.toml](../../Cargo.toml)
 - [crates/clinker-plan/src/lib.rs](../../crates/clinker-plan/src/lib.rs)
-- [crates/clinker-plan/src/config/pipeline.rs](../../crates/clinker-plan/src/config/pipeline.rs)
+- [crates/clinker-plan/src/config/pipeline/mod.rs](../../crates/clinker-plan/src/config/pipeline/mod.rs)
 - [crates/clinker-plan/src/config/pipeline_node.rs](../../crates/clinker-plan/src/config/pipeline_node.rs)
 - [crates/clinker-exec/src/executor/mod.rs](../../crates/clinker-exec/src/executor/mod.rs)
 - [crates/clinker-exec/src/source/mod.rs](../../crates/clinker-exec/src/source/mod.rs)

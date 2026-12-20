@@ -351,7 +351,7 @@ fn fanout_dispatch_has_no_scalar_cull_reconstruction_and_charges_typed_carriers(
     let compact = |source: &str| source.split_whitespace().collect::<String>();
     let cull = compact(include_str!("../src/executor/cull_dispatch.rs"));
     let route = compact(include_str!("../src/executor/route_dispatch.rs"));
-    let dispatch = compact(include_str!("../src/executor/dispatch.rs"));
+    let dispatch = compact(include_str!("../src/executor/dispatch/node_buffer.rs"));
     let node_buffer = compact(include_str!("../src/executor/node_buffer.rs"));
 
     assert!(
