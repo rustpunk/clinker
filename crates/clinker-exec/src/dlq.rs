@@ -619,7 +619,7 @@ mod tests {
         let yaml = &snippet[snippet.find("  error_handling:").expect("snippet")
             ..snippet.find("\n\nThese").expect("snippet end")];
         let parsed: serde_json::Value =
-            serde_saphyr::from_str(yaml).expect("the snippet is valid YAML");
+            clinker_plan::yaml::from_str(yaml).expect("the snippet is valid YAML");
         assert_eq!(parsed["error_handling"]["dlq"]["max_rate"], 0.05);
         assert_eq!(parsed["error_handling"]["type_error_threshold"], 0.05);
     }

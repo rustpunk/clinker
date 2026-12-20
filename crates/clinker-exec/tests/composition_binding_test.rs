@@ -85,7 +85,7 @@ fn test_pipeline_node_composition_serde_skips_body_field() {
     data: source_node
 "#;
     let nodes: Vec<clinker_plan::yaml::Spanned<clinker_plan::config::pipeline_node::PipelineNode>> =
-        serde_saphyr::from_str(yaml).expect("should deserialize");
+        clinker_plan::yaml::from_str(yaml).expect("should deserialize");
 
     assert_eq!(nodes.len(), 1);
     match &nodes[0].value {

@@ -335,6 +335,9 @@ fn send_attempt(
     remaining: Duration,
     authentication: &OtlpAuthentication<'_>,
 ) -> Result<http::Response<ureq::Body>, ureq::Error> {
+    if endpoint.https_only || target.scheme_str() == Some("https") {
+        crate::tls::unsupported_cpu_static_reason().map_err(ureq::Error::Tls)?;
+    }
     let attempt_timeout = remaining.min(
         budget
             .connect_timeout

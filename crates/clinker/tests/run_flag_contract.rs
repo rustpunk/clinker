@@ -358,7 +358,7 @@ fn tracer_invalid_policy_values_and_adjacency_fail_before_config_access() {
         vec!["run", "missing.yaml", "--dry-run-output", "preview.csv"],
     ] {
         let output = clinker().args(&args).output().expect("run clinker");
-        assert_eq!(output.status.code(), Some(2), "args: {args:?}");
+        assert_eq!(output.status.code(), Some(1), "args: {args:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             !stderr.contains("No such file") && !stderr.contains("not found"),
@@ -373,14 +373,14 @@ fn tracer_log_level_is_closed_and_retired_error_threshold_has_yaml_correction() 
         .args(["run", "missing.yaml", "--log-level", "verbose"])
         .output()
         .expect("run clinker");
-    assert_eq!(invalid_level.status.code(), Some(2));
+    assert_eq!(invalid_level.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&invalid_level.stderr).contains("--log-level"));
 
     let retired = clinker()
         .args(["run", "missing.yaml", "--error-threshold", "10"])
         .output()
         .expect("run clinker");
-    assert_eq!(retired.status.code(), Some(2));
+    assert_eq!(retired.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&retired.stderr);
     assert!(stderr.contains("--error-threshold"));
     assert!(stderr.contains("error_handling.type_error_threshold"));

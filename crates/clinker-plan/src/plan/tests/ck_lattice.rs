@@ -628,6 +628,92 @@ nodes:
     );
 }
 
+#[test]
+fn ck_lattice_composition_body_relaxed_plus_streaming_emits_e15y() {
+    let workspace = tempfile::tempdir().expect("tempdir");
+    let comp_dir = workspace.path().join("compositions");
+    std::fs::create_dir_all(&comp_dir).expect("mkdir compositions");
+    std::fs::write(
+        comp_dir.join("agg_streaming.comp.yaml"),
+        r#"_compose:
+  name: agg_streaming
+  inputs:
+    orders:
+      schema:
+        - { name: order_id, type: string }
+        - { name: department, type: string }
+        - { name: amount, type: int }
+  outputs:
+    out: dept_totals
+  config_schema: {}
+  resources_schema: {}
+
+nodes:
+  - type: aggregate
+    name: dept_totals
+    input: orders
+    config:
+      group_by: [department]
+      strategy: streaming
+      cxl: |
+        emit total = sum(amount)
+"#,
+    )
+    .expect("write comp");
+
+    let pipelines_dir = workspace.path().join("pipelines");
+    std::fs::create_dir_all(&pipelines_dir).expect("mkdir pipelines");
+
+    let yaml = r#"
+pipeline:
+  name: e15y_composition_gate
+error_handling:
+  strategy: continue
+nodes:
+  - type: source
+    name: orders
+    config:
+      name: orders
+      type: csv
+      path: orders.csv
+      correlation_key: order_id
+      sort_order: [department]
+      schema:
+        - { name: order_id, type: string }
+        - { name: department, type: string }
+        - { name: amount, type: int }
+  - type: composition
+    name: summarize
+    input: orders
+    use: ../compositions/agg_streaming.comp.yaml
+    inputs:
+      orders: orders
+  - type: sink
+    name: out
+    input: summarize
+    config:
+      name: out
+      type: csv
+      path: out.csv
+"#;
+    let config: PipelineConfig = parse_config(yaml).expect("parse");
+    let ctx = CompileContext::with_pipeline_dir(
+        workspace.path().to_path_buf(),
+        std::path::PathBuf::from("pipelines"),
+    );
+    let diags = config.compile(&ctx).expect_err(
+        "E15Y must reject relaxed strategy: streaming aggregate inside composition body",
+    );
+    assert!(
+        diags.iter().any(|d| d.code == "E15Y"),
+        "expected an E15Y diagnostic for composition body, got: {:?}",
+        diags
+            .iter()
+            .map(|d| (&d.code, &d.message))
+            .collect::<Vec<_>>()
+    );
+}
+
 /// A pipeline without `error_handling.correlation_key` carries an empty
 /// CK set at every node — there is no shadow column to track.
 #[test]

@@ -351,7 +351,7 @@ pub(crate) struct ParsedSegment {
 /// (`\F\` → field, `\S\` → component, `\T\` → sub-component, `\R\` →
 /// repetition, `\E\` → escape); an unrecognized or unterminated sequence is
 /// kept verbatim so no data is lost.
-pub(crate) fn split_segment(raw: &str, delims: &Delimiters) -> ParsedSegment {
+pub(crate) fn split_segment(raw: &str, delims: &Delimiters) -> Result<ParsedSegment, FormatError> {
     let field = delims.field;
     let bytes = raw.as_bytes();
 
@@ -376,18 +376,16 @@ pub(crate) fn split_segment(raw: &str, delims: &Delimiters) -> ParsedSegment {
         .next()
         .map(|t| String::from_utf8_lossy(t).into_owned())
         .unwrap_or_default();
-    let fields: Vec<String> = parts
-        .enumerate()
-        .map(|(idx, part)| {
-            if is_header && idx == 0 {
-                String::from_utf8_lossy(part).into_owned()
-            } else {
-                decode_escapes(part, delims)
-            }
-        })
-        .collect();
+    let mut fields = Vec::with_capacity(parts.len());
+    for (idx, part) in parts.enumerate() {
+        if is_header && idx == 0 {
+            fields.push(String::from_utf8_lossy(part).into_owned());
+        } else {
+            fields.push(decode_escapes(part, delims)?);
+        }
+    }
 
-    ParsedSegment { tag, fields }
+    Ok(ParsedSegment { tag, fields })
 }
 
 /// Return the *raw* (still-escaped) text of one data field by its 1-based
@@ -418,10 +416,15 @@ pub(crate) fn raw_field(raw: &str, delims: &Delimiters, position: usize) -> Opti
 /// function — so an escaped `\S\` (a literal `^` in data, not a component
 /// boundary) decodes to a `^` inside one leaf rather than wrongly splitting
 /// the field. Sharing this one decoder keeps the escape rules unforked.
-pub(crate) fn decode_escapes(bytes: &[u8], delims: &Delimiters) -> String {
+pub(crate) fn decode_escapes(bytes: &[u8], delims: &Delimiters) -> Result<String, FormatError> {
     let escape = delims.escape;
     if !bytes.contains(&escape) {
-        return String::from_utf8_lossy(bytes).into_owned();
+        return String::from_utf8(bytes.to_vec()).map_err(|err| {
+            FormatError::Hl7(format!(
+                "HL7 field contains invalid UTF-8 at byte offset {}",
+                err.utf8_error().valid_up_to()
+            ))
+        });
     }
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -458,7 +461,12 @@ pub(crate) fn decode_escapes(bytes: &[u8], delims: &Delimiters) -> String {
         out.push(escape);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).map_err(|err| {
+        FormatError::Hl7(format!(
+            "HL7 field contains invalid UTF-8 after escape decoding at byte offset {}",
+            err.utf8_error().valid_up_to()
+        ))
+    })
 }
 
 /// Map a delimiter-escape sequence body (the bytes between the two escape
@@ -542,7 +550,7 @@ mod tests {
         assert_eq!(d.repetition, b'~');
         assert_eq!(d.escape, b'\\');
         assert_eq!(d.subcomponent, b'&');
-        let parsed = split_segment(&header, &d);
+        let parsed = split_segment(&header, &d).unwrap();
         assert_eq!(parsed.tag, "MSH");
         // MSH-2 (encoding chars) is field index 0, kept verbatim.
         assert_eq!(parsed.fields[0], "^~\\&");
@@ -573,7 +581,7 @@ mod tests {
         let mut t = tok(data.as_bytes());
         let _ = t.read_first_segment().unwrap();
         let pid = t.next_segment().unwrap().unwrap();
-        let parsed = split_segment(&pid, &t.delimiters());
+        let parsed = split_segment(&pid, &t.delimiters()).unwrap();
         assert_eq!(parsed.tag, "PID");
         assert_eq!(parsed.fields[0], "1");
         // Composite field kept verbatim above component resolution.
@@ -588,7 +596,7 @@ mod tests {
         let mut t = tok(data.as_bytes());
         let _ = t.read_first_segment().unwrap();
         let obx = t.next_segment().unwrap().unwrap();
-        let parsed = split_segment(&obx, &t.delimiters());
+        let parsed = split_segment(&obx, &t.delimiters()).unwrap();
         assert_eq!(parsed.tag, "OBX");
         // \F\ -> '|', \S\ -> '^', \E\ -> '\'.
         assert_eq!(parsed.fields[4], "a|b^c\\d");
@@ -602,7 +610,7 @@ mod tests {
         let mut t = tok(data.as_bytes());
         let _ = t.read_first_segment().unwrap();
         let nte = t.next_segment().unwrap().unwrap();
-        let parsed = split_segment(&nte, &t.delimiters());
+        let parsed = split_segment(&nte, &t.delimiters()).unwrap();
         assert_eq!(parsed.fields[2], "line one\\.br\\line two");
     }
 
@@ -713,7 +721,7 @@ mod tests {
         let mut t = tok(data.as_bytes());
         let _ = t.read_first_segment().unwrap();
         let nte = t.next_segment().unwrap().unwrap();
-        let parsed = split_segment(&nte, &t.delimiters());
+        let parsed = split_segment(&nte, &t.delimiters()).unwrap();
         assert_eq!(parsed.fields[2], "a\rb");
     }
 
@@ -725,7 +733,18 @@ mod tests {
         let mut t = tok(data.as_bytes());
         let _ = t.read_first_segment().unwrap();
         let nte = t.next_segment().unwrap().unwrap();
-        let parsed = split_segment(&nte, &t.delimiters());
+        let parsed = split_segment(&nte, &t.delimiters()).unwrap();
         assert_eq!(parsed.fields[2], "a\\XZZ\\b");
+    }
+
+    #[test]
+    fn invalid_utf8_hex_escape_is_rejected() {
+        let data = format!("{MSH}\rNTE|1||a\\XFF\\b");
+        let mut t = tok(data.as_bytes());
+        let _ = t.read_first_segment().unwrap();
+        let nte = t.next_segment().unwrap().unwrap();
+        let err = split_segment(&nte, &t.delimiters())
+            .expect_err("invalid UTF-8 injected via \\XFF\\ must fail instead of emitting U+FFFD");
+        assert!(matches!(err, FormatError::Hl7(m) if m.contains("invalid UTF-8")));
     }
 }

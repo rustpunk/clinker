@@ -14,8 +14,8 @@ Deployment configuration for both delivery paths is the workspace `Observability
 
 Three mechanisms make an omission invisible today, which is why these are written as obligations rather than reminders:
 
-- The `clinker-lineage` builder dispatches over plan nodes through catch-all arms, so a new `PlanNode` variant compiles clean and silently produces no lineage.
-- `MetricKey` and `SpanName` in `clinker_exec::telemetry` name only `Transform` work, so every other node type is telemetry-blind by construction.
+- The `clinker-lineage` builder now matches all 13 `PlanNode` variants exhaustively without catch-all `_ =>` arms, so adding a new `PlanNode` variant fails compilation until handled explicitly.
+- `MetricKey` (62 variants) and `SpanName` (13 variants) in `clinker_exec::telemetry` cover `Transform`, `Source`, `Sink`, writer stages, dead-letter buckets, `Guess`, and credential/resource lifecycles, while several intermediate operators (`Aggregation`, `Combine`, `Sort`, `Route`, `Merge`, `Reshape`, `Cull`, `Envelope`) still lack dedicated operator spans/metrics unless explicitly backfilled.
 - Registering with `MemoryArbitrator` is a call a consumer makes, not an obligation the compiler enforces. `crates/clinker-exec/tests/memory_consumer_inventory.rs` fails for a `MemoryConsumer` implementation that is not listed with its spill class and engine-table row, but an operator that accumulates without implementing the trait at all still builds and passes its tests.
 
 ## Lineage

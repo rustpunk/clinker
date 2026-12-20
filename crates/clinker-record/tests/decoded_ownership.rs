@@ -21,15 +21,23 @@ impl AllocationAuthority for FiniteAuthority {
         layout: Layout,
     ) -> Result<AllocationLease, ResourceError> {
         self.check_cancelled()?;
-        let old = self
-            .used
-            .fetch_update(SeqCst, SeqCst, |used| {
-                used.checked_add(layout.size())
-                    .filter(|next| *next <= self.limit)
-            })
-            .map_err(|used| {
-                ResourceError::new(ResourceErrorKind::Budget, layout.size(), self.limit - used)
-            })?;
+        let mut used = self.used.load(SeqCst);
+        let old = loop {
+            let Some(next) = used
+                .checked_add(layout.size())
+                .filter(|next| *next <= self.limit)
+            else {
+                return Err(ResourceError::new(
+                    ResourceErrorKind::Budget,
+                    layout.size(),
+                    self.limit - used,
+                ));
+            };
+            match self.used.compare_exchange_weak(used, next, SeqCst, SeqCst) {
+                Ok(prev) => break prev,
+                Err(observed) => used = observed,
+            }
+        };
         self.peak.fetch_max(old + layout.size(), SeqCst);
         AllocationLease::admitted(self, owner, layout.size())
     }

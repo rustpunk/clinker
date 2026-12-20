@@ -16,3 +16,4 @@ pub mod inventory;
 pub mod limits;
 pub mod recovery;
 pub mod release;
+pub mod yaml;

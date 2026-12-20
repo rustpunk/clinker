@@ -72,7 +72,7 @@ impl From<crate::yaml::YamlError> for SchemaError {
 /// [`SchemaError::Validation`] when the loaded schema is itself a
 /// [`SourceSchema::File`] (a schema file may not point at another file).
 pub fn load_source_schema(path: &Path) -> Result<SourceSchema, SchemaError> {
-    let yaml = std::fs::read_to_string(path)?;
+    let yaml = crate::yaml::read_bounded_to_string(path)?;
     let schema: SourceSchema = crate::yaml::from_str(&yaml)?;
     if let SourceSchema::File(inner) = &schema {
         return Err(SchemaError::Validation(format!(

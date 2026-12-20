@@ -119,7 +119,7 @@ impl ClinkerToml {
     /// valid TOML.
     pub fn load_from_workspace(workspace_root: &Path) -> Result<Self, StorageConfigError> {
         let path = workspace_root.join("clinker.toml");
-        match std::fs::read_to_string(&path) {
+        match crate::yaml::read_bounded_to_string(&path) {
             Ok(text) => Self::parse(&text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(StorageConfigError::Read {

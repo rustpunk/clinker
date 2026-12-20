@@ -69,6 +69,11 @@ pub enum HashAggError {
     /// bytes, not on the directory hosting them.
     #[error("spill failed: {0}")]
     Spill(String),
+    /// A retraction lookup targeted a source row that does not appear in this
+    /// aggregator's retained in-memory groups (expected on the wide-net
+    /// commit walk when an aggregate never ingested the failing row).
+    #[error("retract row {0} not found in aggregator state")]
+    RowNotFound(crate::executor::stream_event::SourceRowId),
     /// The spill root directory became unusable mid-run while creating a
     /// spill file (removed, unmounted, remounted read-only, permissions
     /// revoked) after the run validated it at startup. Carries the
@@ -203,6 +208,11 @@ impl From<HashAggError> for PipelineError {
                 op: "aggregation",
                 node: String::new(),
                 detail: format!("spill failed: {msg}"),
+            },
+            HashAggError::RowNotFound(row_id) => PipelineError::Internal {
+                op: "aggregation",
+                node: String::new(),
+                detail: format!("retract row {row_id} not found in aggregator state"),
             },
             HashAggError::Accumulator {
                 transform,

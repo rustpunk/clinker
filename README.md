@@ -131,9 +131,11 @@ Useful flags on `clinker run`:
 - `--explain` — print the execution plan (DAG topology, per-node strategy, and
   schema propagation) instead of running.
 
-Beyond `run`, the CLI also offers `explain` (field provenance and error-code
-lookup), `metrics` (collect spooled execution metrics), `channels`
-(multi-tenant overlay tooling), and `refactor`.
+Beyond `run`, the CLI also offers `guess` (infer or write concrete numeric
+source types), `explain` (field provenance and diagnostic-code lookup),
+`metrics` (collect spooled execution metrics), `attempts` (list, inspect, and
+purge publication attempts), `channels` (multi-tenant overlay tooling),
+`refactor`, and `config`.
 
 ## Build from source
 
@@ -170,7 +172,11 @@ crate that *does* compile C and requires it to fail, so a green result means the
 check still works rather than only that nothing tripped it. TLS runs on rustls
 with the pure-Rust [graviola] provider, so the `rest` source and the OTLP
 exporter cost nothing at build time — graviola supports `x86_64` and `aarch64`,
-which is where Clinker is built and tested.
+which is where Clinker is built and tested. On `x86_64`, `graviola` requires
+runtime CPU features `aes`, `pclmulqdq`, `bmi1`, `adx`, `avx`, and `avx2`
+(roughly Intel Broadwell / AMD Zen+); CPUs lacking any of these features fail
+HTTPS and OTLP requests cleanly with a pre-flight TLS error rather than
+aborting.
 
 [graviola]: https://github.com/ctz/graviola/
 

@@ -266,7 +266,7 @@ impl ChannelManifest {
 
     /// Load and parse a `channel.cfg.yaml` manifest from disk.
     pub fn load(path: &Path) -> Result<Self, ChannelError> {
-        let bytes = std::fs::read(path)?;
+        let bytes = clinker_plan::yaml::read_bounded_bytes(path)?;
         Self::from_yaml_bytes(&bytes, path.to_path_buf())
     }
 }
@@ -316,7 +316,7 @@ impl OverlayFile {
 
     /// Load and parse a per-target overlay file from disk.
     pub fn load(path: &Path) -> Result<Self, ChannelError> {
-        let bytes = std::fs::read(path)?;
+        let bytes = clinker_plan::yaml::read_bounded_bytes(path)?;
         Self::from_yaml_bytes(&bytes, path.to_path_buf())
     }
 }

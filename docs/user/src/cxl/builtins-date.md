@@ -180,15 +180,51 @@ $ cxl eval -e 'emit result = #2024-01-01#.diff_days(#2024-03-15#)'
 
 ### diff_months(other: Date) -> Int
 
-Returns the difference in months between two dates.
+Returns the signed number of elapsed whole calendar months (`self - other`), truncated toward zero when the day-of-month anniversary has not been reached. Inverse of `add_months`.
 
-> **Note:** This method currently returns `null` (unimplemented). Use `diff_days` and divide by 30 as an approximation.
+```bash
+$ cxl eval -e 'emit result = #2024-03-15#.diff_months(#2024-01-15#)'
+```
+
+```json
+{
+  "result": 2
+}
+```
+
+```bash
+$ cxl eval -e 'emit result = #2024-03-14#.diff_months(#2024-01-15#)'
+```
+
+```json
+{
+  "result": 1
+}
+```
 
 ### diff_years(other: Date) -> Int
 
-Returns the difference in years between two dates.
+Returns the signed number of elapsed whole calendar years (`self - other`), truncated toward zero (`diff_months(other) / 12`). Inverse of `add_years`.
 
-> **Note:** This method currently returns `null` (unimplemented). Use `diff_days` and divide by 365 as an approximation.
+```bash
+$ cxl eval -e 'emit result = #2024-02-29#.diff_years(#2020-02-29#)'
+```
+
+```json
+{
+  "result": 4
+}
+```
+
+```bash
+$ cxl eval -e 'emit result = #2023-03-14#.diff_years(#2024-03-15#)'
+```
+
+```json
+{
+  "result": -1
+}
+```
 
 ## Formatting
 

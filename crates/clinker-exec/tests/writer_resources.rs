@@ -1458,12 +1458,23 @@ impl clinker_record::owned_storage::AllocationAuthority for DecodeFaultAuthority
                 0,
             ));
         }
-        self.used
-            .fetch_update(SeqCst, SeqCst, |used| {
-                used.checked_add(layout.size())
-                    .filter(|n| *n <= 1024 * 1024)
-            })
-            .map_err(|_| ResourceError::new(ResourceErrorKind::Budget, layout.size(), 0))?;
+        let mut used = self.used.load(SeqCst);
+        loop {
+            let Some(next) = used
+                .checked_add(layout.size())
+                .filter(|n| *n <= 1024 * 1024)
+            else {
+                return Err(ResourceError::new(
+                    ResourceErrorKind::Budget,
+                    layout.size(),
+                    0,
+                ));
+            };
+            match self.used.compare_exchange_weak(used, next, SeqCst, SeqCst) {
+                Ok(_) => break,
+                Err(observed) => used = observed,
+            }
+        }
         let fail_allocator = call == self.fail_allocator_at;
         let lease = AllocationLease::admitted(self, owner, layout.size())?;
         if fail_allocator {

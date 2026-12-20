@@ -39,7 +39,6 @@ clinker-plan = { path = "crates/clinker-plan" }
 clinker-exec = { path = "crates/clinker-exec" }
 clinker-net = { path = "crates/clinker-net" }
 clinker-channel = { path = "crates/clinker-channel" }
-clinker-schema = { path = "crates/clinker-schema" }
 clinker-lineage = { path = "crates/clinker-lineage" }
 
 toml = "0.8"
@@ -176,6 +175,10 @@ ureq = { version = "3", default-features = false, features = [
 # s2n-bignum field arithmetic, but shipped as Rust and inline assembly with no
 # build script, so no C toolchain is needed to build clinker. Limited to
 # `x86_64` and `aarch64`, which is every target this workspace builds for.
+# On `x86_64`, graviola 0.4.x asserts runtime CPU support for `pclmulqdq`,
+# `bmi1`, `adx`, `avx`, and `avx2` (unless rebuilt with `VALGRIND_BUG_494162`
+# for `adx`); `crates/clinker-net/src/tls.rs` runs a pre-flight check so
+# unsupported hosts fail with a typed TLS error instead of aborting.
 rustls-graviola = "0.4"
 clinker-bench-support = { path = "crates/clinker-bench-support" }
 clinker-scenarios = { path = "crates/clinker-scenarios" }

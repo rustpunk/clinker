@@ -153,7 +153,10 @@ impl Hl7FieldSplit {
                 }
                 for s in 0..self.subcomponents {
                     let leaf = subs.as_ref().and_then(|ss| ss.get(s).copied());
-                    out.push(leaf.map(|raw| decode_escapes(raw.as_bytes(), delims)));
+                    out.push(
+                        leaf.map(|raw| decode_escapes(raw.as_bytes(), delims))
+                            .transpose()?,
+                    );
                 }
             }
         }

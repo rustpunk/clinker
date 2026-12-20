@@ -53,7 +53,7 @@ impl SourceDb {
     /// ```
     pub fn load(&mut self, path: crate::security::ValidatedPath) -> std::io::Result<FileId> {
         let path = path.into_inner();
-        let contents = std::fs::read_to_string(&path)?;
+        let contents = crate::yaml::read_bounded_to_string(&path)?;
         Ok(self.insert(path, contents))
     }
 

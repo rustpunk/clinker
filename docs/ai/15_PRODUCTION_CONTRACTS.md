@@ -258,6 +258,15 @@ and native CLI encoding tests. See [CSV decoding and document ownership](../engi
 and [extension APIs](../engine/src/extension-seams.md#allocation-aware-csv-construction)
 for the implemented boundaries and remaining legacy paths.
 
+## Aggregate finalize DLQ boundary
+
+The retained-hash/retraction aggregation path routes accumulator `finalize()`
+errors to the DLQ under `error_handling.strategy: continue`
+(`crates/clinker-exec/src/executor/aggregate_dispatch.rs:340-344`). The
+streaming aggregation hop executes on a worker thread without direct DLQ writer
+ownership, so `finalize()` errors during document close drain the hop channel
+and surface as a hard error (`aggregate_dispatch.rs:1726-1741`).
+
 ## Authority and update rules
 
 - Update **Observed now** only after checking the current source, tests,

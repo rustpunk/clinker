@@ -609,7 +609,7 @@ pub fn scan_workspace_signatures(
             return Err(diagnostics);
         }
 
-        let yaml = match std::fs::read_to_string(path) {
+        let yaml = match crate::yaml::read_bounded_to_string(path) {
             Ok(s) => s,
             Err(io_err) => {
                 diagnostics.push(io_error_diagnostic(path, &io_err));

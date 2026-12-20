@@ -65,6 +65,24 @@ pub fn dispatch_method(
             if let (Value::String(s), Some(Value::String(find)), Some(Value::String(repl))) =
                 (receiver, args.first(), args.get(1))
             {
+                let estimated_len = if repl.len() > find.len() {
+                    let count = if find.is_empty() {
+                        s.chars().count().saturating_add(1)
+                    } else {
+                        s.matches(&**find).count()
+                    };
+                    let growth = (repl.len() - find.len()).saturating_mul(count);
+                    s.len().saturating_add(growth)
+                } else {
+                    s.len()
+                };
+                if estimated_len > MAX_STRING_OUTPUT {
+                    return Err(EvalError::string_too_large(
+                        estimated_len,
+                        MAX_STRING_OUTPUT,
+                        span,
+                    ));
+                }
                 Ok(Some(Value::String(s.replace(&**find, repl).into())))
             } else {
                 Ok(Some(Value::Null))
@@ -383,20 +401,23 @@ pub fn dispatch_method(
         })),
         "add_days" => {
             let n = args.first().and_then(as_i64).unwrap_or(0);
-            Ok(Some(match receiver {
-                Value::Date(d) => d
-                    .checked_add_signed(chrono::Duration::days(n))
-                    .map(Value::Date)
-                    .unwrap_or(Value::Null),
-                Value::DateTime(dt) => dt
-                    .checked_add_signed(chrono::Duration::days(n))
-                    .map(Value::DateTime)
-                    .unwrap_or(Value::Null),
-                _ => Value::Null,
+            Ok(Some(match chrono::Duration::try_days(n) {
+                None => Value::Null,
+                Some(delta) => match receiver {
+                    Value::Date(d) => d
+                        .checked_add_signed(delta)
+                        .map(Value::Date)
+                        .unwrap_or(Value::Null),
+                    Value::DateTime(dt) => dt
+                        .checked_add_signed(delta)
+                        .map(Value::DateTime)
+                        .unwrap_or(Value::Null),
+                    _ => Value::Null,
+                },
             }))
         }
         "add_months" => {
-            let n = args.first().and_then(as_i64).unwrap_or(0) as i32;
+            let n = args.first().and_then(as_i64).unwrap_or(0);
             Ok(Some(match receiver {
                 Value::Date(d) => add_months_date(*d, n)
                     .map(Value::Date)
@@ -405,9 +426,11 @@ pub fn dispatch_method(
             }))
         }
         "add_years" => {
-            let n = args.first().and_then(as_i64).unwrap_or(0) as i32;
+            let n = args.first().and_then(as_i64).unwrap_or(0);
             Ok(Some(match receiver {
-                Value::Date(d) => add_months_date(*d, n * 12)
+                Value::Date(d) => n
+                    .checked_mul(12)
+                    .and_then(|months| add_months_date(*d, months))
                     .map(Value::Date)
                     .unwrap_or(Value::Null),
                 _ => Value::Null,
@@ -417,14 +440,38 @@ pub fn dispatch_method(
             (Value::Date(a), Some(Value::Date(b))) => Value::Integer((*a - *b).num_days()),
             _ => Value::Null,
         })),
-        "diff_months" | "diff_years" => Ok(Some(Value::Null)), // Simplified for now
+        "diff_months" => Ok(Some(match (receiver, args.first()) {
+            (Value::Date(a), Some(Value::Date(b))) => Value::Integer(diff_months_date(*a, *b)),
+            _ => Value::Null,
+        })),
+        "diff_years" => Ok(Some(match (receiver, args.first()) {
+            (Value::Date(a), Some(Value::Date(b))) => Value::Integer(diff_months_date(*a, *b) / 12),
+            _ => Value::Null,
+        })),
         "format_date" => {
+            use std::fmt::Write;
             if let Some(Value::String(fmt)) = args.first() {
-                Ok(Some(match receiver {
-                    Value::Date(d) => Value::String(d.format(fmt).to_string().into()),
-                    Value::DateTime(dt) => Value::String(dt.format(fmt).to_string().into()),
-                    _ => Value::Null,
-                }))
+                let mut buf = String::new();
+                let res = match receiver {
+                    Value::Date(d) => write!(&mut buf, "{}", d.format(fmt)),
+                    Value::DateTime(dt) => write!(&mut buf, "{}", dt.format(fmt)),
+                    _ => return Ok(Some(Value::Null)),
+                };
+                if res.is_err() {
+                    return Err(EvalError::conversion_failed(
+                        format!("{fmt}"),
+                        "formatted Date",
+                        span,
+                    ));
+                }
+                if buf.len() > MAX_STRING_OUTPUT {
+                    return Err(EvalError::string_too_large(
+                        buf.len(),
+                        MAX_STRING_OUTPUT,
+                        span,
+                    ));
+                }
+                Ok(Some(Value::String(buf.into())))
             } else {
                 Ok(Some(Value::Null))
             }
@@ -1001,19 +1048,43 @@ fn date_component(
     }
 }
 
-fn add_months_date(d: NaiveDate, months: i32) -> Option<NaiveDate> {
-    let total_months = d.year() * 12 + d.month() as i32 - 1 + months;
-    let year = total_months.div_euclid(12);
+fn add_months_date(d: NaiveDate, months: i64) -> Option<NaiveDate> {
+    let base = i64::from(d.year())
+        .checked_mul(12)?
+        .checked_add(i64::from(d.month()) - 1)?;
+    let total_months = base.checked_add(months)?;
+    let year = i32::try_from(total_months.div_euclid(12)).ok()?;
     let month = (total_months.rem_euclid(12) + 1) as u32;
-    let day = d.day().min(days_in_month(year, month));
+    let day = d.day().min(days_in_month(year, month)?);
     NaiveDate::from_ymd_opt(year, month, day)
 }
 
-fn days_in_month(year: i32, month: u32) -> u32 {
-    NaiveDate::from_ymd_opt(year, month + 1, 1)
-        .or_else(|| NaiveDate::from_ymd_opt(year + 1, 1, 1))
-        .map(|d| d.pred_opt().unwrap().day())
-        .unwrap_or(28)
+/// Signed elapsed whole calendar months (`a - b`), truncated toward zero when
+/// the day-of-month anniversary has not been reached (inverse of `add_months`).
+fn diff_months_date(a: NaiveDate, b: NaiveDate) -> i64 {
+    if a == b {
+        return 0;
+    }
+    let (later, earlier, sign) = if a > b { (a, b, 1_i64) } else { (b, a, -1_i64) };
+    let mut months = (i64::from(later.year()) - i64::from(earlier.year())) * 12
+        + (i64::from(later.month()) - i64::from(earlier.month()));
+    if months > 0 && add_months_date(earlier, months).is_some_and(|anniv| anniv > later) {
+        months -= 1;
+    }
+    sign * months
+}
+
+fn days_in_month(year: i32, month: u32) -> Option<u32> {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
+        4 | 6 | 9 | 11 => Some(30),
+        2 => Some(if NaiveDate::from_ymd_opt(year, 2, 29).is_some() {
+            29
+        } else {
+            28
+        }),
+        _ => None,
+    }
 }
 
 fn as_i64(v: &Value) -> Option<i64> {
@@ -1087,5 +1158,147 @@ impl std::fmt::Display for ValueDisplay<'_> {
                 write!(f, "}}")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::StableEvalContext;
+
+    fn d(y: i32, m: u32, day: u32) -> Value {
+        Value::Date(NaiveDate::from_ymd_opt(y, m, day).expect("valid date"))
+    }
+
+    #[test]
+    fn date_add_overflow_returns_null_without_panicking() {
+        let stable = StableEvalContext::test_default();
+        let ctx = EvalContext::test_default_borrowed(&stable);
+        let span = Span::new(0, 0);
+
+        for extreme in [i64::MAX, i64::MIN, i64::from(i32::MAX) + 1] {
+            let res = dispatch_method(
+                &d(2024, 1, 15),
+                "add_days",
+                &[Value::Integer(extreme)],
+                None,
+                span,
+                &ctx,
+            )
+            .unwrap();
+            assert_eq!(res, Some(Value::Null));
+
+            let res = dispatch_method(
+                &d(2024, 1, 15),
+                "add_months",
+                &[Value::Integer(extreme)],
+                None,
+                span,
+                &ctx,
+            )
+            .unwrap();
+            assert_eq!(res, Some(Value::Null));
+
+            let res = dispatch_method(
+                &d(2024, 1, 15),
+                "add_years",
+                &[Value::Integer(extreme)],
+                None,
+                span,
+                &ctx,
+            )
+            .unwrap();
+            assert_eq!(res, Some(Value::Null));
+        }
+    }
+
+    #[test]
+    fn diff_months_and_diff_years_follow_elapsed_calendar_semantics() {
+        let stable = StableEvalContext::test_default();
+        let ctx = EvalContext::test_default_borrowed(&stable);
+        let span = Span::new(0, 0);
+
+        let call = |method: &str, a: Value, b: Value| {
+            dispatch_method(&a, method, &[b], None, span, &ctx).unwrap()
+        };
+
+        assert_eq!(
+            call("diff_months", d(2024, 3, 15), d(2024, 1, 15)),
+            Some(Value::Integer(2))
+        );
+        assert_eq!(
+            call("diff_months", d(2024, 3, 14), d(2024, 1, 15)),
+            Some(Value::Integer(1))
+        );
+        assert_eq!(
+            call("diff_months", d(2024, 1, 15), d(2024, 3, 15)),
+            Some(Value::Integer(-2))
+        );
+        assert_eq!(
+            call("diff_months", d(2024, 1, 15), d(2024, 3, 14)),
+            Some(Value::Integer(-1))
+        );
+        assert_eq!(
+            call("diff_months", d(2024, 2, 29), d(2024, 1, 31)),
+            Some(Value::Integer(1))
+        );
+        assert_eq!(
+            call("diff_months", d(2023, 2, 28), d(2023, 1, 31)),
+            Some(Value::Integer(1))
+        );
+        assert_eq!(
+            call("diff_months", d(2024, 2, 28), d(2024, 1, 31)),
+            Some(Value::Integer(0))
+        );
+        assert_eq!(
+            call("diff_months", d(2024, 3, 15), d(2024, 3, 15)),
+            Some(Value::Integer(0))
+        );
+
+        assert_eq!(
+            call("diff_years", d(2024, 2, 29), d(2020, 2, 29)),
+            Some(Value::Integer(4))
+        );
+        assert_eq!(
+            call("diff_years", d(2025, 2, 28), d(2024, 2, 29)),
+            Some(Value::Integer(1))
+        );
+        assert_eq!(
+            call("diff_years", d(2023, 3, 14), d(2024, 3, 15)),
+            Some(Value::Integer(-1))
+        );
+    }
+
+    #[test]
+    fn format_date_invalid_format_returns_error_instead_of_panic() {
+        let stable = StableEvalContext::test_default();
+        let ctx = EvalContext::test_default_borrowed(&stable);
+        let err = dispatch_method(
+            &d(2024, 3, 15),
+            "format_date",
+            &[Value::String("%".into())],
+            None,
+            Span::new(0, 0),
+            &ctx,
+        )
+        .expect_err("dangling % format specifier must return EvalError");
+        assert!(matches!(err.kind, EvalErrorKind::ConversionFailed { .. }));
+    }
+
+    #[test]
+    fn string_replace_enforces_max_string_output() {
+        let stable = StableEvalContext::test_default();
+        let ctx = EvalContext::test_default_borrowed(&stable);
+        let big_repl = "x".repeat(MAX_STRING_OUTPUT / 2 + 1);
+        let err = dispatch_method(
+            &Value::String("aa".into()),
+            "replace",
+            &[Value::String("a".into()), Value::String(big_repl.into())],
+            None,
+            Span::new(0, 0),
+            &ctx,
+        )
+        .expect_err("replace exceeding MAX_STRING_OUTPUT must fail before allocation");
+        assert!(matches!(err.kind, EvalErrorKind::StringTooLarge { .. }));
     }
 }

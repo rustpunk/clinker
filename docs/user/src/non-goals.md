@@ -109,7 +109,7 @@ SQL is the right surface.
 Clinker ships with a deliberately small set of source and sink types:
 CSV, JSON, XML, fixed-width, EDIFACT, X12, HL7 v2, and SWIFT MT files,
 plus a finite-cursor REST source. Writing to a network endpoint is not
-supported: a REST Output sink
+supported: a REST Sink
 ([issue #224](https://github.com/rustpunk/clinker/issues/224)) and
 finite-cursor SQL sources and sinks
 ([#225](https://github.com/rustpunk/clinker/issues/225),
@@ -147,14 +147,14 @@ or vendor-native CDC like Snowflake Streams.
 
 ## What Clinker **is**
 
-For the positive framing, see the [Introduction](index.html) and
+For the positive framing, see the [Introduction](README.md) and
 [Key Concepts](getting-started/concepts.md). The short version:
 
 - A pure-Rust, single-binary, **bounded-memory batch DAG executor** for
   finite file and finite-cursor inputs.
 - Per-record evaluation through a directed acyclic graph of Source,
-  Transform, Aggregate, Route, Merge, Combine, Output, and Composition
-  nodes.
+  Transform, Aggregate, Route, Merge, Combine, Reshape, Cull, Envelope,
+  Sort, Sink, and Composition nodes.
 - Pipelines declared in YAML, transformation logic written in CXL (a
   custom per-record expression language).
 - One process, finite job, EOF-then-exit. Disk spill under memory

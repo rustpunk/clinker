@@ -139,7 +139,7 @@ impl<R: Read> EdifactReader<R> {
         self.tokenizer.set_charset(charset);
         let decoded = self.tokenizer.decode(raw)?;
 
-        let parsed = split_segment(&decoded, &delims);
+        let parsed = split_segment(&decoded, &delims)?;
         if parsed.tag != "UNB" {
             return Err(FormatError::Edifact(format!(
                 "interchange must begin with a UNB segment, found {:?}",
@@ -175,7 +175,7 @@ impl<R: Read> EdifactReader<R> {
                 }
             };
             let delims = self.tokenizer.delimiters();
-            let segment = split_segment(&raw, &delims);
+            let segment = split_segment(&raw, &delims)?;
 
             if self.interchange_closed {
                 return Err(FormatError::Edifact(format!(

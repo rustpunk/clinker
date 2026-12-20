@@ -13,12 +13,6 @@ Clinker uses structured exit codes to communicate the outcome of a pipeline run.
 | 4 | Infrastructure or retained cleanup debt | File/format failure, disk full, a `--lineage` export that failed in a way a retry may resolve — a reader that went away, a write that timed out, a volume that was out of space, or a flush that exceeded its deadline — an environment that refused the SIGINT/SIGTERM handler the run requires, in which case the run stops before reading or writing anything and the environment is what must change, or an attempt operation stopped with bounded, ambiguous, live, or otherwise retryable cleanup debt. This status never means completed-with-DLQ. |
 | 130 | Cancelled | Graceful SIGINT or SIGTERM cancellation won before publication, or a required `--machine` lifecycle record could not be written before publication. Final paths for the current attempt remain unchanged. |
 
-> **Known issue:** a command-line usage error (an unknown flag or a missing
-> argument) currently exits 2, the partial-success code, instead of 1, except
-> under `clinker attempts` ([#1372](https://github.com/rustpunk/clinker/issues/1372)). A scheduler that treats 2 as
-> "completed with dead letters" cannot tell the two apart yet; check stderr for a
-> usage message.
-
 For an ordinary standalone run, these statuses are the complete process
 result. A `--machine ndjson-v1` consumer must additionally require exactly one
 supported terminal event whose result and embedded exit, where present, match

@@ -1221,13 +1221,10 @@ fn run_terminal_outcome(error: &PipelineError) -> RunTerminalOutcome {
 }
 
 fn main() -> ExitCode {
-    let attempts_invocation = std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "attempts");
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(error) => {
-            let exit_code = if attempts_invocation && error.use_stderr() {
+            let exit_code = if error.use_stderr() {
                 1
             } else {
                 u8::try_from(error.exit_code()).unwrap_or(1)
@@ -1348,7 +1345,15 @@ fn main() -> ExitCode {
                             eprintln!("clinker: cannot write machine terminal event: {error}");
                         }
                     }
-                    render_pipeline_error(&e, &args.config);
+                    let resolved_env = args
+                        .env
+                        .clone()
+                        .or_else(|| std::env::var("CLINKER_ENV").ok());
+                    let mut extra_vars: Vec<(&str, &str)> = Vec::new();
+                    if let Some(ref env_name) = resolved_env {
+                        extra_vars.push(("CLINKER_ENV", env_name.as_str()));
+                    }
+                    render_pipeline_error(&e, &args.config, &extra_vars);
                     ExitCode::from(exit_code)
                 }
             }
@@ -1819,7 +1824,11 @@ fn render_plan_diagnostic(
 /// A `PlanDiagnostics` error renders one report per diagnostic so each keeps
 /// its own code, help paragraph, and source line; everything else renders as
 /// one report under the generic `clinker::pipeline_error` code.
-fn render_pipeline_error(err: &PipelineError, config_path: &std::path::Path) {
+fn render_pipeline_error(
+    err: &PipelineError,
+    config_path: &std::path::Path,
+    extra_vars: &[(&str, &str)],
+) {
     // Best-effort source attach. If the config file is unreadable
     // we still render the raw error via miette's graphical handler
     // so the user sees consistent formatting.
@@ -1839,18 +1848,13 @@ fn render_pipeline_error(err: &PipelineError, config_path: &std::path::Path) {
     // right line there. When a value did span lines the numberings diverge,
     // and rather than quote what is now the wrong line, the snippet is dropped
     // and the report renders without one.
-    let source_text = std::fs::read_to_string(config_path).ok();
+    let source_text = clinker_plan::yaml::read_bounded_to_string(config_path).ok();
     // Interpolated only to ask whether any substituted value carried a YAML
     // line break; the expanded text is dropped here and never rendered. A
     // substitution that fails means the config never parsed, so there are no
     // plan diagnostics to anchor and no snippet to lose.
-    //
-    // The `&[]` mirrors what the loader passes. Should a caller ever supply
-    // extra vars, they have to be threaded here too: a line break inside one
-    // would shift the loader's line numbering without shifting the numbering
-    // this asks about, and the snippet would quote the wrong line again.
     let anchor_text = source_text.as_deref().filter(|raw| {
-        clinker_plan::config::interpolate_env_vars_with_metadata(raw, &[])
+        clinker_plan::config::interpolate_env_vars_with_metadata(raw, extra_vars)
             .is_ok_and(|i| !i.shifted_lines)
     });
     let filename = config_path.to_string_lossy().into_owned();
@@ -2364,13 +2368,14 @@ fn publication_error_category(error: &clinker_exec::output::attempt::AttemptErro
 }
 
 fn run(args: &RunArgs, machine: Option<&MachineEmitter>) -> Result<u8, PipelineError> {
-    // Resolve CLINKER_ENV
-    if let Some(env_name) = args
+    // Resolve CLINKER_ENV without mutating process environment state.
+    let resolved_env = args
         .env
         .clone()
-        .or_else(|| std::env::var("CLINKER_ENV").ok())
-    {
-        unsafe { std::env::set_var("CLINKER_ENV", env_name) };
+        .or_else(|| std::env::var("CLINKER_ENV").ok());
+    let mut extra_vars: Vec<(&str, &str)> = Vec::new();
+    if let Some(ref env_name) = resolved_env {
+        extra_vars.push(("CLINKER_ENV", env_name.as_str()));
     }
 
     // Resolve workspace_root and pipeline_dir ONCE at the entry point so
@@ -2506,9 +2511,12 @@ fn run(args: &RunArgs, machine: Option<&MachineEmitter>) -> Result<u8, PipelineE
         .as_ref()
         .and_then(|res| res.source_patches())
         .unwrap_or(&empty_patches);
-    let mut pipeline_config =
-        clinker_plan::config::load_config_with_vars_and_patches(&args.config, &[], source_patches)
-            .map_err(PipelineError::Config)?;
+    let mut pipeline_config = clinker_plan::config::load_config_with_vars_and_patches(
+        &args.config,
+        &extra_vars,
+        source_patches,
+    )
+    .map_err(PipelineError::Config)?;
     apply_cli_force_policy(&mut pipeline_config, args.force);
     // Before the plan compiles, before any source is discovered, and before a
     // byte is staged: a construct this build cannot carry out is refused while
@@ -6467,7 +6475,7 @@ fn run_config(args: &ConfigArgs) -> Result<u8, Box<dyn std::error::Error>> {
     // A second read would reopen the file after validation, leaving a TOCTOU
     // window in which the resolved output could reflect different bytes than the
     // ones just validated.
-    let raw = std::fs::read_to_string(&args.config)
+    let raw = clinker_plan::yaml::read_bounded_to_string(&args.config)
         .map_err(|e| format!("{}: {e}", args.config.display()))?;
 
     // Validate before rewriting: a parse or schema error surfaces here rather
@@ -6557,11 +6565,10 @@ fn run_explain(args: &ExplainArgs) -> Result<(), Box<dyn std::error::Error>> {
             return Err("a pipeline path cannot be combined with --code".into());
         }
         let Some(entry) = registry_entry(code) else {
-            let mut valid: Vec<_> = REGISTRY.iter().map(|entry| entry.code).collect();
-            valid.sort_unstable();
+            let suggestions = nearest_diagnostic_codes(code, 3);
             return Err(format!(
-                "unknown diagnostic code '{code}'. Valid codes: {}",
-                valid.join(", ")
+                "unknown diagnostic code '{code}'. Nearest registered codes: {}. Run 'clinker explain --list' to browse all registered diagnostic codes.",
+                suggestions.join(", ")
             )
             .into());
         };
@@ -6580,7 +6587,7 @@ fn run_explain(args: &ExplainArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let field = args.field.as_ref().expect("one explain mode was selected");
 
-    let yaml = std::fs::read_to_string(config_path)?;
+    let yaml = clinker_plan::yaml::read_bounded_to_string(config_path)?;
     let interpolated = clinker_plan::config::interpolate_env_vars(&yaml, &[])
         .map_err(|e| format!("environment variable interpolation failed: {e}"))?;
     let mut pipeline_config: clinker_plan::config::PipelineConfig =
@@ -6653,14 +6660,14 @@ fn run_explain(args: &ExplainArgs) -> Result<(), Box<dyn std::error::Error>> {
         overlay_contributed(overlay_resolution.as_ref()),
     );
     let mut compiled_plan = pipeline_config.compile(&compile_ctx).map_err(|diags| {
-        render_pipeline_error(&plan_diagnostics(diags, anchors_trusted), config_path);
+        render_pipeline_error(&plan_diagnostics(diags, anchors_trusted), config_path, &[]);
         AlreadyReported
     })?;
 
     if let Some(res) = &overlay_resolution {
         let overlay = res.apply_config_and_vars(&mut compiled_plan, &pipeline_config);
         if let Err(e) = abort_on_overlay_errors(&overlay) {
-            render_pipeline_error(&e, config_path);
+            render_pipeline_error(&e, config_path, &[]);
             return Err(AlreadyReported.into());
         }
     }
@@ -6671,6 +6678,34 @@ fn run_explain(args: &ExplainArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     print!("{output}");
     Ok(())
+}
+
+/// Return up to `limit` registered diagnostic codes closest to `query` by
+/// ASCII case-insensitive Levenshtein distance (tie-broken lexicographically).
+fn nearest_diagnostic_codes(query: &str, limit: usize) -> Vec<&'static str> {
+    fn edit_distance(a: &[u8], b: &[u8]) -> usize {
+        let mut prev: Vec<usize> = (0..=b.len()).collect();
+        let mut curr = vec![0usize; b.len() + 1];
+        for (i, &ca) in a.iter().enumerate() {
+            curr[0] = i + 1;
+            let la = ca.to_ascii_lowercase();
+            for (j, &cb) in b.iter().enumerate() {
+                let cost = usize::from(la != cb.to_ascii_lowercase());
+                curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+            }
+            std::mem::swap(&mut prev, &mut curr);
+        }
+        prev[b.len()]
+    }
+
+    let q = query.as_bytes();
+    let mut ranked: Vec<(usize, &'static str)> = clinker_core_types::diagnostic::REGISTRY
+        .iter()
+        .map(|entry| (edit_distance(q, entry.code.as_bytes()), entry.code))
+        .collect();
+    ranked.sort_unstable();
+    ranked.truncate(limit);
+    ranked.into_iter().map(|(_, code)| code).collect()
 }
 
 /// Render the registry-owned portion shared byte-for-byte by list and code
@@ -6787,7 +6822,7 @@ fn compile_effective_plan(
     EffectivePlanError,
 > {
     use EffectivePlanError as E;
-    let yaml = std::fs::read_to_string(base_path)
+    let yaml = clinker_plan::yaml::read_bounded_to_string(base_path)
         .map_err(|e| E::Setup(format!("cannot read {}: {e}", base_path.display())))?;
     let interpolated = clinker_plan::config::interpolate_env_vars(&yaml, &[])
         .map_err(|e| E::Setup(format!("environment variable interpolation failed: {e}")))?;
@@ -6969,6 +7004,7 @@ fn run_channels_resolve(args: &ResolveArgs) -> Result<u8, Box<dyn std::error::Er
             render_pipeline_error(
                 &PipelineError::plan_diagnostics_unanchored(diags),
                 &args.target,
+                &[],
             );
             return Err(Box::new(AlreadyReported));
         }
@@ -7416,7 +7452,7 @@ fn set_manifest_label(
         ));
     }
 
-    let original = std::fs::read_to_string(manifest_path)
+    let original = clinker_plan::yaml::read_bounded_to_string(manifest_path)
         .map_err(|e| format!("reading {}: {e}", manifest_path.display()))?;
     // Parse-validate and read the current labels through the CH-2 model.
     let manifest = clinker_channel::ChannelManifest::load(manifest_path)

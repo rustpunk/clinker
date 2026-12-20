@@ -48,7 +48,7 @@ Verified facts:
 - **Channel/deployment layer:** `clinker-channel` owns catalog-backed channel target discovery, explicit group target sets, selector/forced-group admission, typed overlay resolution, dotted paths, and source staging copies. Every applied layer is canonicalized and contained beneath its admitted root; parsing and identity hashing consume one bounded buffer from the same open file. `CompiledPlan::channel_identity()` records the complete ordered pipeline/group/channel/per-target layer stack, not merely a channel name or one overlay hash.
 - **Schema workspace layer:** `clinker-schema` parses `.schema.yaml`, discovers schema files, builds `SchemaIndex`, and validates pipeline schema references.
 - **Lineage layer:** `clinker-lineage` walks a `CompiledPlan` to compute OpenLineage column-level lineage (DIRECT value derivation plus dataset-level INDIRECT influence, traced through composition bodies), owns canonical/catalog collection identity with standard subset and symlinks facets, and emits run events as NDJSON. External delivery has its own capped nonblocking queue, sink-owned worker, deadline, counters, and typed outcome; explicit `local_diagnostic_paths` remains a synchronous local-only compatibility mode.
-- **CLI layer:** `crates/clinker/src/main.rs` exposes `run`, `metrics`, `explain`, `channels`, `refactor`, and `config` commands through Clap and calls into plan/exec/channel/net/format/lineage code. At the observability edge it composes the admitted endpoint with plan-owned bounds before effects, owns one immutable `RunLifecycleFacts` source, and keeps OTLP and lineage workers and outcomes separate.
+- **CLI layer:** `crates/clinker/src/main.rs` exposes `run`, `guess`, `metrics`, `attempts`, `explain`, `channels`, `refactor`, and `config` commands through Clap and calls into plan/exec/channel/net/format/lineage code. At the observability edge it composes the admitted endpoint with plan-owned bounds before effects, owns one immutable `RunLifecycleFacts` source, and keeps OTLP and lineage workers and outcomes separate.
 - **Benchmark/test layer:** `clinker-bench-support` and `clinker-benchmarks` own generators, cached data, benchmark runners, and optional allocation instrumentation.
 
 ## Data Flow
@@ -259,7 +259,7 @@ making a compatibility claim or changing a re-export:
 - `clinker_net::build_rest_source`.
 - `clinker_schema::{parse_schema, parse_schema_file, build_workspace_schema_index, validate_pipeline}`.
 - `clinker_lineage::{column_lineage, dataset_identity, run_events, LiveRunEmitter, write_ndjson}`.
-- CLI commands in `crates/clinker/src/main.rs`: `run`, `metrics collect`, `explain`, `channels`, `refactor`, and `config`.
+- CLI commands in `crates/clinker/src/main.rs`: `run`, `guess`, `metrics collect`, `attempts`, `explain`, `channels`, `refactor`, and `config`.
 
 ## Ownership And Lifetime Patterns
 
@@ -288,7 +288,7 @@ Verified facts:
 
 Current guidance:
 
-- `tokio` exists in workspace dependencies, but current core pipeline execution is non-async. Adding async transport or a Tokio-driven executor is an architectural change, not a local refactor.
+- Workspace dependencies carry no async runtime (`tokio` is absent); core pipeline execution and network transports are synchronous, and adding an async runtime requires architectural approval.
 
 ## Serialization, Configuration, And Resource Loading
 

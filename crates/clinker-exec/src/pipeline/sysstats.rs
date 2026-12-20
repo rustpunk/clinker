@@ -279,34 +279,21 @@ fn io_counters_impl() -> Option<IoCounters> {
 
 #[cfg(target_os = "windows")]
 fn io_counters_impl() -> Option<IoCounters> {
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessIoCounters};
-
-    // The `IO_COUNTERS` struct lives under `Win32::System::Threading` in
-    // recent windows-sys; redeclare locally to avoid hunting feature flags.
-    #[repr(C)]
-    #[derive(Default)]
-    struct IoCountersRaw {
-        read_operation_count: u64,
-        write_operation_count: u64,
-        other_operation_count: u64,
-        read_transfer_count: u64,
-        write_transfer_count: u64,
-        other_transfer_count: u64,
-    }
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessIoCounters, IO_COUNTERS,
+    };
 
     // SAFETY: FFI to Win32. `GetCurrentProcess()` is a valid pseudo-handle.
-    // `GetProcessIoCounters` writes the IO_COUNTERS struct on success. Our
-    // local `IoCountersRaw` is `#[repr(C)]` and layout-compatible with the
-    // Win32 `IO_COUNTERS` definition.
+    // `GetProcessIoCounters` writes the `IO_COUNTERS` struct on success.
     unsafe {
-        let mut io = IoCountersRaw::default();
-        let ok = GetProcessIoCounters(GetCurrentProcess(), &mut io as *mut IoCountersRaw as *mut _);
+        let mut io = IO_COUNTERS::default();
+        let ok = GetProcessIoCounters(GetCurrentProcess(), &mut io);
         if ok == 0 {
             return None;
         }
         Some(IoCounters {
-            read_bytes: io.read_transfer_count,
-            write_bytes: io.write_transfer_count,
+            read_bytes: io.ReadTransferCount,
+            write_bytes: io.WriteTransferCount,
         })
     }
 }

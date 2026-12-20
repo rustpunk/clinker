@@ -817,12 +817,17 @@ fn logs_metrics_traces_and_fault_matrix() {
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind TLS fixture");
     let address = listener.local_addr().expect("TLS fixture address");
-    let handle = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept TLS fixture");
-        let _ = stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
-        let _ = stream.flush();
-    });
+    let handle = if tls_cpu_supported() {
+        Some(thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept TLS fixture");
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            let _ = stream.flush();
+        }))
+    } else {
+        drop(listener);
+        None
+    };
     let endpoint = admit_otlp_endpoint(&format!("https://{address}"))
         .expect("admit loopback HTTPS origin for TLS failure");
     let failure = send_otlp_json(
@@ -834,9 +839,28 @@ fn logs_metrics_traces_and_fault_matrix() {
         OtlpAuthentication::None,
     )
     .expect_err("plaintext collector on HTTPS origin must be a TLS failure");
-    handle.join().expect("join TLS fixture");
+    if let Some(handle) = handle {
+        handle.join().expect("join TLS fixture");
+    }
     assert_eq!(failure.kind(), OtlpDeliveryFailureKind::Tls);
     assert_eq!(failure.attempts(), 1);
+}
+
+fn tls_cpu_supported() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("aes")
+            && std::arch::is_x86_feature_detected!("pclmulqdq")
+            && std::arch::is_x86_feature_detected!("bmi1")
+            && (std::arch::is_x86_feature_detected!("adx")
+                || option_env!("VALGRIND_BUG_494162").is_some())
+            && std::arch::is_x86_feature_detected!("avx")
+            && std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        true
+    }
 }
 
 /// The specification names one success status, and a rejection is something a

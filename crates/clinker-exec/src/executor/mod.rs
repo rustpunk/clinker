@@ -863,8 +863,9 @@ impl PipelineExecutor {
         // lowering + full enrichment: source DAG / indices / output
         // projections / parallelism / correlation-sort / enforcer-
         // sort / node properties / aggregation-strategy / combine-
-        // strategy post-passes). The runtime `ExecutionPlanDag` comes
-        // straight off `validated_plan.dag()` — no re-compile.
+        // strategy post-passes). Direct execution off a pre-admitted
+        // `CompiledPlan::dag()` without calling `config.compile(...)`
+        // remains tracked under D-01..D-11.
         //
         // Aggregate lowering reads `group_by_indices` from
         // `typed.field_types`, which `bind_schema` already keyed and

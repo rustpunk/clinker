@@ -240,9 +240,9 @@ pub(crate) fn detect_retract_scope(
     // eagerly so the orchestrator's cascading-retraction loop can route
     // a source-row id discovered by deferred dispatch through every
     // aggregator's `retract_row` regardless of whether the initial
-    // detect pass surfaced any triggers. `retract_row` is idempotent on
-    // ids that don't appear in an aggregator's lineage — the lookup
-    // succeeds or returns "not found" which the recompute phase
+    // detect pass surfaced any triggers. `retract_row` returns
+    // `HashAggError::RowNotFound` for ids absent from an aggregator's
+    // retained groups, which `recompute_agg::retract_and_refinalize`
     // tolerates as a wide-fanout no-op. The lattice on
     // `node_properties` already encodes the per-source CK identity per
     // node, so the classification below stays consistent with the

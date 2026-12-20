@@ -144,11 +144,19 @@ impl SpillChargeGuard {
         if n == 0 {
             return false;
         }
-        let _ = self.bytes.fetch_update(
-            AtomicOrdering::Relaxed,
-            AtomicOrdering::Relaxed,
-            |current| Some(current.saturating_add(n)),
-        );
+        let mut current = self.bytes.load(AtomicOrdering::Relaxed);
+        loop {
+            let next = current.saturating_add(n);
+            match self.bytes.compare_exchange_weak(
+                current,
+                next,
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
         self.budget.record_spill_bytes(&self.node, n)
     }
 
@@ -164,15 +172,20 @@ impl SpillChargeGuard {
         if n == 0 {
             return;
         }
-        let released = self
-            .bytes
-            .fetch_update(
+        let mut current = self.bytes.load(AtomicOrdering::Relaxed);
+        let prev = loop {
+            let next = current.saturating_sub(n);
+            match self.bytes.compare_exchange_weak(
+                current,
+                next,
                 AtomicOrdering::Relaxed,
                 AtomicOrdering::Relaxed,
-                |current| Some(current.saturating_sub(n)),
-            )
-            .unwrap_or(0)
-            .min(n);
+            ) {
+                Ok(old) => break old,
+                Err(observed) => current = observed,
+            }
+        };
+        let released = prev.min(n);
         self.budget.release_spill_bytes(&self.node, released);
     }
 

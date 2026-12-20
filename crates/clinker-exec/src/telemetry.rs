@@ -2009,9 +2009,15 @@ impl Default for MetricCounters {
 impl MetricCounters {
     fn add(&self, key: MetricKey, delta: u64) {
         let counter = &self.values[key.index()];
-        let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-            Some(current.saturating_add(delta))
-        });
+        let mut current = counter.load(Ordering::Relaxed);
+        loop {
+            let next = current.saturating_add(delta);
+            match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     fn drain(&self) -> Vec<MetricPoint> {
@@ -2100,11 +2106,7 @@ impl RetainedAccounting {
                 self.high.fetch_add(bytes, Ordering::AcqRel);
             }
         }
-        let _ = self
-            .peak
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |peak| {
-                (total > peak).then_some(total)
-            });
+        self.peak.fetch_max(total, Ordering::AcqRel);
     }
 
     /// Replace the live accounting with a figure re-derived from the arena.

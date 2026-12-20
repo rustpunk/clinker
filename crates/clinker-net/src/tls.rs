@@ -26,3 +26,75 @@ pub(crate) fn config() -> ureq::tls::TlsConfig {
         )
         .build()
 }
+
+/// Error returned when the current CPU lacks instructions required by the
+/// bundled `rustls-graviola` TLS provider.
+///
+/// On `x86_64`, `graviola` runtime-asserts `aes`, `pclmulqdq`, `bmi1`, `adx`
+/// (unless built with `VALGRIND_BUG_494162`), `avx`, and `avx2` (roughly
+/// Intel Broadwell / AMD Zen, ~2015). Because release builds use
+/// `panic = "abort"`, transports call [`check_cpu_support`] or
+/// [`unsupported_cpu_static_reason`] before initiating a TLS handshake so
+/// unsupported hosts return a structured TLS error instead of aborting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct UnsupportedTlsCpuError {
+    reason: &'static str,
+}
+
+impl std::fmt::Display for UnsupportedTlsCpuError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason)
+    }
+}
+
+impl std::error::Error for UnsupportedTlsCpuError {}
+
+#[cfg(target_arch = "x86_64")]
+fn detect_unsupported_cpu_reason() -> Option<&'static str> {
+    use std::sync::OnceLock;
+    static REASON: OnceLock<Option<&'static str>> = OnceLock::new();
+    *REASON.get_or_init(|| {
+        if !std::arch::is_x86_feature_detected!("aes") {
+            Some("TLS provider (rustls-graviola) requires x86_64 CPU feature `aes`")
+        } else if !std::arch::is_x86_feature_detected!("pclmulqdq") {
+            Some("TLS provider (rustls-graviola) requires x86_64 CPU feature `pclmulqdq`")
+        } else if !std::arch::is_x86_feature_detected!("bmi1") {
+            Some("TLS provider (rustls-graviola) requires x86_64 CPU feature `bmi1`")
+        } else if !std::arch::is_x86_feature_detected!("adx")
+            && option_env!("VALGRIND_BUG_494162").is_none()
+        {
+            Some("TLS provider (rustls-graviola) requires x86_64 CPU feature `adx`")
+        } else if !std::arch::is_x86_feature_detected!("avx") {
+            Some("TLS provider (rustls-graviola) requires x86_64 CPU feature `avx`")
+        } else if !std::arch::is_x86_feature_detected!("avx2") {
+            Some("TLS provider (rustls-graviola) requires x86_64 CPU feature `avx2`")
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn detect_unsupported_cpu_reason() -> Option<&'static str> {
+    None
+}
+
+/// Return a static error message if this CPU cannot run `rustls-graviola`.
+#[allow(dead_code)]
+pub(crate) fn unsupported_cpu_static_reason() -> Result<(), &'static str> {
+    match detect_unsupported_cpu_reason() {
+        Some(reason) => Err(reason),
+        None => Ok(()),
+    }
+}
+
+/// Verify that this CPU supports the instructions required by
+/// `rustls-graviola` before attempting a TLS handshake.
+#[allow(dead_code)]
+pub(crate) fn check_cpu_support() -> Result<(), UnsupportedTlsCpuError> {
+    match detect_unsupported_cpu_reason() {
+        Some(reason) => Err(UnsupportedTlsCpuError { reason }),
+        None => Ok(()),
+    }
+}

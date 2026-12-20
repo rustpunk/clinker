@@ -223,7 +223,7 @@ pub fn parse_config_with_vars(
     path: &std::path::Path,
     extra_vars: &[(&str, &str)],
 ) -> Result<PipelineConfig, ConfigError> {
-    let yaml = std::fs::read_to_string(path)?;
+    let yaml = crate::yaml::read_bounded_to_string(path)?;
     parse_config_source(&yaml, extra_vars)
 }
 

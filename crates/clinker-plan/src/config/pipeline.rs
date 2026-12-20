@@ -2131,6 +2131,72 @@ impl PipelineConfig {
             ));
             e15y_present = true;
         }
+        // Mirror the top-level E15Y guard across every bound composition body:
+        // `composition.rs` sets retraction flags on body aggregates using the
+        // nearest upstream schema's `$ck.*` columns, so a relaxed
+        // `strategy: streaming` aggregate inside a composition body must fail
+        // here instead of reaching runtime `PipelineError::Internal`.
+        for body in artifacts.composition_bodies.values() {
+            for idx in body.graph.node_indices() {
+                let crate::plan::execution::PlanNode::Aggregation { name, config, .. } =
+                    &body.graph[idx]
+                else {
+                    continue;
+                };
+                if config.time_window.is_some()
+                    || !matches!(
+                        config.strategy,
+                        crate::config::AggregateStrategyHint::Streaming
+                    )
+                {
+                    continue;
+                }
+                let mut parent_ck: std::collections::BTreeSet<String> =
+                    std::collections::BTreeSet::new();
+                let mut cursor = idx;
+                while let Some(upstream) = body
+                    .graph
+                    .neighbors_directed(cursor, petgraph::Direction::Incoming)
+                    .next()
+                {
+                    if let Some(schema) = body.graph[upstream].stored_output_schema() {
+                        for (i, col) in schema.columns().iter().enumerate() {
+                            if matches!(
+                                schema.field_metadata(i),
+                                Some(clinker_record::FieldMetadata::SourceCorrelation { .. }),
+                            ) && let Some(field) = col.strip_prefix("$ck.")
+                            {
+                                parent_ck.insert(field.to_string());
+                            }
+                        }
+                        break;
+                    }
+                    cursor = upstream;
+                }
+                if !crate::plan::execution::group_by_omits_any_ck_field(
+                    &config.group_by,
+                    &parent_ck,
+                ) {
+                    continue;
+                }
+                diags.push(Diagnostic::error(
+                    "E15Y",
+                    format!(
+                        "E15Y aggregate {} has `strategy: streaming` but its \
+                         `group_by` omits at least one correlation-key field \
+                         visible upstream, which routes it through the retraction \
+                         protocol. Streaming aggregates emit per group-boundary \
+                         close, before correlation-commit, which defeats the \
+                         rollback window. Use `strategy: hash` (the default), or \
+                         include every correlation-key field in `group_by` so the \
+                         aggregate stays on the strict-collateral path.",
+                        name.quoted_name()
+                    ),
+                    LabeledSpan::primary(body.graph[idx].span(), String::new()),
+                ));
+                e15y_present = true;
+            }
+        }
         if e15y_present {
             return Err(diags);
         }

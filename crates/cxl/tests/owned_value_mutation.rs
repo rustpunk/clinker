@@ -101,11 +101,20 @@ impl AllocationAuthority for Ledger {
         owner: OwnerId,
         layout: Layout,
     ) -> Result<AllocationLease, ResourceError> {
-        self.used
-            .fetch_update(SeqCst, SeqCst, |used| {
-                used.checked_add(layout.size()).filter(|n| *n <= 1 << 20)
-            })
-            .map_err(|_| ResourceError::new(ResourceErrorKind::Budget, layout.size(), 0))?;
+        let mut used = self.used.load(SeqCst);
+        loop {
+            let Some(next) = used.checked_add(layout.size()).filter(|n| *n <= 1 << 20) else {
+                return Err(ResourceError::new(
+                    ResourceErrorKind::Budget,
+                    layout.size(),
+                    0,
+                ));
+            };
+            match self.used.compare_exchange_weak(used, next, SeqCst, SeqCst) {
+                Ok(_) => break,
+                Err(observed) => used = observed,
+            }
+        }
         AllocationLease::admitted(self, owner, layout.size())
     }
     fn release(&self, _: OwnerId, bytes: usize) {

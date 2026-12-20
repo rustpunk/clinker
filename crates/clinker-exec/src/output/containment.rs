@@ -2442,6 +2442,7 @@ mod platform {
         ) -> Result<BoundedEntries, ContainmentError> {
             let mut entries = Vec::new();
             let mut restart = true;
+            let mut storage = vec![0_u64; 8192];
             loop {
                 if entries.len() == limit {
                     return Ok(BoundedEntries {
@@ -2449,7 +2450,6 @@ mod platform {
                         complete: false,
                     });
                 }
-                let mut storage = vec![0_u64; 8192];
                 let mut status_block = unsafe { std::mem::zeroed::<IO_STATUS_BLOCK>() };
                 // SAFETY: the retained directory handle and storage remain valid
                 // for this synchronous, single-entry query.

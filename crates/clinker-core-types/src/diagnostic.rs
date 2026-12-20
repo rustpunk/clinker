@@ -137,13 +137,23 @@ const fn is_retired_terminal_code(code: &str) -> bool {
     bytes.len() == 4 && bytes[0] == b'E' && bytes[1] == b'3' && bytes[2] == b'7' && bytes[3] == b'6'
 }
 
+const fn is_retired_unused_code(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    bytes.len() == 4
+        && ((bytes[0] == b'E'
+            && bytes[1] == b'2'
+            && ((bytes[2] == b'1' && (bytes[3] == b'4' || bytes[3] == b'5'))
+                || (bytes[2] == b'2' && bytes[3] == b'1')))
+            || (bytes[0] == b'W' && bytes[1] == b'1' && bytes[2] == b'0' && bytes[3] == b'0'))
+}
+
 const fn is_composition_call_surface_code(code: &str) -> bool {
     let bytes = code.as_bytes();
     bytes.len() == 4 && bytes[0] == b'E' && bytes[1] == b'3' && bytes[2] == b'7' && bytes[3] == b'7'
 }
 
 const fn lifecycle_for_code(code: &str) -> DiagnosticLifecycle {
-    if is_retired_terminal_code(code) {
+    if is_retired_terminal_code(code) || is_retired_unused_code(code) {
         DiagnosticLifecycle::RetiredReserved
     } else {
         DiagnosticLifecycle::Active

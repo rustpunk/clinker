@@ -1181,7 +1181,17 @@ fn node_doc_sources(
                 None => BTreeSet::new(),
             }
         }
-        _ => union_doc_sources(dag, idx, doc_sources),
+        PlanNode::Transform { .. }
+        | PlanNode::Route { .. }
+        | PlanNode::Merge { .. }
+        | PlanNode::Sink { .. }
+        | PlanNode::Reshape { .. }
+        | PlanNode::Cull { .. }
+        | PlanNode::Envelope { .. }
+        | PlanNode::Sort { .. }
+        | PlanNode::Aggregation { .. }
+        | PlanNode::Composition { .. }
+        | PlanNode::CorrelationCommit { .. } => union_doc_sources(dag, idx, doc_sources),
     })
 }
 
@@ -1270,7 +1280,16 @@ fn visit_scope_dataset_nodes<'a>(
                     .collect();
                 visit_scope_dataset_nodes(compiled, &b.graph, &b.topo_order, &key, &seeded, visit);
             }
-            _ => {}
+            PlanNode::Transform { .. }
+            | PlanNode::Route { .. }
+            | PlanNode::Merge { .. }
+            | PlanNode::Reshape { .. }
+            | PlanNode::Cull { .. }
+            | PlanNode::Envelope { .. }
+            | PlanNode::Sort { .. }
+            | PlanNode::Aggregation { .. }
+            | PlanNode::CorrelationCommit { .. }
+            | PlanNode::Combine { .. } => {}
         }
     }
 }
@@ -2724,7 +2743,16 @@ fn node_indirect_influence(
                 IndirectSub::Join,
             );
         }
-        _ => {}
+        PlanNode::Source { .. }
+        | PlanNode::Transform { .. }
+        | PlanNode::Merge { .. }
+        | PlanNode::Envelope { .. }
+        | PlanNode::Composition { .. }
+        | PlanNode::CorrelationCommit { .. }
+        | PlanNode::Combine {
+            decomposed_predicate: None,
+            ..
+        } => {}
     }
 
     inf

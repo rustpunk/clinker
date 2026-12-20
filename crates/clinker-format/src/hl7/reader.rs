@@ -282,7 +282,7 @@ impl<R: Read> Hl7Reader<R> {
                 }
             };
             let delims = self.tokenizer.delimiters();
-            let segment = split_segment(&raw, &delims);
+            let segment = split_segment(&raw, &delims)?;
 
             if self.file_closed {
                 return Err(FormatError::Hl7(format!(
@@ -559,7 +559,7 @@ impl<R: Read + Send> FormatReader for Hl7Reader<R> {
             && let Some(pending) = self.pending_segment.as_ref()
         {
             let delims = self.tokenizer.delimiters();
-            let parsed = split_segment(pending, &delims);
+            let parsed = split_segment(pending, &delims)?;
             if parsed.tag == "FHS" {
                 self.fhs_fields = parsed.fields;
             }

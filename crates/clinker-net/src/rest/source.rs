@@ -136,9 +136,26 @@ impl RestRecordSource {
     ) -> Result<Self, FormatError> {
         let (admitted_origin, base_url) =
             continuation::authorize_initial(&cfg.url).map_err(continuation_format_error)?;
+        if base_url
+            .as_str()
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+            && let Err(err) = crate::tls::check_cpu_support()
+        {
+            return Err(FormatError::classified(
+                RequestFailure::Tls.classification_code(),
+                format!("rest source {:?}: {err}", source.name),
+            ));
+        }
+        let phase_timeout = Duration::from_secs(cfg.timeout_secs);
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .tls_config(crate::tls::config())
-            .timeout_global(Some(Duration::from_secs(cfg.timeout_secs)))
+            .timeout_global(Some(phase_timeout))
+            .timeout_connect(Some(phase_timeout))
+            .timeout_send_request(Some(phase_timeout))
+            .timeout_send_body(Some(phase_timeout))
+            .timeout_recv_response(Some(phase_timeout))
+            .timeout_recv_body(Some(phase_timeout))
             // Inspect status codes manually: 5xx is a retry, 4xx is fatal.
             .http_status_as_error(false)
             // Redirects are a server-directed request boundary. Disable ureq's
@@ -445,6 +462,17 @@ impl RestRecordSource {
             // exchange got and which host it ran on, and the same variants are
             // reachable from a peer that answered.
             let (retry_failure, peer_answered) = loop {
+                if url
+                    .as_str()
+                    .get(..8)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+                    && let Err(err) = crate::tls::check_cpu_support()
+                {
+                    return Err(FormatError::classified(
+                        RequestFailure::Tls.classification_code(),
+                        format!("rest source {:?}: {err}", self.source_name),
+                    ));
+                }
                 let request = self.request_for(&url);
                 let mut response = match request.call() {
                     Ok(response) => response,

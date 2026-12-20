@@ -72,10 +72,22 @@ pub fn rss_bytes() -> Option<u64> {
 
 #[cfg(target_os = "linux")]
 fn rss_bytes_impl() -> Option<u64> {
-    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    use std::io::Read;
+    use std::sync::OnceLock;
+
+    static PAGE_SIZE: OnceLock<Option<u64>> = OnceLock::new();
+    let page_size = (*PAGE_SIZE.get_or_init(|| {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` is thread-safe and takes no pointers.
+        let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        u64::try_from(raw).ok().filter(|&v| v > 0)
+    }))?;
+
+    let mut file = std::fs::File::open("/proc/self/statm").ok()?;
+    let mut buf = [0u8; 128];
+    let n = file.read(&mut buf).ok()?;
+    let statm = std::str::from_utf8(&buf[..n]).ok()?;
     let resident_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
-    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
-    Some(resident_pages * page_size)
+    resident_pages.checked_mul(page_size)
 }
 
 #[cfg(target_os = "macos")]
@@ -412,7 +424,7 @@ impl PauseSignal {
     /// `paused` but not yet parked still holds that mutex, so this
     /// resume cannot land in the gap and lose its notification.
     pub fn resume(&self) {
-        let _guard = self.mu.lock().unwrap();
+        let _guard = self.mu.lock().unwrap_or_else(|e| e.into_inner());
         self.paused.store(false, Ordering::Release);
         self.cv.notify_all();
     }
@@ -424,9 +436,9 @@ impl PauseSignal {
         if !self.is_paused() {
             return;
         }
-        let mut guard = self.mu.lock().unwrap();
+        let mut guard = self.mu.lock().unwrap_or_else(|e| e.into_inner());
         while self.is_paused() {
-            guard = self.cv.wait(guard).unwrap();
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
@@ -1387,6 +1399,11 @@ pub struct MemoryArbitrator {
     /// Linux / macOS / Windows for a live process so the sentinel is
     /// unambiguous.
     peak_rss: AtomicU64,
+    /// Stride counter used by `observe_throttled` on `should_spill()` /
+    /// `should_spill_self()` hot loops so `/proc/self/statm` is sampled on
+    /// entry and every 64th poll (or immediately whenever charged usage
+    /// exceeds the soft threshold) rather than on every poll call.
+    rss_poll_tick: AtomicU64,
     /// Optional disk-spill quota in bytes. `u64::MAX` = unlimited.
     /// Polled by spill operators alongside `should_spill()`. When
     /// cumulative spill bytes exceed this value the operator emits
@@ -1514,6 +1531,7 @@ impl MemoryArbitrator {
             spill_threshold_pct,
             resume_threshold_pct,
             peak_rss: AtomicU64::new(0),
+            rss_poll_tick: AtomicU64::new(0),
             max_spill_bytes: AtomicU64::new(u64::MAX),
             cumulative_spill_bytes: AtomicU64::new(0),
             per_stage_spill_bytes: Mutex::new(std::collections::BTreeMap::new()),
@@ -1556,6 +1574,19 @@ impl MemoryArbitrator {
     pub fn observe(&self) {
         if let Some(rss) = self.process_resident_bytes() {
             self.peak_rss.fetch_max(rss, Ordering::Relaxed);
+        }
+    }
+
+    /// Sample RSS on the first poll, whenever charged usage already exceeds
+    /// the soft limit, or every 64th poll. Cuts `/proc/self/statm` syscalls
+    /// inside hot per-batch loops while keeping explicit [`Self::observe`] and
+    /// [`Self::check_hard_limit`] immediate.
+    fn observe_throttled(&self) {
+        if self.peak_rss.load(Ordering::Relaxed) == 0
+            || self.sum_consumer_usage() > self.soft_limit()
+            || self.rss_poll_tick.fetch_add(1, Ordering::Relaxed) & 63 == 0
+        {
+            self.observe();
         }
     }
 
@@ -1662,7 +1693,7 @@ impl MemoryArbitrator {
     /// their footprint into a registered handle, so their growth trips
     /// this arm even with no RSS reading.
     pub fn should_spill(&self) -> bool {
-        self.observe();
+        self.observe_throttled();
         let soft = self.soft_limit();
         let tripped =
             self.peak_rss.load(Ordering::Relaxed) > soft || self.sum_consumer_usage() > soft;
@@ -1702,7 +1733,7 @@ impl MemoryArbitrator {
     /// when `rss_bytes()` is unavailable (see [`Self::should_spill`] for
     /// why the charged-byte arm is the RSS-independent backstop).
     pub fn should_spill_self(&self) -> bool {
-        self.observe();
+        self.observe_throttled();
         let soft = self.soft_limit();
         self.peak_rss.load(Ordering::Relaxed) > soft || self.sum_consumer_usage() > soft
     }
@@ -1950,11 +1981,19 @@ impl MemoryArbitrator {
     /// ([`Self::per_stage_spill_bytes_written`]), which no release lowers.
     pub fn record_spill_bytes(&self, node: &str, n: u64) -> bool {
         let ledger = self.admission.ledger.lock();
-        let _ =
-            self.cumulative_spill_bytes
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                    Some(cur.saturating_add(n))
-                });
+        let mut cur = self.cumulative_spill_bytes.load(Ordering::Relaxed);
+        let new_cumulative = loop {
+            let next = cur.saturating_add(n);
+            match self.cumulative_spill_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break next,
+                Err(observed) => cur = observed,
+            }
+        };
         {
             let mut per_stage = self
                 .per_stage_spill_bytes
@@ -1971,10 +2010,51 @@ impl MemoryArbitrator {
             let entry = written.entry(node.to_string()).or_insert(0);
             *entry = entry.saturating_add(n);
         }
-        self.cumulative_spill_bytes
-            .load(Ordering::Relaxed)
-            .saturating_add(ledger.disk)
-            > self.max_spill_bytes.load(Ordering::Relaxed)
+        new_cumulative.saturating_add(ledger.disk) > self.max_spill_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Pre-write reservation counterpart to [`Self::record_spill_bytes`].
+    ///
+    /// Checks whether charging `n` bytes would exceed `max_spill_bytes`
+    /// *before* mutating any counter. Returns `true` (cap exceeded) with all
+    /// counters unchanged when the reservation does not fit; otherwise charges
+    /// `n` atomically and returns `false`.
+    pub fn try_reserve_spill_bytes(&self, node: &str, n: u64) -> bool {
+        let ledger = self.admission.ledger.lock();
+        let cap = self.max_spill_bytes.load(Ordering::Relaxed);
+        let mut cur = self.cumulative_spill_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_add(n);
+            if next.saturating_add(ledger.disk) > cap {
+                return true;
+            }
+            match self.cumulative_spill_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(observed) => cur = observed,
+            }
+        }
+        {
+            let mut per_stage = self
+                .per_stage_spill_bytes
+                .lock()
+                .expect("per_stage_spill_bytes mutex poisoned");
+            let entry = per_stage.entry(node.to_string()).or_insert(0);
+            *entry = entry.saturating_add(n);
+        }
+        {
+            let mut written = self
+                .per_stage_spill_bytes_written
+                .lock()
+                .expect("per_stage_spill_bytes_written mutex poisoned");
+            let entry = written.entry(node.to_string()).or_insert(0);
+            *entry = entry.saturating_add(n);
+        }
+        false
     }
 
     /// Release `n` bytes previously charged via [`Self::record_spill_bytes`] for
@@ -2011,11 +2091,19 @@ impl MemoryArbitrator {
         if released == 0 {
             return;
         }
-        let _ =
-            self.cumulative_spill_bytes
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                    Some(cur.saturating_sub(released))
-                });
+        let mut cur = self.cumulative_spill_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_sub(released);
+            match self.cumulative_spill_bytes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(observed) => cur = observed,
+            }
+        }
     }
 
     /// Register a consumer that no single node owns with the arbitrator,
@@ -3223,6 +3311,24 @@ mod tests {
         assert!(!arbitrator.record_spill_bytes("sort", 1024));
         assert!(arbitrator.record_spill_bytes("sort", 1));
         assert_eq!(arbitrator.cumulative_spill_bytes(), 1025);
+    }
+
+    #[test]
+    fn test_try_reserve_spill_bytes_rejects_without_mutation() {
+        let arbitrator =
+            MemoryArbitrator::with_policy(512 * 1024 * 1024, 0.80, 0.70, Box::new(NoOpPolicy));
+        arbitrator.set_max_spill_bytes(1024).unwrap();
+        assert!(!arbitrator.try_reserve_spill_bytes("sort", 768));
+        assert_eq!(arbitrator.cumulative_spill_bytes(), 768);
+        assert!(arbitrator.try_reserve_spill_bytes("sort", 257));
+        assert_eq!(arbitrator.cumulative_spill_bytes(), 768);
+        assert_eq!(arbitrator.per_stage_spill_bytes().get("sort"), Some(&768));
+        assert_eq!(
+            arbitrator.per_stage_spill_bytes_written().get("sort"),
+            Some(&768)
+        );
+        assert!(!arbitrator.try_reserve_spill_bytes("sort", 256));
+        assert_eq!(arbitrator.cumulative_spill_bytes(), 1024);
     }
 
     #[test]

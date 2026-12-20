@@ -257,7 +257,15 @@ pub(crate) fn read_contained_layer<T>(
         ));
     }
 
-    let file = File::open(&canonical)
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
+    }
+    let file = options
+        .open(&canonical)
         .map_err(|error| layer_error(context, &canonical, format!("open failed: {error}")))?;
     let opened_metadata = file
         .metadata()

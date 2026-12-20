@@ -387,7 +387,7 @@ pub(crate) struct ParsedSegment {
 /// element's internal composite structure, not a data byte to decode).
 /// Repetition splitting is not performed — repetitions ride inside the
 /// element text verbatim.
-pub(crate) fn split_segment(raw: &str, delims: &Delimiters) -> ParsedSegment {
+pub(crate) fn split_segment(raw: &str, delims: &Delimiters) -> Result<ParsedSegment, FormatError> {
     let element = delims.element;
     let release = delims.release;
 
@@ -410,7 +410,7 @@ pub(crate) fn split_segment(raw: &str, delims: &Delimiters) -> ParsedSegment {
             continue;
         }
         if b == element {
-            parts.push(bytes_to_string(&current));
+            parts.push(bytes_to_string(&current)?);
             current.clear();
             continue;
         }
@@ -421,18 +421,25 @@ pub(crate) fn split_segment(raw: &str, delims: &Delimiters) -> ParsedSegment {
         // escape; keep it as literal data rather than dropping it.
         current.push(release);
     }
-    parts.push(bytes_to_string(&current));
+    parts.push(bytes_to_string(&current)?);
 
     let mut iter = parts.into_iter();
     let tag = iter.next().unwrap_or_default();
     let elements = iter.collect();
-    ParsedSegment { tag, elements }
+    Ok(ParsedSegment { tag, elements })
 }
 
-/// Reassemble interior `current` bytes into a `String`. The input is a
-/// UTF-8-validated segment slice, so this never fails.
-fn bytes_to_string(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
+/// Reassemble interior `current` bytes into a `String`, returning
+/// `FormatError::Edifact` if delimiter stripping ever broke UTF-8.
+fn bytes_to_string(bytes: &[u8]) -> Result<String, FormatError> {
+    std::str::from_utf8(bytes)
+        .map(str::to_owned)
+        .map_err(|err| {
+            FormatError::Edifact(format!(
+                "EDIFACT segment element contains invalid UTF-8 at byte offset {}",
+                err.valid_up_to()
+            ))
+        })
 }
 
 #[cfg(test)]
@@ -498,7 +505,7 @@ mod tests {
         assert_eq!(d.element, b'*');
         assert_eq!(d.terminator, b'~');
         assert_eq!(first, "UNB*UNOA|1");
-        let parsed = split_segment(&first, &d);
+        let parsed = split_segment(&first, &d).unwrap();
         assert_eq!(parsed.tag, "UNB");
         assert_eq!(parsed.elements, vec!["UNOA|1".to_string()]);
     }
@@ -511,7 +518,7 @@ mod tests {
         // the segment has two elements: "1+2" and "done".
         let mut t = tok(b"BGM+1?+2+done'");
         let raw = t.next_segment().unwrap().unwrap();
-        let parsed = split_segment(&raw, &t.delimiters());
+        let parsed = split_segment(&raw, &t.delimiters()).unwrap();
         assert_eq!(parsed.tag, "BGM");
         assert_eq!(parsed.elements, vec!["1+2".to_string(), "done".to_string()]);
     }
@@ -523,7 +530,7 @@ mod tests {
         // element decodes to clean "a'b".
         let mut t = tok(b"FTX+a?'b'");
         let raw = t.next_segment().unwrap().unwrap();
-        let parsed = split_segment(&raw, &t.delimiters());
+        let parsed = split_segment(&raw, &t.delimiters()).unwrap();
         assert_eq!(parsed.tag, "FTX");
         assert_eq!(parsed.elements, vec!["a'b".to_string()]);
     }
@@ -534,7 +541,7 @@ mod tests {
         // single clean '?' in the element value.
         let mut t = tok(b"FTX+a??b'");
         let raw = t.next_segment().unwrap().unwrap();
-        let parsed = split_segment(&raw, &t.delimiters());
+        let parsed = split_segment(&raw, &t.delimiters()).unwrap();
         assert_eq!(parsed.elements, vec!["a?b".to_string()]);
     }
 
@@ -544,7 +551,7 @@ mod tests {
         // element's composite structure. It is kept verbatim in the
         // element value, not decoded, so a composite element round-trips.
         let d = Delimiters::level_a();
-        let parsed = split_segment("UNB+UNOA:1", &d);
+        let parsed = split_segment("UNB+UNOA:1", &d).unwrap();
         assert_eq!(parsed.elements, vec!["UNOA:1".to_string()]);
     }
 
@@ -554,7 +561,7 @@ mod tests {
         // repetition separator, so a space inside an element is ordinary
         // text — `"ACME WIDGETS"` is one element, not two.
         let d = Delimiters::level_a();
-        let parsed = split_segment("NAD+BY+ACME WIDGETS", &d);
+        let parsed = split_segment("NAD+BY+ACME WIDGETS", &d).unwrap();
         assert_eq!(
             parsed.elements,
             vec!["BY".to_string(), "ACME WIDGETS".to_string()]
@@ -678,7 +685,7 @@ mod tests {
         assert_eq!(t.decode(raw).unwrap(), "UNB+UNOC:3+S+R");
         // The body segment now decodes under the armed Latin-1 charset.
         let nad = t.next_segment().unwrap().unwrap();
-        let parsed = split_segment(&nad, &t.delimiters());
+        let parsed = split_segment(&nad, &t.delimiters()).unwrap();
         assert_eq!(parsed.tag, "NAD");
         assert_eq!(parsed.elements, vec!["BY".to_string(), "Café".to_string()]);
     }

@@ -158,26 +158,20 @@ impl StableEvalContext {
     /// the executor's `state` node arm. Lazily allocates
     /// the per-file inner map on first write.
     pub fn set_source_var(&self, source_file: &Arc<str>, name: &str, value: Value) {
-        if let Ok(mut map) = self.source_vars.write() {
-            map.entry(Arc::clone(source_file))
-                .or_default()
-                .insert(name.to_string(), value);
-        }
+        let mut map = self.source_vars.write().unwrap_or_else(|e| e.into_inner());
+        map.entry(Arc::clone(source_file))
+            .or_default()
+            .insert(name.to_string(), value);
     }
 
     /// Create a minimal stable context for testing.
     pub fn test_default() -> Self {
+        let default_dt = chrono::NaiveDate::from_ymd_opt(2026, 1, 15)
+            .and_then(|d| d.and_hms_opt(12, 0, 0))
+            .expect("constant test date/time is valid");
         Self {
-            clock: Box::new(FixedClock(
-                chrono::NaiveDate::from_ymd_opt(2026, 1, 15)
-                    .unwrap()
-                    .and_hms_opt(12, 0, 0)
-                    .unwrap(),
-            )),
-            pipeline_start_time: chrono::NaiveDate::from_ymd_opt(2026, 1, 15)
-                .unwrap()
-                .and_hms_opt(12, 0, 0)
-                .unwrap(),
+            clock: Box::new(FixedClock(default_dt)),
+            pipeline_start_time: default_dt,
             pipeline_name: Arc::from("test_pipeline"),
             pipeline_execution_id: Arc::from("00000000-0000-0000-0000-000000000000"),
             pipeline_batch_id: Arc::from("test-batch-000"),
@@ -304,9 +298,8 @@ impl<'a> EvalContext<'a> {
             source_count: None,
             source_batch: test_default_source_batch(),
             ingestion_timestamp: chrono::NaiveDate::from_ymd_opt(2026, 1, 15)
-                .unwrap()
-                .and_hms_opt(12, 0, 0)
-                .unwrap(),
+                .and_then(|d| d.and_hms_opt(12, 0, 0))
+                .expect("constant test date/time is valid"),
             source_name: test_default_source_name(),
             doc_ctx: test_default_doc_ctx(),
         }
@@ -330,9 +323,8 @@ impl<'a> EvalContext<'a> {
             source_count: None,
             source_batch: test_default_source_batch(),
             ingestion_timestamp: chrono::NaiveDate::from_ymd_opt(2026, 1, 15)
-                .unwrap()
-                .and_hms_opt(12, 0, 0)
-                .unwrap(),
+                .and_then(|d| d.and_hms_opt(12, 0, 0))
+                .expect("constant test date/time is valid"),
             source_name: test_default_source_name(),
             doc_ctx: test_default_doc_ctx(),
         }

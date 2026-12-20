@@ -208,11 +208,15 @@ fn orchestrate_relaxed(
     let mut iteration_rows: Vec<detect::RetractRow> = initial_rows;
     loop {
         if iter >= cap {
-            panic!(
-                "cascading-retraction loop exceeded {cap} iterations; this is \
-                 a planner bug — each iteration must add at least one source \
-                 row to the trigger set, and source rows are bounded.",
-            );
+            return Err(PipelineError::Internal {
+                op: "correlation_commit",
+                node: String::new(),
+                detail: format!(
+                    "cascading-retraction loop exceeded {cap} iterations; \
+                     this is a planner bug — each iteration must add at least one source \
+                     row to the trigger set, and source rows are bounded."
+                ),
+            });
         }
         iter += 1;
         ctx.counters.retraction.iterations += 1;

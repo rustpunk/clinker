@@ -85,10 +85,14 @@ fn list_and_code_share_every_registry_descriptor_in_stable_order() {
 fn filters_are_exact_and_include_the_retired_reservation() {
     let retired = success(&["explain", "--list", "--status", "retired-reserved"]);
     let entries = listed_descriptors(&retired);
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0]["Code"], "E376");
-    assert_eq!(entries[0]["Category"], "terminal-authoring");
-    assert_eq!(entries[0]["Correction"], "type: sink");
+    let codes: Vec<&str> = entries.iter().map(|entry| entry["Code"]).collect();
+    assert_eq!(codes, vec!["E214", "E215", "E221", "E376", "W100"]);
+    let e376 = entries
+        .iter()
+        .find(|entry| entry["Code"] == "E376")
+        .expect("E376 must remain in retired-reserved set");
+    assert_eq!(e376["Category"], "terminal-authoring");
+    assert_eq!(e376["Correction"], "type: sink");
 
     let warnings = success(&["explain", "--list", "--category", "advisory"]);
     assert!(
@@ -139,8 +143,16 @@ fn unknown_codes_and_conflicting_or_absent_modes_fail() {
     let error = String::from_utf8_lossy(&unknown.stderr);
     assert!(error.contains("unknown diagnostic code 'E999'"));
     assert!(
-        error.contains("E376"),
-        "valid set comes from the leaf registry"
+        error.contains("Nearest registered codes:"),
+        "expected bounded nearest-code suggestions, got: {error}"
+    );
+    assert!(
+        error.contains("clinker explain --list"),
+        "expected hint to browse registered codes, got: {error}"
+    );
+    assert!(
+        !error.contains("E010, "),
+        "must not dump the full diagnostic registry on unknown code: {error}"
     );
 
     for args in [

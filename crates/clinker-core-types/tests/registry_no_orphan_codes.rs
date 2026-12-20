@@ -52,10 +52,19 @@ fn retired_terminal_spelling_has_one_reserved_descriptor() {
         .iter()
         .filter(|entry| entry.lifecycle == DiagnosticLifecycle::RetiredReserved)
         .collect();
+    let mut codes: Vec<_> = rows.iter().map(|entry| entry.code).collect();
+    codes.sort_unstable();
 
-    assert_eq!(rows.len(), 1, "a retired code cannot be silently reused");
-    let entry = rows[0];
-    assert_eq!(entry.code, "E376");
+    assert_eq!(
+        codes,
+        vec!["E214", "E215", "E221", "E376", "W100"],
+        "retired codes cannot be silently reused or added without updating this list"
+    );
+    let entry = rows
+        .iter()
+        .copied()
+        .find(|entry| entry.code == "E376")
+        .expect("E376 must remain reserved");
     assert_eq!(entry.severity, Severity::Error);
     assert_eq!(entry.category, DiagnosticCategory::TerminalAuthoring);
     assert_eq!(entry.retry_advice, RetryAdvice::DoNotRetry);

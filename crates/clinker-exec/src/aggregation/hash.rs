@@ -265,6 +265,14 @@ impl<S, H: std::hash::BuildHasher> GroupTable<S, H> {
             .map(|slot| &slot.state)
     }
 
+    /// Mutable state of the group `key`, if the table holds it. Hashes `key` once.
+    pub(crate) fn get_mut(&mut self, key: &[GroupByKey]) -> Option<&mut S> {
+        let hash = self.hash_key(key);
+        self.slots
+            .find_mut(hash, |slot| slot.hash == hash && slot.key[..] == *key)
+            .map(|slot| &mut slot.state)
+    }
+
     /// Whether the table holds the group `key`. Hashes `key` once.
     pub fn contains_key(&self, key: &[GroupByKey]) -> bool {
         self.get(key).is_some()
@@ -420,6 +428,14 @@ pub struct HashAggregator {
     /// Both tables start empty, and an empty [`GroupTable`] allocates
     /// nothing, so the strict path observes zero overhead.
     buffered_groups: GroupTable<BufferedGroupState>,
+    /// Optional `SourceRowId -> group keys` index populated only while
+    /// `keep_for_retraction()` is active (relaxed-CK aggregates). Turns
+    /// `retract_row` from `O(groups * rows)` into `O(1)` lookup per retracted
+    /// row and ensures a row fanned out into multiple groups retracts from all
+    /// of them. `None` on strict pipelines (zero allocation/overhead).
+    retract_row_keys: Option<
+        hashbrown::HashMap<crate::executor::stream_event::SourceRowId, Vec<Vec<GroupByKey>>>,
+    >,
     /// Mirror of `compiled.requires_buffer_mode`. Hoisted to a per-
     /// aggregator field so the hot loop dispatches without an
     /// `Arc<CompiledAggregate>` deref on every record.
@@ -567,6 +583,7 @@ impl HashAggregator {
             records_since_rss_check: 0,
             lineage,
             buffered_groups: GroupTable::new(),
+            retract_row_keys: None,
             buffer_mode,
             consumer_handle,
             reclaim_by_spill,
@@ -632,6 +649,20 @@ impl HashAggregator {
     /// stays until it drops.
     pub(crate) fn keep_for_retraction(&mut self) {
         self.leave_reclaim();
+        if self.retract_row_keys.is_none() {
+            let mut idx = hashbrown::HashMap::new();
+            for (k, state) in self.groups.iter() {
+                for &(row_id, _) in &state.input_rows {
+                    idx.entry(row_id).or_insert_with(Vec::new).push(k.clone());
+                }
+            }
+            for (k, state) in self.buffered_groups.iter() {
+                for &(row_id, _) in &state.input_rows {
+                    idx.entry(row_id).or_insert_with(Vec::new).push(k.clone());
+                }
+            }
+            self.retract_row_keys = Some(idx);
+        }
     }
 
     /// From here on no spill a reclaim pass could ask for frees anything:
@@ -821,12 +852,18 @@ impl HashAggregator {
         //    flat lineage vec without a parallel HashMap; the closure
         //    only fires for new groups, so existing keys keep their
         //    original index.
+        let retract_key_opt = self.retract_row_keys.is_some().then(|| key.clone());
         let next_group_idx = self.groups.len() as u32;
         let group_state = self.groups.entry_or_insert_with(key, || {
             let mut state = AggregatorGroupState::new(self.factory.create_accumulators());
             state.group_index = next_group_idx;
             state
         });
+        if let (Some(idx_map), Some(retract_key)) =
+            (self.retract_row_keys.as_mut(), retract_key_opt)
+        {
+            idx_map.entry(row_num).or_default().push(retract_key);
+        }
 
         // Track the minimum typed identity across every input record folded
         // into this group. `None` is the only empty-state representation.
@@ -1060,12 +1097,18 @@ impl HashAggregator {
         //    index stamping mirrors the fold-mode lineage path so the
         //    rollback step can address groups by index without a parallel
         //    HashMap lookup.
+        let retract_key_opt = self.retract_row_keys.is_some().then(|| key.clone());
         let next_group_idx = self.buffered_groups.len() as u32;
         let group_state = self.buffered_groups.entry_or_insert_with(key, || {
             let mut state = BufferedGroupState::new();
             state.group_index = next_group_idx;
             state
         });
+        if let (Some(idx_map), Some(retract_key)) =
+            (self.retract_row_keys.as_mut(), retract_key_opt)
+        {
+            idx_map.entry(row_num).or_default().push(retract_key);
+        }
 
         if group_state
             .representative_row
@@ -1185,7 +1228,7 @@ impl HashAggregator {
     ///   `Max`) recompute byte-identically to a feed-from-scratch over the
     ///   surviving rows.
     ///
-    /// Both paths return [`HashAggError::Spill`] when the row id is not
+    /// Both paths return [`HashAggError::RowNotFound`] when the row id is not
     /// found in any in-memory group; spilled groups cannot be retracted
     /// in-place because the on-disk encoding is finalized accumulator
     /// state. The orchestrator's degrade-fallback surface catches that
@@ -1204,80 +1247,69 @@ impl HashAggregator {
         }
 
         if self.buffer_mode {
-            for state in self.buffered_groups.values_mut() {
-                if let Some(idx) = state
-                    .input_rows
-                    .iter()
-                    .position(|(row_id, _)| *row_id == input_row_id)
-                {
-                    let removed = state.contributions.remove(idx);
-                    state.input_rows.remove(idx);
-                    state.representative_row =
-                        state.input_rows.iter().map(|(row_id, _)| *row_id).min();
-                    let row_charge = std::mem::size_of::<Value>().saturating_mul(removed.len())
-                        + removed.iter().map(Value::heap_size).sum::<usize>()
-                        + std::mem::size_of::<Vec<Value>>()
-                        + std::mem::size_of::<(crate::executor::stream_event::SourceRowId, Arc<str>)>(
-                        );
-                    self.sub_value_heap_bytes(row_charge);
-                    return Ok(());
+            let mut charges: Vec<usize> = Vec::new();
+            if let Some(ref mut idx_map) = self.retract_row_keys {
+                let Some(group_keys) = idx_map.remove(&input_row_id) else {
+                    return Err(HashAggError::RowNotFound(input_row_id));
+                };
+                for gkey in group_keys {
+                    if let Some(state) = self.buffered_groups.get_mut(&gkey)
+                        && let Some(charge) = retract_buffered_from_group(state, input_row_id)
+                    {
+                        charges.push(charge);
+                    }
+                }
+            } else {
+                for state in self.buffered_groups.values_mut() {
+                    if let Some(charge) = retract_buffered_from_group(state, input_row_id) {
+                        charges.push(charge);
+                    }
                 }
             }
-            return Err(HashAggError::Spill(format!(
-                "retract_row {input_row_id} not found in any buffered group"
-            )));
+            if charges.is_empty() {
+                return Err(HashAggError::RowNotFound(input_row_id));
+            }
+            for row_charge in charges {
+                self.sub_value_heap_bytes(row_charge);
+            }
+            return Ok(());
         }
 
-        // Lineage path: walk every group, find the row in `input_rows`,
-        // sub each binding's accumulator with the cached retract Value.
+        // Lineage path: look up matching group(s) via the retraction index
+        // when active (O(1)), or fall back to scanning all groups, and
+        // subtract each binding's accumulator using the cached retract Value.
         let bindings = self.factory.compiled().bindings.clone();
-        for state in self.groups.values_mut() {
-            let Some(idx) = state
-                .input_rows
-                .iter()
-                .position(|(row_id, _)| *row_id == input_row_id)
-            else {
-                continue;
+        let mut deltas: Vec<(usize, isize)> = Vec::new();
+        if let Some(ref mut idx_map) = self.retract_row_keys {
+            let Some(group_keys) = idx_map.remove(&input_row_id) else {
+                return Err(HashAggError::RowNotFound(input_row_id));
             };
-            let values = state.retract_values.remove(idx);
-            state.input_rows.remove(idx);
-            state.representative_row = state.input_rows.iter().map(|(row_id, _)| *row_id).min();
-            let mut value_cursor = 0usize;
-            let mut total_delta: isize = 0;
-            for (binding, acc) in bindings.iter().zip(state.row.iter_mut()) {
-                match &binding.arg {
-                    BindingArg::Pair(_, _) => {
-                        let v = values.get(value_cursor).cloned().unwrap_or(Value::Null);
-                        let w = values.get(value_cursor + 1).cloned().unwrap_or(Value::Null);
-                        total_delta += acc.sub_weighted(&v, &w);
-                        value_cursor += 2;
-                    }
-                    _ => {
-                        let v = values.get(value_cursor).cloned().unwrap_or(Value::Null);
-                        total_delta += acc.sub(&v);
-                        value_cursor += 1;
-                    }
+            for gkey in group_keys {
+                if let Some(state) = self.groups.get_mut(&gkey)
+                    && let Some(delta) = retract_lineage_from_group(state, &bindings, input_row_id)
+                {
+                    deltas.push(delta);
                 }
             }
-            // Apply the heap delta. The retract_values entry has already
-            // been removed; charge that off too.
-            let removed_row_charge = std::mem::size_of::<Value>().saturating_mul(values.len())
-                + values.iter().map(Value::heap_size).sum::<usize>()
-                + std::mem::size_of::<Vec<Value>>()
-                + std::mem::size_of::<(crate::executor::stream_event::SourceRowId, Arc<str>)>();
+        } else {
+            for state in self.groups.values_mut() {
+                if let Some(delta) = retract_lineage_from_group(state, &bindings, input_row_id) {
+                    deltas.push(delta);
+                }
+            }
+        }
+        if deltas.is_empty() {
+            return Err(HashAggError::RowNotFound(input_row_id));
+        }
+        for (removed_row_charge, total_delta) in deltas {
             self.sub_value_heap_bytes(removed_row_charge);
-            // Negative `total_delta` is a shrink; saturating-sub clamps
-            // at zero against the running total.
             if total_delta < 0 {
                 self.sub_value_heap_bytes((-total_delta) as usize);
             } else {
                 self.add_value_heap_bytes(total_delta as usize);
             }
-            return Ok(());
         }
-        Err(HashAggError::Spill(format!(
-            "retract_row {input_row_id} not found in any lineage group"
-        )))
+        Ok(())
     }
 
     /// Drive the aggregator to completion without consuming it. Used by
@@ -1470,6 +1502,9 @@ impl HashAggregator {
         // finalize time when a downstream caller asks for it.
         if let Some(lin) = self.lineage.as_mut() {
             lin.clear();
+        }
+        if let Some(idx_map) = self.retract_row_keys.as_mut() {
+            idx_map.clear();
         }
         Ok(())
     }
@@ -1878,6 +1913,60 @@ pub(crate) fn empty_global_fold_row(
     let empty_key: Vec<GroupByKey> = Vec::new();
     let state = AggregatorGroupState::new(factory.create_accumulators());
     finalize_group_inner(factory, output_schema, transform_name, &empty_key, &state)
+}
+
+fn retract_buffered_from_group(
+    state: &mut BufferedGroupState,
+    input_row_id: crate::executor::stream_event::SourceRowId,
+) -> Option<usize> {
+    let idx = state
+        .input_rows
+        .iter()
+        .position(|(row_id, _)| *row_id == input_row_id)?;
+    let removed = state.contributions.remove(idx);
+    state.input_rows.remove(idx);
+    state.representative_row = state.input_rows.iter().map(|(row_id, _)| *row_id).min();
+    let row_charge = std::mem::size_of::<Value>().saturating_mul(removed.len())
+        + removed.iter().map(Value::heap_size).sum::<usize>()
+        + std::mem::size_of::<Vec<Value>>()
+        + std::mem::size_of::<(crate::executor::stream_event::SourceRowId, Arc<str>)>();
+    Some(row_charge)
+}
+
+fn retract_lineage_from_group(
+    state: &mut AggregatorGroupState,
+    bindings: &[AggregateBinding],
+    input_row_id: crate::executor::stream_event::SourceRowId,
+) -> Option<(usize, isize)> {
+    let idx = state
+        .input_rows
+        .iter()
+        .position(|(row_id, _)| *row_id == input_row_id)?;
+    let values = state.retract_values.remove(idx);
+    state.input_rows.remove(idx);
+    state.representative_row = state.input_rows.iter().map(|(row_id, _)| *row_id).min();
+    let mut value_cursor = 0usize;
+    let mut total_delta: isize = 0;
+    for (binding, acc) in bindings.iter().zip(state.row.iter_mut()) {
+        match &binding.arg {
+            BindingArg::Pair(_, _) => {
+                let v = values.get(value_cursor).cloned().unwrap_or(Value::Null);
+                let w = values.get(value_cursor + 1).cloned().unwrap_or(Value::Null);
+                total_delta += acc.sub_weighted(&v, &w);
+                value_cursor += 2;
+            }
+            _ => {
+                let v = values.get(value_cursor).cloned().unwrap_or(Value::Null);
+                total_delta += acc.sub(&v);
+                value_cursor += 1;
+            }
+        }
+    }
+    let removed_row_charge = std::mem::size_of::<Value>().saturating_mul(values.len())
+        + values.iter().map(Value::heap_size).sum::<usize>()
+        + std::mem::size_of::<Vec<Value>>()
+        + std::mem::size_of::<(crate::executor::stream_event::SourceRowId, Arc<str>)>();
+    Some((removed_row_charge, total_delta))
 }
 
 #[cfg(test)]

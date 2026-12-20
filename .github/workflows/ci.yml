@@ -561,6 +561,15 @@ jobs:
       - name: Check AI documentation
         run: bash scripts/check-ai-docs.sh
 
+      - name: Check YAML chokepoint (D-22)
+        run: |
+          if rg -n 'serde_saphyr::from_str\b' crates/ tools/ --glob '*.rs' \
+              --glob '!crates/clinker-plan/src/yaml.rs' \
+              --glob '!tools/release-policy/src/yaml.rs'; then
+            echo "FAIL: direct serde_saphyr::from_str call outside yaml.rs chokepoint (D-22)" >&2
+            exit 1
+          fi
+
       - run: cargo fmt --all --check
         if: needs.changes.outputs.docs_only != 'true'
       # Two clippy passes. The first omits --all-targets on purpose: with

@@ -42,7 +42,7 @@ clinker-benchmarks -> clinker-bench-support + clinker-exec + clinker-plan + cxl
 clinker-scenarios -> (no workspace dependencies; dev-dependency of clinker)
 ```
 
-Important normal dependency edges from `cargo metadata --no-deps`: `cxl -> clinker-record`; `clinker-format -> clinker-record, cxl`; `clinker-plan -> clinker-core-types, clinker-format, clinker-record, cxl`; `clinker-exec -> clinker-core-types, clinker-format, clinker-plan, clinker-record, cxl`; `clinker-channel -> clinker-core-types, clinker-plan, clinker-record`; `clinker-net -> clinker-core-types, clinker-exec, clinker-format, clinker-plan, clinker-record`; `clinker -> clinker-channel, clinker-core-types, clinker-exec, clinker-format, clinker-plan, clinker-record`, plus `clinker-lineage` and `clinker-net` under the default features; `cxl-cli -> cxl, clinker-record`; `clinker-schema -> clinker-plan`; `clinker-lineage -> clinker-core-types, clinker-plan, clinker-record, cxl`.
+Important normal dependency edges from `cargo metadata --no-deps`: `cxl -> clinker-record`; `clinker-format -> clinker-record, cxl`; `clinker-plan -> clinker-core-types, clinker-format, clinker-record, cxl`; `clinker-exec -> clinker-core-types, clinker-format, clinker-plan, clinker-record, cxl`; `clinker-channel -> clinker-core-types, clinker-plan, clinker-record, cxl`; `clinker-net -> clinker-core-types, clinker-exec, clinker-format, clinker-plan, clinker-record`; `clinker -> clinker-channel, clinker-core-types, clinker-exec, clinker-format, clinker-plan, clinker-record, cxl`, plus `clinker-lineage` and `clinker-net` under the default features; `cxl-cli -> cxl, clinker-record`; `clinker-schema -> clinker-plan`; `clinker-lineage -> clinker-core-types, clinker-plan, clinker-record, cxl`.
 
 ### Shared failure taxonomy boundary
 
@@ -232,7 +232,7 @@ vocabulary](15_PRODUCTION_CONTRACTS.md#terminal-destination-vocabulary).
 - Role: Library crate plus integration tests and `channel_merge` bench.
 - Purpose: Manages channel files for multi-tenant pipeline/composition launches: discovering catalog targets, validating explicit pipeline/composition group target sets, deriving selector or forced groups within the admitted target subset, resolving one target's channel overlay and composition closure, validating config override paths, applying overlays, and staging source copies with reuse/crash-safety logic. Each applied layer is canonicalized and contained beneath its admitted root, then read, parsed, and hashed from one bounded buffer on the same open handle. Resolution stamps the complete ordered pipeline/group/channel/per-target layer identity on `CompiledPlan`.
 - Important public modules: `derivation`, `discovery`, `dotted`, `error`, `group`, `manifest`, `overlay`, `resolve`, `selector`, `staging_copy`.
-- Internal dependencies: `clinker-core-types`, `clinker-plan`, `clinker-record`.
+- Internal dependencies: `clinker-core-types`, `clinker-plan`, `clinker-record`, `cxl`.
 - Architecturally important external dependencies: `serde-saphyr`, `serde`, `serde_json`, `blake3`, `indexmap`, `tracing`, `thiserror`, `walkdir`, `uuid`, `tempfile`, `fs4`, Unix `nix`.
 - Known tests/examples/benches: `crates/clinker-channel/tests/overlay_resolution_test.rs`, `discovery_test.rs`, `channel_manifest_test.rs`, `group_parse_test.rs`, `source_patch_parse_test.rs`, `scoped_overlay_validation.rs`, `staging_reuse_concurrent.rs`; `scoped_overlay_validation` includes containment, single-open, target-admission, and complete-identity gates; `crates/clinker-channel/benches/channel_merge.rs`; the multitenant overlay workspace under `examples/multitenant/`.
 - Confidence: High.
@@ -257,14 +257,14 @@ vocabulary](15_PRODUCTION_CONTRACTS.md#terminal-destination-vocabulary).
 - Crate name: `clinker`
 - Path: `crates/clinker`
 - Role: Binary crate for the main CLI.
-- Purpose: Provides the user-facing ETL CLI that runs pipelines, performs dry-run/explain flows, applies channels, resolves memory/threads/output behavior, collects metrics, explains diagnostic codes, lists channels/groups, applies workspace-wide refactors (node rename), and prints resolved config (`config --resolved` expands multi-value shorthand to canonical form). It owns pre-effect observability composition, one immutable lifecycle-fact source, and separate finite OTLP and OpenLineage workers and outcomes.
-- Important public modules: `refactor` (workspace-wide rename support in `src/refactor.rs` + `src/refactor/`); the rest of the CLI lives in `src/main.rs`. Main symbols include `Cli`, `Commands`, `RunArgs`, `MetricsCommands`, `CollectArgs`, `ExplainArgs`, `ConfigArgs`, `RenameNodeArgs`, `ResolveArgs`, and `LintArgs`.
-- Internal dependencies: `clinker-channel`, `clinker-core-types`, `clinker-exec`, `clinker-format`, `clinker-plan`, `clinker-record`; plus `clinker-net` and `clinker-lineage`, which are optional.
+- Purpose: Provides the user-facing ETL CLI that runs pipelines, infers/writes concrete numeric source types (`guess`), performs dry-run/explain flows, applies channels, resolves memory/threads/output behavior, collects metrics, lists/inspects/purges attempts (`attempts`), explains diagnostic codes, lists channels/groups, applies workspace-wide refactors (node rename), and prints resolved config (`config --resolved` expands multi-value shorthand to canonical form). It owns pre-effect observability composition, one immutable lifecycle-fact source, and separate finite OTLP and OpenLineage workers and outcomes.
+- Important public modules: `refactor` (workspace-wide rename support in `src/refactor.rs` + `src/refactor/`); the rest of the CLI lives in `src/main.rs`. Main symbols include `Cli`, `Commands`, `RunArgs`, `GuessArgs`, `MetricsCommands`, `CollectArgs`, `AttemptsCommands`, `ExplainArgs`, `ConfigArgs`, `RenameNodeArgs`, `ResolveArgs`, and `LintArgs`.
+- Internal dependencies: `clinker-channel`, `clinker-core-types`, `clinker-exec`, `clinker-format`, `clinker-plan`, `clinker-record`, `cxl`; plus `clinker-net` and `clinker-lineage`, which are optional.
 - Features: `default = ["rest", "otlp", "lineage"]`. `rest` and `otlp` each pull `clinker-net` with its `transport` feature; `lineage` pulls `clinker-lineage`, which has no transport dependency and is a separate axis. `src/capability.rs` refuses a construct a build cannot carry out, at config validation and by name.
 - Architecturally important external dependencies: `clap`, `miette`, `tracing`, `tracing-subscriber`, `serde-saphyr`, `serde_json`, `indexmap`, `chrono`, `num_cpus`, `uuid`, `tempfile`.
 - Known tests/examples/benches: integration tests `crates/clinker/tests/atomic_output_test.rs`, `explain_provenance_test.rs`, `miette_rendering.rs`, `storage_config_cli.rs`; unit tests in `src/main.rs`; YAML examples under `examples/pipelines/` are primarily CLI-facing runnable examples.
 - Confidence: High.
-- Evidence: `crates/clinker/Cargo.toml`; `crates/clinker/src/main.rs` Clap command help for `run`, `metrics`, `explain`, `channels`, `refactor`, and `config`; uses `clinker_exec::executor::PipelineExecutor`.
+- Evidence: `crates/clinker/Cargo.toml`; `crates/clinker/src/main.rs` Clap command help for `run`, `guess`, `metrics`, `attempts`, `explain`, `channels`, `refactor`, and `config`; uses `clinker_exec::executor::PipelineExecutor`.
 
 ### clinker-schema
 

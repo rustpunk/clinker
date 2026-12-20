@@ -22,6 +22,15 @@ use std::net::TcpListener;
 /// peer rather than in setup. The assertion is on which side failed.
 #[test]
 fn a_tls_attempt_fails_at_the_peer_rather_than_in_provider_setup() {
+    if let Err(err) = clinker_net_test_tls::check_cpu_support() {
+        let message = err.to_string();
+        assert!(
+            message.contains("rustls-graviola") && message.contains("CPU feature"),
+            "unexpected pre-flight TLS CPU error message: {message}"
+        );
+        return;
+    }
+
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
     let port = listener.local_addr().expect("local addr").port();
 

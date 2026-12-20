@@ -562,7 +562,6 @@ dependencies = [
  "rust_decimal",
  "sad-chrono",
  "serde",
- "serde-saphyr",
  "serde_json",
  "serial_test",
  "tempfile",

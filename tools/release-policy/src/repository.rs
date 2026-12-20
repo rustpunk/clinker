@@ -154,7 +154,7 @@ fn verify_dependabot(path: &Path) -> Result<(), GateError> {
     let bytes = read_bounded(path, "read Dependabot configuration", MAX_INPUT_BYTES)?;
     let source =
         std::str::from_utf8(&bytes).map_err(|_| policy("Dependabot configuration is not UTF-8"))?;
-    let config: Dependabot = serde_saphyr::from_str(source)
+    let config: Dependabot = crate::yaml::from_str(source)
         .map_err(|error| policy(format!("Dependabot configuration is invalid: {error}")))?;
     if config.version != 2 || config.updates.len() != 1 {
         return Err(policy("Dependabot must contain one version 2 update"));

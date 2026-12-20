@@ -1,8 +1,10 @@
 //! YAML parser chokepoint.
 //!
-//! This module is the **single** entry point for YAML parsing in clinker.
-//! No other code path is permitted to call `serde_saphyr::from_str*` or
-//! construct a [`serde_saphyr::Budget`] directly. Two reasons:
+//! This module is the **single** entry point for YAML parsing in the Clinker
+//! workspace. No other code path is permitted to call `serde_saphyr::from_str*`
+//! or construct a [`serde_saphyr::Budget`] directly (the detached
+//! `tools/release-policy` crate carries its own mirrored `src/yaml.rs` helper
+//! with the same budget). Two reasons:
 //!
 //! 1. **Bus-factor mitigation.** `serde-saphyr` is pre-1.0 with a single
 //!    upstream maintainer. If we ever need to fork or replace it, this
@@ -98,6 +100,45 @@ where
         return Err(YamlError(make_oversize_error(yaml.len())));
     }
     serde_saphyr::from_str_with_options(yaml, budget_options()).map_err(YamlError)
+}
+
+/// Read up to [`MAX_INPUT_BYTES`] from a regular file path before parsing.
+///
+/// Rejects directories, FIFOs, devices, and files larger than
+/// [`MAX_INPUT_BYTES`] without buffering unbounded bytes into memory.
+pub fn read_bounded_bytes(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    read_bounded_bytes_with_limit(path, MAX_INPUT_BYTES)
+}
+
+/// Read up to [`MAX_INPUT_BYTES`] of UTF-8 text from a regular file path.
+pub fn read_bounded_to_string(path: &std::path::Path) -> std::io::Result<String> {
+    let bytes = read_bounded_bytes(path)?;
+    String::from_utf8(bytes)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+}
+
+fn read_bounded_bytes_with_limit(path: &std::path::Path, limit: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("'{}' is not a regular file", path.display()),
+        ));
+    }
+    let initial_cap = usize::try_from(metadata.len()).unwrap_or(limit).min(limit);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take((limit as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("'{}' exceeds the {limit}-byte input limit", path.display()),
+        ));
+    }
+    Ok(bytes)
 }
 
 /// Serialize a value back to YAML.
@@ -751,5 +792,24 @@ h: &h [*g,*g,*g,*g,*g,*g,*g,*g,*g,*g]
             ),
             Err(_) => { /* also acceptable: unknown tag rejection */ }
         }
+    }
+
+    #[test]
+    fn test_read_bounded_bytes_enforces_limit_and_regular_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ok_path = dir.path().join("ok.yaml");
+        std::fs::write(&ok_path, b"abc").expect("write ok");
+        assert_eq!(read_bounded_bytes_with_limit(&ok_path, 3).unwrap(), b"abc");
+
+        let big_path = dir.path().join("big.yaml");
+        std::fs::write(&big_path, b"abcd").expect("write big");
+        let err = read_bounded_bytes_with_limit(&big_path, 3)
+            .expect_err("file exceeding limit must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds the 3-byte input limit"));
+
+        let dir_err = read_bounded_bytes_with_limit(dir.path(), 16)
+            .expect_err("directory must be rejected as non-regular file");
+        assert_eq!(dir_err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

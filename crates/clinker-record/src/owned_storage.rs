@@ -1209,9 +1209,16 @@ impl std::error::Error for ResourceError {}
 pub struct OwnerId(pub u64);
 
 fn next_identity(counter: &AtomicU64) -> Result<u64, ResourceError> {
-    counter
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .map_err(|_| ResourceError::new(ResourceErrorKind::Authority, 1, 0))
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current
+            .checked_add(1)
+            .ok_or_else(|| ResourceError::new(ResourceErrorKind::Authority, 1, 0))?;
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(current),
+            Err(observed) => current = observed,
+        }
+    }
 }
 
 /// Provider boundary. Reserve/release must be synchronized and account the
@@ -1348,7 +1355,9 @@ impl AllocationLease {
 }
 impl Drop for AllocationLease {
     fn drop(&mut self) {
-        self.authority.release(self.owner, self.bytes);
+        if self.bytes != 0 {
+            self.authority.release(self.owner, self.bytes);
+        }
     }
 }
 
@@ -1779,18 +1788,23 @@ mod tests {
             layout: Layout,
         ) -> Result<AllocationLease, ResourceError> {
             self.check_cancelled()?;
-            self.used
-                .fetch_update(SeqCst, SeqCst, |used| {
-                    used.checked_add(layout.size())
-                        .filter(|next| *next <= self.limit)
-                })
-                .map_err(|used| {
-                    ResourceError::new(
+            let mut used = self.used.load(SeqCst);
+            loop {
+                let Some(next) = used
+                    .checked_add(layout.size())
+                    .filter(|next| *next <= self.limit)
+                else {
+                    return Err(ResourceError::new(
                         ResourceErrorKind::Budget,
                         layout.size(),
                         self.limit.saturating_sub(used),
-                    )
-                })?;
+                    ));
+                };
+                match self.used.compare_exchange_weak(used, next, SeqCst, SeqCst) {
+                    Ok(_) => break,
+                    Err(observed) => used = observed,
+                }
+            }
             AllocationLease::admitted(self, owner, layout.size())
         }
         fn release(&self, _: OwnerId, bytes: usize) {

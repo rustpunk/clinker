@@ -1049,7 +1049,7 @@ pub fn self_test(request: &SelfTestRequest) -> Result<String, GateError> {
     let workflow = read_regular(&request.workflow, "read filesystem CI workflow")?;
     let workflow = std::str::from_utf8(&workflow)
         .map_err(|_| policy("filesystem CI workflow is not UTF-8"))?;
-    let workflow: Value = serde_saphyr::from_str(workflow)
+    let workflow: Value = crate::yaml::from_str(workflow)
         .map_err(|_| policy("filesystem CI workflow YAML is malformed"))?;
     validate_workflow(&workflow)?;
 

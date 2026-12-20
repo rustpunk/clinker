@@ -386,15 +386,14 @@ nodes:
 /// override exists exactly to exercise this defensive contract under
 /// a synthetic small cap; production code never reads it.
 #[test]
-#[should_panic(expected = "cascading-retraction loop exceeded")]
-fn cascading_retraction_loop_cap_panics_with_documented_message() {
+fn cascading_retraction_loop_cap_returns_internal_error() {
     use crate::executor::commit::with_test_loop_cap;
     // Same shape as the convergence test in
     // `correlated_post_aggregate_retract::cascading_retraction_loop_converges_and_excludes_failing_partition`
     // — relaxed Aggregate + downstream Transform that fails on HR's
     // aggregate emit. Forcing cap=0 means the orchestrator's defensive
     // check fires before the first iteration body runs, exercising the
-    // panic-message contract without needing to provoke a real planner
+    // error contract without needing to provoke a real planner
     // regression.
     let yaml = r#"
 pipeline:
@@ -465,10 +464,21 @@ o3,HR,30
         ..Default::default()
     };
     let config = clinker_plan::config::parse_config(yaml).expect("parse");
-    with_test_loop_cap(0, || {
-        let _ =
-            PipelineExecutor::run_with_readers_writers(&config, readers, writers.into(), &params);
-    });
+    let err = with_test_loop_cap(0, || {
+        PipelineExecutor::run_with_readers_writers(&config, readers, writers.into(), &params)
+    })
+    .expect_err("loop cap overflow must return PipelineError::Internal");
+    assert!(
+        matches!(
+            err,
+            clinker_plan::error::PipelineError::Internal {
+                op: "correlation_commit",
+                ref detail,
+                ..
+            } if detail.contains("cascading-retraction loop exceeded")
+        ),
+        "unexpected error: {err:?}"
+    );
 }
 
 /// A converge that leaves without reaching its close still reports every
@@ -481,7 +491,7 @@ o3,HR,30
 /// emitted and then nothing — no span, no `started`, no counts — on exactly the
 /// run an operator went to the telemetry to explain.
 ///
-/// The cap panic is the one abnormal exit the crate can force deterministically
+/// The cap error is the one abnormal exit the crate can force deterministically
 /// from inside the loop; an ordinary `?` return leaves by the same path and the
 /// state is parked in the same place. `cap = 1` lets the first iteration run
 /// (which is what parks the state) and trips on the second.
@@ -597,19 +607,19 @@ identity_mode = "local_diagnostic_paths"
     };
     let config = clinker_plan::config::parse_config(yaml).expect("parse");
 
-    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        with_test_loop_cap(1, || {
-            let _ = PipelineExecutor::run_with_readers_writers(
-                &config,
-                readers,
-                writers.into(),
-                &params,
-            );
-        });
-    }));
+    let err = with_test_loop_cap(1, || {
+        PipelineExecutor::run_with_readers_writers(&config, readers, writers.into(), &params)
+    })
+    .expect_err("the fixture has to actually leave the loop");
     assert!(
-        unwound.is_err(),
-        "the fixture has to actually leave the loop"
+        matches!(
+            err,
+            clinker_plan::error::PipelineError::Internal {
+                op: "correlation_commit",
+                ..
+            }
+        ),
+        "unexpected error leaving loop cap: {err:?}"
     );
 
     let mut started = 0;

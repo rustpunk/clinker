@@ -218,9 +218,17 @@ struct Counters {
 
 impl Counters {
     fn increment(counter: &AtomicU64) {
-        let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-            Some(value.saturating_add(1))
-        });
+        let mut value = counter.load(Ordering::Relaxed);
+        loop {
+            let next = value.saturating_add(1);
+            if next == value {
+                break;
+            }
+            match counter.compare_exchange_weak(value, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(observed) => value = observed,
+            }
+        }
     }
 
     fn outcome(

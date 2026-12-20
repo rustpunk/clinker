@@ -1,9 +1,11 @@
 use std::collections::HashMap;
-use std::process;
+use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use clinker_record::owned_storage::{OwnedKey, OwnedMap, OwnedValues};
 use clinker_record::{RecordStorage, Value};
+use cxl::eval::{EvalContext, WallClock};
+use cxl::resolve::HashMapResolver;
 
 /// Dummy storage for no-window evaluation.
 struct NullStorage;
@@ -21,8 +23,6 @@ impl RecordStorage for NullStorage {
         0
     }
 }
-use cxl::eval::{EvalContext, WallClock};
-use cxl::resolve::HashMapResolver;
 
 #[derive(Parser)]
 #[command(
@@ -105,7 +105,7 @@ style across CXL source files.")]
     },
 }
 
-fn main() {
+fn main() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {
@@ -120,12 +120,12 @@ fn main() {
     }
 }
 
-fn cmd_check(file: &str) {
+fn cmd_check(file: &str) -> ExitCode {
     let source = match std::fs::read_to_string(file) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: cannot read '{}': {}", file, e);
-            process::exit(2);
+            return ExitCode::from(2);
         }
     };
 
@@ -140,7 +140,7 @@ fn cmd_check(file: &str) {
                 eprintln!("  help: {}", err.how_to_fix);
             }
         }
-        process::exit(1);
+        return ExitCode::from(1);
     }
 
     // Extract field names from the AST (rough: collect FieldRef names)
@@ -159,7 +159,7 @@ fn cmd_check(file: &str) {
                     eprintln!("  help: {}", help);
                 }
             }
-            process::exit(1);
+            return ExitCode::from(1);
         }
     };
 
@@ -168,7 +168,7 @@ fn cmd_check(file: &str) {
     match cxl::typecheck::type_check(resolved, &empty_row) {
         Ok(_) => {
             eprintln!("ok: {} is valid", file);
-            process::exit(0);
+            ExitCode::SUCCESS
         }
         Err(diags) => {
             for d in &diags {
@@ -182,12 +182,17 @@ fn cmd_check(file: &str) {
                 }
             }
             let has_errors = diags.iter().any(|d| !d.is_warning);
-            process::exit(if has_errors { 1 } else { 0 });
+            ExitCode::from(if has_errors { 1 } else { 0 })
         }
     }
 }
 
-fn cmd_eval(file: Option<&str>, expr: Option<&str>, record_json: Option<&str>, fields: &[String]) {
+fn cmd_eval(
+    file: Option<&str>,
+    expr: Option<&str>,
+    record_json: Option<&str>,
+    fields: &[String],
+) -> ExitCode {
     // Get CXL source from file or inline expression
     let source = if let Some(expr) = expr {
         expr.to_string()
@@ -196,12 +201,12 @@ fn cmd_eval(file: Option<&str>, expr: Option<&str>, record_json: Option<&str>, f
             Ok(s) => s,
             Err(e) => {
                 eprintln!("error: cannot read '{}': {}", file, e);
-                process::exit(2);
+                return ExitCode::from(2);
             }
         }
     } else {
         eprintln!("error: provide a file path or use -e for inline expression");
-        process::exit(2);
+        return ExitCode::from(2);
     };
 
     let source_name = file.unwrap_or("<inline>");
@@ -212,7 +217,7 @@ fn cmd_eval(file: Option<&str>, expr: Option<&str>, record_json: Option<&str>, f
             Ok(v) => v,
             Err(e) => {
                 eprintln!("error: invalid JSON record: {}", e);
-                process::exit(2);
+                return ExitCode::from(2);
             }
         };
         match json_value {
@@ -222,20 +227,19 @@ fn cmd_eval(file: Option<&str>, expr: Option<&str>, record_json: Option<&str>, f
                 .collect(),
             _ => {
                 eprintln!("error: --record must be a JSON object");
-                process::exit(2);
+                return ExitCode::from(2);
             }
         }
     } else if !fields.is_empty() {
-        fields
-            .iter()
-            .map(|f| {
-                let (name, value) = f.split_once('=').unwrap_or_else(|| {
-                    eprintln!("error: --field must be name=value, got '{}'", f);
-                    process::exit(2);
-                });
-                (name.to_string(), parse_field_value(value))
-            })
-            .collect()
+        let mut map = HashMap::with_capacity(fields.len());
+        for f in fields {
+            let Some((name, value)) = f.split_once('=') else {
+                eprintln!("error: --field must be name=value, got '{}'", f);
+                return ExitCode::from(2);
+            };
+            map.insert(name.to_string(), parse_field_value(value));
+        }
+        map
     } else {
         HashMap::new()
     };
@@ -246,18 +250,30 @@ fn cmd_eval(file: Option<&str>, expr: Option<&str>, record_json: Option<&str>, f
     let parsed = cxl::parser::Parser::parse(&source);
     if !parsed.errors.is_empty() {
         for err in &parsed.errors {
-            eprintln!("error[parse]: {}", err.message);
+            eprintln!(
+                "error[parse]: {} (at {}:{})",
+                err.message, source_name, err.span.start
+            );
+            if !err.how_to_fix.is_empty() {
+                eprintln!("  help: {}", err.how_to_fix);
+            }
         }
-        process::exit(1);
+        return ExitCode::from(1);
     }
 
     let resolved = match cxl::resolve::resolve_program(parsed.ast, &field_refs, parsed.node_count) {
         Ok(r) => r,
         Err(diags) => {
             for d in &diags {
-                eprintln!("error[resolve]: {}", d.message);
+                eprintln!(
+                    "error[resolve]: {} (at {}:{})",
+                    d.message, source_name, d.span.start
+                );
+                if let Some(help) = &d.help {
+                    eprintln!("  help: {}", help);
+                }
             }
-            process::exit(1);
+            return ExitCode::from(1);
         }
     };
 
@@ -268,10 +284,16 @@ fn cmd_eval(file: Option<&str>, expr: Option<&str>, record_json: Option<&str>, f
         Err(diags) => {
             for d in &diags {
                 if !d.is_warning {
-                    eprintln!("error[typecheck]: {}", d.message);
+                    eprintln!(
+                        "error[typecheck]: {} (at {}:{})",
+                        d.message, source_name, d.span.start
+                    );
+                    if let Some(help) = &d.help {
+                        eprintln!("  help: {}", help);
+                    }
                 }
             }
-            process::exit(1);
+            return ExitCode::from(1);
         }
     };
 
@@ -324,6 +346,7 @@ fn cmd_eval(file: Option<&str>, expr: Option<&str>, record_json: Option<&str>, f
     match evaluator.eval_record::<NullStorage>(&ctx, &resolver, None) {
         Ok(cxl::eval::EvalResult::Emit { fields, .. }) => {
             print_record_json(fields);
+            ExitCode::SUCCESS
         }
         Ok(cxl::eval::EvalResult::EmitMany { records }) => {
             // `emit each` fan-out: one input record produced several output
@@ -344,6 +367,7 @@ fn cmd_eval(file: Option<&str>, expr: Option<&str>, record_json: Option<&str>, f
                 "{}",
                 serde_json::to_string_pretty(&serde_json::Value::Array(json_array)).unwrap()
             );
+            ExitCode::SUCCESS
         }
         Ok(cxl::eval::EvalResult::Skip(reason)) => {
             // A `filter` predicate or `distinct` check excluded the record;
@@ -355,10 +379,11 @@ fn cmd_eval(file: Option<&str>, expr: Option<&str>, record_json: Option<&str>, f
             };
             eprintln!("note: record {}", why);
             println!("{{}}");
+            ExitCode::SUCCESS
         }
         Err(e) => {
             eprintln!("error[eval]: {}", e);
-            process::exit(1);
+            ExitCode::from(1)
         }
     }
 }
@@ -396,27 +421,34 @@ fn parse_field_value(s: &str) -> Value {
     Value::String(s.into())
 }
 
-fn cmd_fmt(file: &str) {
+fn cmd_fmt(file: &str) -> ExitCode {
     let source = match std::fs::read_to_string(file) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: cannot read '{}': {}", file, e);
-            process::exit(2);
+            return ExitCode::from(2);
         }
     };
 
     let parsed = cxl::parser::Parser::parse(&source);
     if !parsed.errors.is_empty() {
         for err in &parsed.errors {
-            eprintln!("error[parse]: {}", err.message);
+            eprintln!(
+                "error[parse]: {} (at {}:{})",
+                err.message, file, err.span.start
+            );
+            if !err.how_to_fix.is_empty() {
+                eprintln!("  help: {}", err.how_to_fix);
+            }
         }
-        process::exit(1);
+        return ExitCode::from(1);
     }
 
     // Simple pretty-print: re-emit each statement
     for stmt in &parsed.ast.statements {
         println!("{}", format_statement(stmt));
     }
+    ExitCode::SUCCESS
 }
 
 // ── Helpers ──────────────────────────────────────────────────
@@ -862,8 +894,46 @@ mod tests {
         assert_eq!(score_obj.get("kind"), Some(&Value::String("bonus".into())));
     }
 
-    // Note: cmd_check/cmd_eval/cmd_fmt call process::exit() and cannot be tested
-    // as unit tests. The logic is tested via direct evaluator calls below.
+    #[test]
+    fn test_cmd_handlers_return_expected_exit_codes() {
+        assert_eq!(
+            cmd_check("/nonexistent/clinker_missing.cxl"),
+            ExitCode::from(2)
+        );
+        assert_eq!(
+            cmd_fmt("/nonexistent/clinker_missing.cxl"),
+            ExitCode::from(2)
+        );
+        assert_eq!(cmd_eval(None, None, None, &[]), ExitCode::from(2));
+        assert_eq!(
+            cmd_eval(None, Some("emit x = 1"), Some("not json"), &[]),
+            ExitCode::from(2)
+        );
+        assert_eq!(
+            cmd_eval(
+                None,
+                Some("emit x = 1"),
+                None,
+                &["missing_equals".to_string()]
+            ),
+            ExitCode::from(2)
+        );
+        assert_eq!(
+            cmd_eval(None, Some("emit x = 1 +"), None, &[]),
+            ExitCode::from(1)
+        );
+        assert_eq!(
+            cmd_eval(
+                None,
+                Some(
+                    "emit m = #2024-03-14#.diff_months(#2024-01-15#)\nemit y = #2024-02-29#.diff_years(#2020-02-29#)"
+                ),
+                None,
+                &[]
+            ),
+            ExitCode::SUCCESS
+        );
+    }
 
     #[test]
     fn test_cxl_eval_simple_expr_via_evaluator() {
