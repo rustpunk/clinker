@@ -149,6 +149,7 @@ fn run_target_smoke(dir_name: &str, seed_init: u64, mutations: usize, target: fn
 
 #[test]
 fn yaml_config_corpus_and_mutations() {
+    fuzz_yaml_config(b"pipeline:\n  name: \0bad\n$$x\0");
     run_target_smoke("yaml", 0x5941_4d4c_0001_0001, 2000, fuzz_yaml_config);
 }
 

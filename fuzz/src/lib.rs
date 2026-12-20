@@ -60,15 +60,7 @@ pub fn fuzz_yaml_config(data: &[u8]) {
         return;
     };
     let _ = clinker_plan::yaml::from_str::<serde_json::Value>(text);
-    // Known issue: `clinker_plan::config::parse_config` currently trips a
-    // `debug_assert!(!yaml.contains('\0'))` in
-    // `crates/clinker-plan/src/config/error.rs:112` (and silently rewrites NUL
-    // bytes during `$$` escaping in release builds). Keep fuzzing
-    // `yaml::from_str` with NUL bytes while guarding `parse_config` until that
-    // function rejects or escapes NUL bytes properly.
-    if !text.contains('\0') {
-        let _ = clinker_plan::config::parse_config(text);
-    }
+    let _ = clinker_plan::config::parse_config(text);
 }
 
 /// Fuzz the CXL lexer, parser, AST builder, resolver, and type checker.
