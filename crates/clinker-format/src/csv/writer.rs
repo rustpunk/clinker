@@ -381,7 +381,7 @@ impl CsvEncoder {
         }
         let _json_error = if join.is_some_and(|j| j.policy == OnConflict::EncodeJson) {
             validate_csv_json(value, column, scope, 0)?;
-            // serde_json 1.0.149 ErrorImpl owns ErrorCode + two usize positions.
+            // serde_json 1.0.157 ErrorImpl owns ErrorCode + two usize positions.
             // ErrorCode has unit variants, Box<str>, or io::Error. This layout
             // includes a usize discriminant AND both payloads, with their
             // alignment/padding, so it conservatively covers the sole box.

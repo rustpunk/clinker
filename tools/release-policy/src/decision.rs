@@ -53,10 +53,10 @@ const AUTHORIZATION_IDENTITY_FIELDS: [&str; 9] = [
 ];
 const DEPENDENCY_METADATA_LIMIT: u64 = 4 * 1024 * 1024;
 const DEPENDENCY_STDERR_LIMIT: usize = 64 * 1024;
-const SERDE_JSON_VERSION: &str = "1.0.149";
+const SERDE_JSON_VERSION: &str = "1.0.157";
 const FS4_VERSION: &str = "1.1.0";
 const SERDE_JSON_ID: &str =
-    "registry+https://github.com/rust-lang/crates.io-index#serde_json@1.0.149";
+    "registry+https://github.com/rust-lang/crates.io-index#serde_json@1.0.157";
 const FS4_ID: &str = "registry+https://github.com/rust-lang/crates.io-index#fs4@1.1.0";
 const RUSTIX_ID: &str = "registry+https://github.com/rust-lang/crates.io-index#rustix@1.1.4";
 const BITFLAGS_ID: &str = "registry+https://github.com/rust-lang/crates.io-index#bitflags@2.11.0";
@@ -205,7 +205,7 @@ fn verify_serde_json_contract(
     let serde_id = metadata_string_field(serde_package, "id", "serde_json package")?;
     if serde_id != SERDE_JSON_ID {
         return Err(policy(
-            "serde_json 1.0.149 resolved from an unapproved source",
+            "serde_json 1.0.157 resolved from an unapproved source",
         ));
     }
     let serde_node = exact_node(nodes, serde_id)?;
@@ -213,6 +213,7 @@ fn verify_serde_json_contract(
         serde_node,
         "features",
         &[
+            "alloc",
             "arbitrary_precision",
             "default",
             "indexmap",

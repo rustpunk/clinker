@@ -424,12 +424,13 @@ fn dependency_capability_feature_and_consumer_drift_rejects() {
     dependency_metadata_rejected(&raw_value);
 
     let mut missing_resolved_precision = baseline.clone();
-    metadata_node_mut(&mut missing_resolved_precision, "#serde_json@1.0.149")["features"] =
-        json!(["default", "indexmap", "preserve_order", "std"]);
+    metadata_node_mut(&mut missing_resolved_precision, "#serde_json@1.0.157")["features"] =
+        json!(["alloc", "default", "indexmap", "preserve_order", "std"]);
     dependency_metadata_rejected(&missing_resolved_precision);
 
     let mut extra_resolved_feature = baseline.clone();
-    metadata_node_mut(&mut extra_resolved_feature, "#serde_json@1.0.149")["features"] = json!([
+    metadata_node_mut(&mut extra_resolved_feature, "#serde_json@1.0.157")["features"] = json!([
+        "alloc",
         "arbitrary_precision",
         "default",
         "indexmap",
@@ -473,8 +474,8 @@ fn dependency_capability_feature_and_consumer_drift_rejects() {
     dependency_metadata_rejected(&wrong_fs4_feature);
 
     let mut version_drift = baseline.clone();
-    metadata_package_mut(&mut version_drift, "serde_json", Some("1.0.149"))["version"] =
-        json!("1.0.150");
+    metadata_package_mut(&mut version_drift, "serde_json", Some("1.0.157"))["version"] =
+        json!("1.0.158");
     dependency_metadata_rejected(&version_drift);
 }
 

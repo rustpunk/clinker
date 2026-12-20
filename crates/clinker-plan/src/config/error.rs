@@ -78,8 +78,8 @@ pub struct Interpolation {
 /// runtime vars. This allows channel variables to shadow system env vars.
 ///
 /// `$${VAR}` produces literal `${VAR}` (escape, same as Docker Compose /
-/// Kubernetes convention). The `$$` is replaced with a NULL byte placeholder
-/// before the main regex, then restored after all substitution.
+/// Kubernetes convention), handled in a single pass without sentinel bytes so
+/// literal NUL bytes never panic or collide with `$`.
 ///
 /// Missing var without default produces `ConfigError::EnvVar`.
 pub fn interpolate_env_vars(
@@ -107,23 +107,35 @@ fn interpolate_env_vars_with_metadata_using(
     extra_vars: &[(&str, &str)],
     mut env_var: impl FnMut(&str) -> Result<String, std::env::VarError>,
 ) -> Result<Interpolation, ConfigError> {
-    // Step 1: Replace $$ with NULL byte placeholder before main regex.
-    // NULL bytes do not appear in valid YAML config files.
-    debug_assert!(
-        !yaml.contains('\0'),
-        "input YAML contains NULL bytes — $$ escape placeholder collision"
-    );
-    let escaped = yaml.replace("$$", "\0");
-
-    // Step 2: Run regex substitution with extra_vars priority
-    let mut result = String::with_capacity(escaped.len());
-    let mut last_end = 0;
+    let mut result = String::with_capacity(yaml.len());
+    let mut pos = 0;
     // Tracked across every substitution source -- an override, the
     // environment, and an inline default can each carry a YAML line break.
     let mut shifted_lines = false;
 
-    for caps in ENV_VAR_RE.captures_iter(&escaped) {
+    while let Some(rel) = yaml[pos..].find('$') {
+        let dollar = pos + rel;
+        result.push_str(&yaml[pos..dollar]);
+
+        let rest = &yaml[dollar..];
+        if rest.starts_with("$$") {
+            result.push('$');
+            pos = dollar + 2;
+            continue;
+        }
+
+        let Some(caps) = ENV_VAR_RE.captures(rest) else {
+            result.push('$');
+            pos = dollar + 1;
+            continue;
+        };
         let full_match = caps.get(0).unwrap();
+        if full_match.start() != 0 {
+            result.push('$');
+            pos = dollar + 1;
+            continue;
+        }
+
         let var_name = caps.get(1).unwrap().as_str();
         let default_value = caps.get(2).map(|m| m.as_str());
 
@@ -142,12 +154,9 @@ fn interpolate_env_vars_with_metadata_using(
         {
             return Err(ConfigError::Validation(format!(
                 "invalid environment variable name '{}' at position {} — must match [A-Z_][A-Z0-9_]*",
-                var_name,
-                full_match.start()
+                var_name, dollar
             )));
         }
-
-        result.push_str(&escaped[last_end..full_match.start()]);
 
         // Check extra_vars first, then system env
         if let Some(value) = extra_vars
@@ -165,27 +174,27 @@ fn interpolate_env_vars_with_metadata_using(
                 }
                 Err(_) => match default_value {
                     Some(default) => {
-                        shifted_lines |= contains_yaml_line_break(default);
-                        result.push_str(default);
+                        let unescaped = default.replace("$$", "$");
+                        shifted_lines |= contains_yaml_line_break(&unescaped);
+                        result.push_str(&unescaped);
                     }
                     None => {
                         return Err(ConfigError::EnvVar {
                             var_name: var_name.to_string(),
-                            position: full_match.start(),
+                            position: dollar,
                         });
                     }
                 },
             }
         }
 
-        last_end = full_match.end();
+        pos = dollar + full_match.end();
     }
 
-    result.push_str(&escaped[last_end..]);
+    result.push_str(&yaml[pos..]);
 
-    // Step 3: Restore NULL byte placeholder → $
     Ok(Interpolation {
-        text: result.replace('\0', "$"),
+        text: result,
         shifted_lines,
     })
 }
@@ -460,6 +469,28 @@ mod interpolation_tests {
             interpolation.shifted_lines,
             "an environment override that removes a YAML line break must invalidate raw line mapping"
         );
+    }
+
+    #[test]
+    fn nul_bytes_do_not_panic_or_collide_with_dollar_escape() {
+        let yaml = "pipeline:\n  name: \"a\0b\"\n  literal: $${FOO}\n";
+        let interpolation = interpolate_env_vars_with_metadata(yaml, &[]).unwrap();
+        assert_eq!(
+            interpolation.text,
+            "pipeline:\n  name: \"a\0b\"\n  literal: ${FOO}\n"
+        );
+        let err = parse_config("pipeline:\n  name: \0bad\n$$x\0");
+        assert!(
+            err.is_err(),
+            "invalid NUL-bearing YAML should error cleanly without panicking"
+        );
+    }
+
+    #[test]
+    fn dollar_escape_forms_expand_deterministically() {
+        let yaml = "a: $${VAR}\nb: $$${VAR}\nc: ${MISSING:-a$$b}\n";
+        let out = interpolate_env_vars(yaml, &[("VAR", "val")]).unwrap();
+        assert_eq!(out, "a: ${VAR}\nb: $val\nc: a$b\n");
     }
 }
 

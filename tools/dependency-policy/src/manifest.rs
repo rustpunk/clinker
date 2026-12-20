@@ -112,9 +112,9 @@ const LINEAGE_METADATA_DEPENDENCIES: [ExpectedMetadataDependency; 7] = [
 /// approved, never to make a red gate green. The values are whatever
 /// [`check_lock_membership`] computes for the approved `Cargo.lock`, which is
 /// what its own failure reports as `found`.
-const LOCK_PACKAGE_COUNT: usize = 318;
+const LOCK_PACKAGE_COUNT: usize = 319;
 pub const LOCK_PACKAGE_DIGEST: &str =
-    "3d313aedb0c44d79f7204452e8d4421811f0371616150bc2242f2f533c3ae6c3";
+    "84220adf493a31fa01cb8a819a223830766a3b5966376ec6700a78ec7cf2f588";
 
 #[derive(Clone, Copy)]
 struct ExpectedMetadataDependency {
