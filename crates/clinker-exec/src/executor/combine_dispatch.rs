@@ -829,7 +829,7 @@ where
                             ctx.collector
                                 .record(probe_timer.finish(probe_records_in, count));
                             ctx.combine_input_snapshots.remove(&node_idx);
-                            return Ok(count);
+                            Ok(count)
                         }
                         BlockBandDrain::Buffered(probe_records_out) => {
                             ctx.collector
@@ -1117,7 +1117,7 @@ where
                             ctx.collector
                                 .record(probe_timer.finish(probe_records_in, count));
                             ctx.combine_input_snapshots.remove(&node_idx);
-                            return Ok(count);
+                            Ok(count)
                         }
                         BlockBandDrain::Buffered(probe_records_out) => {
                             ctx.collector
