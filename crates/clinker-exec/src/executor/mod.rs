@@ -65,7 +65,7 @@ pub use document_dlq::take_document_dlq_peak_charged_bytes_for_testing;
 #[doc(hidden)]
 pub use document_dlq::{DocumentDlqTeardown, take_document_dlq_teardown_for_testing};
 pub use ingest::build_source_format_reader;
-use ingest::ingest_source;
+use ingest::ingest_source_body;
 use params::sum_cpu_io_totals;
 pub use params::{
     ExecutionReport, MemoryTestOverrides, PipelineRunParams, PreviewPolicy, RunPolicy,
@@ -268,12 +268,6 @@ struct DagExecInputs<'a> {
     dlq_layout: Option<&'a clinker_plan::plan::dlq_layout::DlqLayout>,
 }
 
-struct RunExecutionContext<'a> {
-    params: &'a PipelineRunParams,
-    run_policy: RunPolicy,
-    compile_ctx: clinker_plan::config::CompileContext,
-}
-
 /// Owned, run-scoped resources moved through `execute_dag` into
 /// `execute_dag_branching`, where they are consumed when the dispatch
 /// [`dispatch::ExecutorContext`] is built. Distinct from
@@ -440,13 +434,13 @@ impl PipelineExecutor {
     /// Run a compiled plan while retaining its sealed activation contract.
     ///
     /// The bundle is validated against this exact compiled activation inventory
-    /// before the executor recompiles the effective config or begins ingest and
-    /// dispatch. This slice still receives caller-constructed `SourceReaders`
-    /// and writers; it retains the matching opener/group contract for the full
-    /// run. Composition-body Sources consume their opaque openers and complete
-    /// group leases; top-level Sources continue to use caller-supplied readers.
-    /// The controller retains every opened session until its composition scope
-    /// finishes, and unwinding releases every remaining lease and session.
+    /// before ingest and dispatch begin. The supplied `CompiledPlan` is
+    /// executed directly without recompiling its embedded config (D-01, D-02,
+    /// D-05, D-06). Composition-body Sources consume their opaque openers and
+    /// complete group leases; top-level Sources continue to use caller-supplied
+    /// readers. The controller retains every opened session until its
+    /// composition scope finishes, and unwinding releases every remaining lease
+    /// and session.
     pub fn run_admitted_plan_with_readers_writers<W: Into<WriterRegistry>>(
         plan: &clinker_plan::plan::CompiledPlan,
         capabilities: capabilities::AdmittedRunCapabilities,
@@ -464,31 +458,23 @@ impl PipelineExecutor {
         )
     }
 
-    /// Run a compiled plan resolving source paths against an explicit
-    /// compile anchor.
+    /// Run a compiled plan directly without recompiling.
     ///
-    /// The executor re-derives per-node volume estimates from on-disk file
-    /// sizes during its run-time compile, and those estimates drive the
-    /// memory-aware dispatch order. Resolving against `compile_ctx` — the
-    /// same anchor `--explain` used — keeps the run's dispatch order
-    /// identical to the surfaced predictions and independent of the process
-    /// CWD; [`run_plan_with_readers_writers`](Self::run_plan_with_readers_writers)
-    /// anchors at the CWD via `CompileContext::default()`, which is correct
-    /// only for callers whose sources are absent on disk (estimates resolve
-    /// to `0`, so dispatch falls back to topological order). A file-backed
-    /// run must come through here so the scheduler sees the same byte sizes
-    /// it would read.
+    /// `_compile_ctx` is retained for signature compatibility; all semantic
+    /// planning results, schemas, CXL modules, composition bodies, and
+    /// statistics are consumed straight from `plan` (D-01, D-02, D-05, D-06).
     ///
     /// # Errors
     ///
-    /// Surfaces every failure of the underlying run: compilation diagnostics,
-    /// reader/writer setup errors, and runtime operator failures.
+    /// Surfaces every failure of the underlying run: capability validation,
+    /// memory budget admission, reader/writer setup errors, and runtime
+    /// operator failures.
     pub fn run_plan_with_readers_writers_in_context<W: Into<WriterRegistry>>(
         plan: &clinker_plan::plan::CompiledPlan,
         readers: SourceReaders,
         writers: W,
         params: &PipelineRunParams,
-        compile_ctx: clinker_plan::config::CompileContext,
+        _compile_ctx: clinker_plan::config::CompileContext,
     ) -> Result<ExecutionReport, PipelineError> {
         let capabilities =
             capabilities::AdmittedRunCapabilities::uncredentialed(plan.dag().source_activation())
@@ -499,22 +485,22 @@ impl PipelineExecutor {
             readers,
             writers,
             params,
-            compile_ctx,
+            _compile_ctx,
         )
     }
 
-    /// Run a compiled plan with a retained activation contract and anchor.
+    /// Run a compiled plan directly with a retained activation contract.
     ///
     /// Capability ownership and cleanup match
-    /// [`Self::run_admitted_plan_with_readers_writers`]; this variant only
-    /// supplies the runtime compile context used for file-size estimates.
+    /// [`Self::run_admitted_plan_with_readers_writers`]. `_compile_ctx` is
+    /// retained for signature compatibility and is not used to recompile `plan`.
     pub fn run_admitted_plan_with_readers_writers_in_context<W: Into<WriterRegistry>>(
         plan: &clinker_plan::plan::CompiledPlan,
         capabilities: capabilities::AdmittedRunCapabilities,
         readers: SourceReaders,
         writers: W,
         params: &PipelineRunParams,
-        compile_ctx: clinker_plan::config::CompileContext,
+        _compile_ctx: clinker_plan::config::CompileContext,
     ) -> Result<ExecutionReport, PipelineError> {
         let run_policy = Self::configured_run_policy(plan.config());
         Self::run_admitted_plan_with_readers_writers_in_context_with_policy(
@@ -524,14 +510,17 @@ impl PipelineExecutor {
             writers,
             params,
             run_policy,
-            compile_ctx,
+            _compile_ctx,
         )
     }
 
-    /// Run with one already-resolved scheduler and preview policy.
+    /// Run a compiled plan directly with one already-resolved scheduler and
+    /// preview policy.
     ///
     /// CLI callers use this entry so the capacity reported after execution is
     /// the same nonzero value that sizes real kernel and Source-read work.
+    /// `_compile_ctx` is retained for signature compatibility and is not used
+    /// to recompile `plan`.
     pub fn run_admitted_plan_with_readers_writers_in_context_with_policy<
         W: Into<WriterRegistry>,
     >(
@@ -541,7 +530,7 @@ impl PipelineExecutor {
         writers: W,
         params: &PipelineRunParams,
         run_policy: RunPolicy,
-        mut compile_ctx: clinker_plan::config::CompileContext,
+        _compile_ctx: clinker_plan::config::CompileContext,
     ) -> Result<ExecutionReport, PipelineError> {
         if matches!(run_policy.preview(), PreviewPolicy::ConfigOnly) {
             return Err(PipelineError::Internal {
@@ -553,20 +542,18 @@ impl PipelineExecutor {
         capabilities
             .ensure_matches(plan.dag().source_activation())
             .map_err(run_capability_error)?;
-        compile_ctx.cxl_modules = plan.cxl_modules().clone();
         let source_runtime = SourceRuntimePolicy::new(run_policy);
         let source_activation = source_activation::SourceActivationController::new(
             plan.dag().source_activation().clone(),
             capabilities,
             source_runtime,
         );
-        Self::run_with_readers_writers_in_context_and_activation(
-            plan.config(),
+        Self::execute_compiled_plan_with_policy(
+            plan,
             readers,
             writers.into(),
             params,
             run_policy,
-            compile_ctx,
             Some(source_activation),
         )
     }
@@ -578,13 +565,12 @@ impl PipelineExecutor {
         readers: SourceReaders,
         writers: WriterRegistry,
         params: &PipelineRunParams,
-        mut compile_ctx: clinker_plan::config::CompileContext,
+        _compile_ctx: clinker_plan::config::CompileContext,
         memory_budget: std::sync::Arc<crate::pipeline::memory::MemoryArbitrator>,
     ) -> Result<ExecutionReport, PipelineError> {
         capabilities
             .ensure_matches(plan.dag().source_activation())
             .map_err(run_capability_error)?;
-        compile_ctx.cxl_modules = plan.cxl_modules().clone();
         let run_policy = Self::configured_run_policy(plan.config());
         let source_runtime = SourceRuntimePolicy::new(run_policy);
         let source_activation = source_activation::SourceActivationController::new(
@@ -592,33 +578,31 @@ impl PipelineExecutor {
             capabilities,
             source_runtime,
         );
-        Self::run_with_readers_writers_with_arbitrator_and_activation(
-            plan.config(),
+        Self::execute_compiled_plan_with_arbitrator(
+            plan,
             readers,
             writers,
-            RunExecutionContext {
-                params,
-                run_policy,
-                compile_ctx,
-            },
+            params,
+            run_policy,
             memory_budget,
             Some(source_activation),
+            None,
         )
     }
 
-    /// `&CompiledPlan`-consuming `--explain` text entry.
+    /// `&CompiledPlan`-consuming `--explain` text entry (does not recompile).
     pub fn explain_plan(plan: &clinker_plan::plan::CompiledPlan) -> Result<String, PipelineError> {
-        Self::explain(plan.config())
+        Ok(plan.dag().explain_full(plan.config()))
     }
 
-    /// `&CompiledPlan`-consuming `--explain` DAG entry.
+    /// `&CompiledPlan`-consuming `--explain` DAG entry (does not recompile).
     pub fn explain_plan_dag(
         plan: &clinker_plan::plan::CompiledPlan,
     ) -> Result<(ExecutionPlanDag, ()), PipelineError> {
-        Self::explain_dag(plan.config())
+        Ok((plan.dag().clone(), ()))
     }
 
-    /// Run with explicit reader/writer registries.
+    /// Compile and run with explicit reader/writer registries (test helper).
     ///
     /// `readers` and `writers` are keyed by the input/output `name` fields from
     /// the pipeline config. For single-input/output pipelines, pass single-entry
@@ -650,13 +634,8 @@ impl PipelineExecutor {
     /// not thread-safe across parallel test runs that need different
     /// workspace roots.
     ///
-    /// Builds the pipeline-scoped [`MemoryArbitrator`] from `config` and
-    /// delegates to [`Self::run_with_readers_writers_with_arbitrator`],
-    /// the single owner of the run body. The arbitrator is the only
-    /// process-wide RSS authority for the run; constructing it here keeps
-    /// production call sites free of any test-only seam.
-    ///
-    /// [`MemoryArbitrator`]: crate::pipeline::memory::MemoryArbitrator
+    /// Compiles `config` explicitly (D-05), then delegates to
+    /// [`Self::execute_compiled_plan_with_policy`].
     #[cfg(test)]
     pub(crate) fn run_with_readers_writers_in_context(
         config: &PipelineConfig,
@@ -666,18 +645,24 @@ impl PipelineExecutor {
         compile_ctx: clinker_plan::config::CompileContext,
     ) -> Result<ExecutionReport, PipelineError> {
         let run_policy = Self::configured_run_policy(config);
-        Self::run_with_readers_writers_in_context_and_activation(
-            config,
+        let compile_timer = stage_metrics::StageTimer::new(stage_metrics::StageName::Compile);
+        let compiled_plan = config
+            .compile(&compile_ctx)
+            .map_err(PipelineError::plan_diagnostics_unanchored)?;
+        let compile_stage = compile_timer.finish(0, 0);
+        Self::execute_compiled_plan_with_policy_and_stage(
+            &compiled_plan,
             readers,
             writers,
             params,
             run_policy,
-            compile_ctx,
             None,
+            Some(compile_stage),
         )
     }
 
-    fn run_with_readers_writers_in_context_and_activation(
+    #[cfg(test)]
+    pub(crate) fn run_with_readers_writers_in_context_and_activation(
         config: &PipelineConfig,
         readers: SourceReaders,
         writers: WriterRegistry,
@@ -686,6 +671,51 @@ impl PipelineExecutor {
         compile_ctx: clinker_plan::config::CompileContext,
         source_activation: Option<source_activation::SourceActivationController>,
     ) -> Result<ExecutionReport, PipelineError> {
+        let compile_timer = stage_metrics::StageTimer::new(stage_metrics::StageName::Compile);
+        let compiled_plan = config
+            .compile(&compile_ctx)
+            .map_err(PipelineError::plan_diagnostics_unanchored)?;
+        let compile_stage = compile_timer.finish(0, 0);
+        Self::execute_compiled_plan_with_policy_and_stage(
+            &compiled_plan,
+            readers,
+            writers,
+            params,
+            run_policy,
+            source_activation,
+            Some(compile_stage),
+        )
+    }
+
+    fn execute_compiled_plan_with_policy(
+        compiled_plan: &clinker_plan::plan::CompiledPlan,
+        readers: SourceReaders,
+        writers: WriterRegistry,
+        params: &PipelineRunParams,
+        run_policy: RunPolicy,
+        source_activation: Option<source_activation::SourceActivationController>,
+    ) -> Result<ExecutionReport, PipelineError> {
+        Self::execute_compiled_plan_with_policy_and_stage(
+            compiled_plan,
+            readers,
+            writers,
+            params,
+            run_policy,
+            source_activation,
+            None,
+        )
+    }
+
+    fn execute_compiled_plan_with_policy_and_stage(
+        compiled_plan: &clinker_plan::plan::CompiledPlan,
+        readers: SourceReaders,
+        writers: WriterRegistry,
+        params: &PipelineRunParams,
+        run_policy: RunPolicy,
+        source_activation: Option<source_activation::SourceActivationController>,
+        compile_stage: Option<stage_metrics::StageMetrics>,
+    ) -> Result<ExecutionReport, PipelineError> {
+        let config = compiled_plan.config();
         // Reject an unsatisfiable memory budget before building the run.
         // A `memory.limit` below the process's live baseline RSS can never
         // be met (the empty pipeline already exceeds it), and under a
@@ -735,28 +765,24 @@ impl PipelineExecutor {
             })?;
         }
         let memory_budget = std::sync::Arc::new(arbitrator);
-        Self::run_with_readers_writers_with_arbitrator_and_activation(
-            config,
+        Self::execute_compiled_plan_with_arbitrator(
+            compiled_plan,
             readers,
             writers,
-            RunExecutionContext {
-                params,
-                run_policy,
-                compile_ctx,
-            },
+            params,
+            run_policy,
             memory_budget,
             source_activation,
+            compile_stage,
         )
     }
 
-    /// Owns the entire run body: compile, source ingest, DAG dispatch,
-    /// and report assembly. Takes the pipeline-scoped
-    /// [`MemoryArbitrator`] as a parameter rather than constructing it,
-    /// so a caller can seed `peak_rss` (via the test hook) before the run
-    /// drives the RSS-based abort and disk-spill-quota gates. Production
-    /// reaches this only through
-    /// [`Self::run_with_readers_writers_in_context`], which builds the
-    /// arbitrator from `config` and delegates.
+    /// Compile and run with an explicit [`MemoryArbitrator`] (test helper).
+    ///
+    /// Allows tests to seed `peak_rss` (via the test hook) before the run
+    /// drives the RSS-based abort and disk-spill-quota gates. Compiles
+    /// `config` explicitly (D-05), then delegates to
+    /// [`Self::execute_compiled_plan_with_arbitrator`].
     ///
     /// [`MemoryArbitrator`]: crate::pipeline::memory::MemoryArbitrator
     #[cfg(test)]
@@ -769,33 +795,39 @@ impl PipelineExecutor {
         memory_budget: std::sync::Arc<crate::pipeline::memory::MemoryArbitrator>,
     ) -> Result<ExecutionReport, PipelineError> {
         let run_policy = Self::configured_run_policy(config);
-        Self::run_with_readers_writers_with_arbitrator_and_activation(
-            config,
+        let compile_timer = stage_metrics::StageTimer::new(stage_metrics::StageName::Compile);
+        let compiled_plan = config
+            .compile(&compile_ctx)
+            .map_err(PipelineError::plan_diagnostics_unanchored)?;
+        let compile_stage = compile_timer.finish(0, 0);
+        Self::execute_compiled_plan_with_arbitrator(
+            &compiled_plan,
             readers,
             writers,
-            RunExecutionContext {
-                params,
-                run_policy,
-                compile_ctx,
-            },
+            params,
+            run_policy,
             memory_budget,
             None,
+            Some(compile_stage),
         )
     }
 
-    fn run_with_readers_writers_with_arbitrator_and_activation(
-        config: &PipelineConfig,
+    /// Owns the entire direct-execution run body over a pre-compiled
+    /// [`clinker_plan::plan::CompiledPlan`]: source ingest, DAG dispatch,
+    /// and report assembly. Never calls `config.compile(...)` (D-01, D-02,
+    /// D-05, D-06).
+    #[allow(clippy::too_many_arguments)]
+    fn execute_compiled_plan_with_arbitrator(
+        validated_plan: &clinker_plan::plan::CompiledPlan,
         mut readers: SourceReaders,
         writers: WriterRegistry,
-        run: RunExecutionContext<'_>,
+        params: &PipelineRunParams,
+        run_policy: RunPolicy,
         memory_budget: std::sync::Arc<crate::pipeline::memory::MemoryArbitrator>,
         source_activation: Option<source_activation::SourceActivationController>,
+        compile_stage: Option<stage_metrics::StageMetrics>,
     ) -> Result<ExecutionReport, PipelineError> {
-        let RunExecutionContext {
-            params,
-            run_policy,
-            compile_ctx,
-        } = run;
+        let config = validated_plan.config();
         let started_at = Utc::now();
         let output_staging = writers.output_staging.clone();
         let auto_commit_staged = writers.auto_commit_staged;
@@ -853,30 +885,10 @@ impl PipelineExecutor {
             ));
         }
         let mut collector = stage_metrics::StageCollector::default();
-
-        // Single canonical compile path.
-        //
-        // `PipelineConfig::compile(&ctx)` drives the unified nodes
-        // pipeline through stages 1-4 (topology/path validation),
-        // stage 4.4 (workspace composition scan), stage 4.5 (CXL
-        // typecheck via `bind_schema`), and stage 5 (per-variant
-        // lowering + full enrichment: source DAG / indices / output
-        // projections / parallelism / correlation-sort / enforcer-
-        // sort / node properties / aggregation-strategy / combine-
-        // strategy post-passes). Direct execution off a pre-admitted
-        // `CompiledPlan::dag()` without calling `config.compile(...)`
-        // remains tracked under D-01..D-11.
-        //
-        // Aggregate lowering reads `group_by_indices` from
-        // `typed.field_types`, which `bind_schema` already keyed and
-        // ordered by the upstream node's bound `Row`. The author-
-        // declared superset never reaches the index resolver.
-        let compile_timer = stage_metrics::StageTimer::new(stage_metrics::StageName::Compile);
-        let validated_plan = config
-            .compile(&compile_ctx)
-            .map_err(PipelineError::plan_diagnostics_unanchored)?;
+        if let Some(stage) = compile_stage {
+            collector.record(stage);
+        }
         let plan = validated_plan.dag();
-        collector.record(compile_timer.finish(0, 0));
 
         let execution_summary = plan.execution_summary();
         let required_arena = plan.required_arena();
@@ -1199,8 +1211,7 @@ impl PipelineExecutor {
                     src_cfg.name.clone(),
                     (source_consumer_id, source_consumer_handle),
                 );
-                let src_cfg_owned = src_cfg.clone();
-                let config_clone = config.clone();
+                let source_body_owned = source_body.clone();
                 // Per-thread clone of the run's cancellation handle. A network
                 // ingest reader polls it at page/row-batch boundaries to stop
                 // within the documented shutdown bound; the file arm ignores
@@ -1227,10 +1238,9 @@ impl PipelineExecutor {
                                 // refused ends its ingest here, on the thread
                                 // that recorded the refusal's report.
                                 crate::pipeline::memory::ledger::convert_governed_refusal(
-                                    ingest_source(
-                                        src_cfg_owned,
+                                    ingest_source_body(
+                                        source_body_owned,
                                         source_input,
-                                        config_clone,
                                         stream,
                                         ingest_shutdown,
                                         ingest_progress,
@@ -2420,16 +2430,7 @@ impl PipelineExecutor {
         })
     }
 
-    /// Compile execution plan and return `--explain` output without reading data.
-    ///
-    /// Input files are NOT opened. Field names are extracted from CXL AST
-    /// so the resolver can compile without a data-derived schema.
-    pub(crate) fn explain(config: &PipelineConfig) -> Result<String, PipelineError> {
-        let (plan, _) = Self::explain_dag(config)?;
-        Ok(plan.explain_full(config))
-    }
-
-    /// Compile execution plan and return the DAG for format-specific rendering.
+    /// Compile execution plan and return the DAG for test assertions.
     ///
     /// `PipelineConfig::compile(&ctx)` is the single canonical compile
     /// entry point. It produces a fully-enriched `ExecutionPlanDag` via
@@ -2438,6 +2439,7 @@ impl PipelineExecutor {
     /// `typed.field_types`, which is keyed by the upstream node's bound
     /// `Row` — the same path the runtime executor uses, so `--explain`
     /// matches runtime layout without needing live reader columns.
+    #[cfg(test)]
     pub(crate) fn explain_dag(
         config: &PipelineConfig,
     ) -> Result<(ExecutionPlanDag, ()), PipelineError> {

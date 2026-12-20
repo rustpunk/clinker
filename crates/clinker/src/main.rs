@@ -3886,10 +3886,9 @@ fn run(args: &RunArgs, machine: Option<&MachineEmitter>) -> Result<u8, PipelineE
         output.emit_start(&run_lifecycle.start_snapshot());
     }
 
-    // The executor recompiles `compiled_plan.config()` — already the effective,
-    // post-overlay config — so the context it recompiles under must NOT carry
-    // the overlay ops again (they would double-apply and collide). For a plain
-    // run this is identical to `compile_ctx.clone()` (the op stream is empty).
+    // The executor executes `&compiled_plan` directly without recompiling its
+    // embedded config; `_compile_ctx` is retained only for signature
+    // compatibility and carries no overlay ops.
     let execution_result =
         PipelineExecutor::run_admitted_plan_with_readers_writers_in_context_with_policy(
             &compiled_plan,

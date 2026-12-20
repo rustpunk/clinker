@@ -139,11 +139,11 @@ PipelineExecutor::run_plan_with_readers_writers(&CompiledPlan)
                          dispatch
 ```
 
-The supplied `CompiledPlan` is the locked execution boundary, but direct
+The supplied `CompiledPlan` is the execution boundary: direct in-process
 execution of its stored DAG, composition bodies, schemas, compiled artifacts,
-and statistics has **not** landed. D-01 through D-11 assign that correction and
-sequential in-process reuse to Phase 5 / PERF-01; only an enumerated runtime
-envelope may refresh. See
+and statistics (with sequential reuse) has landed under D-01, D-02, D-05, and
+D-06. Persistent on-disk compiled-plan caching (D-07 through D-11) remains
+deferred to Phase 5 / PERF-01. See
 [stored-plan execution and cache identity](15_PRODUCTION_CONTRACTS.md#stored-plan-execution-and-cache-identity).
 
 ### Current terminal node
