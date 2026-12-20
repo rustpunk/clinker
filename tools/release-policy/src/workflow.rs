@@ -187,11 +187,8 @@ pub(super) fn verify(repo_root: &Path) -> Result<(), GateError> {
 }
 
 fn verify_file(path: &Path) -> Result<(), GateError> {
-    let bytes = crate::limits::read_bounded(
-        path,
-        "read workflow file",
-        crate::limits::MAX_INPUT_BYTES,
-    )?;
+    let bytes =
+        crate::limits::read_bounded(path, "read workflow file", crate::limits::MAX_INPUT_BYTES)?;
     let source = std::str::from_utf8(&bytes).map_err(|_| policy("workflow source is not UTF-8"))?;
     let workflow: Workflow = crate::yaml::from_str(source)
         .map_err(|error| policy(format!("workflow schema is invalid: {error}")))?;
