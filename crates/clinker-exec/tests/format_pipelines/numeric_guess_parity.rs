@@ -87,11 +87,15 @@ fn json_lossy_or_out_of_range_numbers_remain_unresolved() {
 
 #[test]
 fn json_signed_zero_and_float_compatibility_are_explicit() {
-    // serde_json's parser-owned arbitrary-precision representation
-    // canonicalizes integer `-0` to `0`; guess follows that real boundary.
+    // serde_json 1.0.157's arbitrary-precision representation preserves `-0`
+    // spelling rather than canonicalizing it to `0`, exposing the same
+    // representation-changing conversion as text formats.
     let json_zero = observe_json_number(&json_number("-0"));
-    assert_eq!(json_zero.lexeme().complete(), Some("0"));
-    assert_eq!(json_zero.vote(), NumericVote::Int);
+    assert_eq!(json_zero.lexeme().complete(), Some("-0"));
+    assert_eq!(
+        json_zero.vote(),
+        NumericVote::Unresolved(NumericIssue::RepresentationChanged)
+    );
     // Text formats retain the spelling and therefore expose the
     // representation-changing conversion.
     assert_eq!(
