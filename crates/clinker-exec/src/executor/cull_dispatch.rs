@@ -243,75 +243,79 @@ where
     };
     #[cfg(not(feature = "test-utils"))]
     let CullDispatchContext::Live(ctx) = ctx.into();
+    let op_signal = ctx.start_operator_signal(crate::telemetry::OperatorKind::Cull, name);
+    let result: Result<u64, PipelineError> = (|| {
+        let pred = single_predecessor(current_dag, node_idx, "cull", name)?;
+        let producer_port = current_dag
+            .graph
+            .find_edge(pred, node_idx)
+            .and_then(|edge| current_dag.graph.edge_weight(edge))
+            .and_then(|edge| edge.producer_port.as_deref());
+        let input_buffer = require_single_input_node_buffer_slot(
+            ctx,
+            node_idx,
+            pred,
+            name,
+            current_dag.graph[pred].name(),
+            producer_port,
+        )?;
+        let (input_buffer, _input_reservation) =
+            input_buffer.into_materialized_parts(&ctx.memory_budget, name)?;
+        let (input, input_puncts): (
+            Vec<(Record, crate::executor::stream_event::SourceRowId)>,
+            Vec<crate::executor::stream_event::Punctuation>,
+        ) = input_buffer.drain_split()?;
 
-    let pred = single_predecessor(current_dag, node_idx, "cull", name)?;
-    let producer_port = current_dag
-        .graph
-        .find_edge(pred, node_idx)
-        .and_then(|edge| current_dag.graph.edge_weight(edge))
-        .and_then(|edge| edge.producer_port.as_deref());
-    let input_buffer = require_single_input_node_buffer_slot(
-        ctx,
-        node_idx,
-        pred,
-        name,
-        current_dag.graph[pred].name(),
-        producer_port,
-    )?;
-    let (input_buffer, _input_reservation) =
-        input_buffer.into_materialized_parts(&ctx.memory_budget, name)?;
-    let (input, input_puncts): (
-        Vec<(Record, crate::executor::stream_event::SourceRowId)>,
-        Vec<crate::executor::stream_event::Punctuation>,
-    ) = input_buffer.drain_split()?;
+        if input.is_empty() {
+            // Empty-input fast path returns BEFORE any consumer registers, so
+            // there is nothing to deregister: a `ConsumerId` left registered on
+            // an early return inflates the run's peak for every downstream stage.
+            // Both ports still receive the punctuation broadcast so each
+            // downstream subgraph sees the document boundaries.
+            emit_ports(
+                ctx,
+                current_dag,
+                node_idx,
+                name,
+                config,
+                Vec::new(),
+                Vec::new(),
+                input_puncts,
+            )?;
+            return Ok(0);
+        }
 
-    if input.is_empty() {
-        // Empty-input fast path returns BEFORE any consumer registers, so
-        // there is nothing to deregister: a `ConsumerId` left registered on
-        // an early return inflates the run's peak for every downstream stage.
-        // Both ports still receive the punctuation broadcast so each
-        // downstream subgraph sees the document boundaries.
-        emit_ports(
+        // Register the group buffer with the arbitrator only after the
+        // empty-input guard, so the no-work path never leaks a consumer.
+        let (consumer_id, handle) = register_cull_consumer(&ctx.memory_budget, name)?;
+
+        // Every exit path past this point must deregister `consumer_id`, so the
+        // grouping/finalize work runs inside a helper whose result is matched
+        // below — success and hard error both funnel through the single
+        // `unregister_consumer` call.
+        // The validated, placement-only ordering, in the form the Sort node's
+        // comparator takes. Converted once per dispatch, not once per group.
+        let order_fields: Vec<SortField> = order_by.iter().map(SortField::from).collect();
+        let result = run_cull_grouped(
             ctx,
             current_dag,
             node_idx,
             name,
             config,
-            Vec::new(),
-            Vec::new(),
+            output_schema,
+            compiled,
+            typed,
+            input,
             input_puncts,
-        )?;
-        return Ok(());
-    }
-
-    // Register the group buffer with the arbitrator only after the
-    // empty-input guard, so the no-work path never leaks a consumer.
-    let (consumer_id, handle) = register_cull_consumer(&ctx.memory_budget, name)?;
-
-    // Every exit path past this point must deregister `consumer_id`, so the
-    // grouping/finalize work runs inside a helper whose result is matched
-    // below — success and hard error both funnel through the single
-    // `unregister_consumer` call.
-    // The validated, placement-only ordering, in the form the Sort node's
-    // comparator takes. Converted once per dispatch, not once per group.
-    let order_fields: Vec<SortField> = order_by.iter().map(SortField::from).collect();
-    let result = run_cull_grouped(
-        ctx,
-        current_dag,
-        node_idx,
-        name,
-        config,
-        output_schema,
-        compiled,
-        typed,
-        input,
-        input_puncts,
-        consumer_id,
-        &handle,
-        &order_fields,
-    );
-    ctx.memory_budget.unregister_consumer(consumer_id);
-    result
+            consumer_id,
+            &handle,
+            &order_fields,
+        );
+        ctx.memory_budget.unregister_consumer(consumer_id);
+        result
+    })();
+    ctx.finish_operator_signal(op_signal, &result);
+    result.map(|_| ())
 }
 
 /// Register the consumer that charges node `name`'s group buffer, as a
@@ -355,7 +359,7 @@ fn run_cull_grouped(
     consumer_id: ConsumerId,
     handle: &Arc<ConsumerHandle>,
     order_fields: &[SortField],
-) -> Result<(), PipelineError> {
+) -> Result<u64, PipelineError> {
     // The schema is uniform across a node_buffer slot, so the first record's
     // schema drives the spill schema for the raw-record group buffer.
     let input_schema = input[0].0.schema().clone();
@@ -457,6 +461,7 @@ fn run_cull_grouped(
     // the rows are routed.
     drop(groups);
 
+    let records_out = (kept.len() + removed.len()) as u64;
     emit_ports(
         ctx,
         current_dag,
@@ -466,7 +471,8 @@ fn run_cull_grouped(
         kept,
         removed,
         input_puncts,
-    )
+    )?;
+    Ok(records_out)
 }
 
 /// Fold every input record through an in-memory aggregate over the OR of all

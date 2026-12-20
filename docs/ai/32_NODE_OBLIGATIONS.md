@@ -15,7 +15,7 @@ Deployment configuration for both delivery paths is the workspace `Observability
 Three mechanisms make an omission invisible today, which is why these are written as obligations rather than reminders:
 
 - The `clinker-lineage` builder now matches all 13 `PlanNode` variants exhaustively without catch-all `_ =>` arms, so adding a new `PlanNode` variant fails compilation until handled explicitly.
-- `MetricKey` (62 variants) and `SpanName` (13 variants) in `clinker_exec::telemetry` cover `Transform`, `Source`, `Sink`, writer stages, dead-letter buckets, `Guess`, and credential/resource lifecycles, while several intermediate operators (`Aggregation`, `Combine`, `Sort`, `Route`, `Merge`, `Reshape`, `Cull`, `Envelope`) still lack dedicated operator spans/metrics unless explicitly backfilled.
+- `MetricKey` (102 variants) and `SpanName` (21 variants) in `clinker_exec::telemetry` cover `Transform`, `Source`, `Sink`, writer stages, dead-letter buckets, `Guess`, credential/resource lifecycles, and all 8 intermediate operators (`Aggregation`, `Combine`, `Reshape`, `Cull`, `Sort`, `Route`, `Merge`, `Envelope`) via `OperatorSignal` and `ParkedOperatorSignals`. `crates/clinker-exec/tests/operator_telemetry_inventory.rs` exhaustively matches all 13 `PlanNode` variants so adding a new node fails compilation until mapped to a `SpanName`/`MetricKey` set or explicitly exempted.
 - Registering with `MemoryArbitrator` is a call a consumer makes, not an obligation the compiler enforces. `crates/clinker-exec/tests/memory_consumer_inventory.rs` fails for a `MemoryConsumer` implementation that is not listed with its spill class and engine-table row, but an operator that accumulates without implementing the trait at all still builds and passes its tests.
 
 ## Lineage
@@ -33,11 +33,12 @@ Trigger: the change affects how a column's value is determined, or whether, wher
 Trigger: the change introduces execution work with a lifecycle, or an outcome worth counting.
 
 - Work that starts, finishes, and can fail earns a `SpanName` variant and an `emit_span`; records, errors, drops, spills, and retries earn a `MetricKey` variant and a `record_metric`. Extending those enums is the ordinary way to meet this obligation, not an escalation.
+- Intermediate operators (`Aggregation`, `Combine`, `Reshape`, `Cull`, `Sort`, `Route`, `Merge`, `Envelope`) report lifecycle and record counts through `OperatorSignal` (RAII: `<Op>Started` on entry, `<Op>Records` + `<Op>Completed` + `SpanStatus::Ok` on completion, `<Op>Interrupted` + `SpanStatus::Unset` on explicit cancellation, and `<Op>Failed` + `SpanStatus::Error` on error or unfinished `Drop`). Deferred-region retraction passes park state in `ParkedOperatorSignals` so convergence emits one start/terminal pair and one closed span with the converged pass's record count; abort/unwind closes parked entries as interrupted.
 - Keep both enums closed and fixed-cardinality. A metric keyed by a data value — a group key, a filename, an author-supplied node output — is what makes a startup-sized arena unsizable.
 - Emission is admission-controlled and may be dropped. No behavior may depend on a signal being admitted, and no producer may block, grow the arena, or spill to make room.
 - Emit a span once, after its work completes, closed at both ends. A collector has no representation for half a span, and independent admission can deliver one half without the other; the live "has begun" signal is the corresponding metric.
 - Event fields are deny-by-default and pass field policy before serialization. Carry record values as `SignalValue::Record` so policy sees them typed — formatting a record into a message string moves it past the policy that governs it.
-- Exempt: plan-time code that performs no execution work, and a count already derivable from existing metrics.
+- Exempt: plan-time code that performs no execution work, structural containers (`Composition`, `CorrelationCommit`), and a count already derivable from existing metrics.
 
 ## Memory budget
 

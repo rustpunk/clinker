@@ -281,6 +281,7 @@ fn orchestrate_relaxed(
 /// reading a four-iteration converge as four times the rows.
 fn close_converged_transform_signals(ctx: &mut ExecutorContext<'_>) {
     ctx.transform_signal_carry.close_converged();
+    ctx.operator_signal_carry.close_converged();
 }
 
 /// Capture every error_messages / error_rows entry from the live

@@ -162,111 +162,118 @@ where
     };
     #[cfg(not(feature = "test-utils"))]
     let EnvelopeDispatchContext::Live(ctx) = ctx.into();
-
-    // Resolve the body predecessor. With no wired header the Envelope has a
-    // single incoming neighbor (the body). With a wired header it has two — the
-    // body and the header — distinguished by `header_upstream`; the body is the
-    // other one. Draining the body slot returns its records and punctuations.
-    let header_pred = if header_input.is_empty() {
-        None
-    } else {
-        Some(resolved_header_predecessor(
-            name,
-            header_input,
-            header_upstream,
-        )?)
-    };
-    let body_pred = match header_pred {
-        Some(header_pred) => body_predecessor_excluding(current_dag, node_idx, name, header_pred)?,
-        None => single_predecessor(current_dag, node_idx, "envelope", name)?,
-    };
-    let body_port = current_dag
-        .graph
-        .edges_connecting(body_pred, node_idx)
-        .next()
-        .and_then(|edge| edge.weight().producer_port.as_deref());
-    let body_key = single_input_node_buffer_key(
-        ctx.walk_reclaim.borrow().slots().buffers(),
-        node_idx,
-        body_pred,
-        body_port,
-    );
-    let body_input = require_node_buffer_input(
-        ctx,
-        body_key,
-        name,
-        current_dag.graph[body_pred].name(),
-        body_port,
-    )?;
-    let (body_input, _body_reservation) =
-        body_input.into_materialized_parts(&ctx.memory_budget, name)?;
-    let (mut records, puncts) = body_input.drain_split()?;
-
-    // Drain the wired header stream and replace each body grain's ambient
-    // envelope with its grain-matched header record. This runs BEFORE the
-    // per-strategy step, so `preserve` forwards the replaced headers verbatim
-    // and `concat` folds them — the replacement is strategy-independent.
-    if let Some(header_pred) = header_pred {
-        // The header stream's own punctuations are intentionally dropped: the
-        // body's punctuations drive output framing, and the header is a
-        // 1-row-per-grain metadata stream whose document boundaries are not part
-        // of the framed body.
-        let header_port = current_dag
+    let op_signal = ctx.start_operator_signal(crate::telemetry::OperatorKind::Envelope, name);
+    let result: Result<u64, PipelineError> = (|| {
+        // Resolve the body predecessor. With no wired header the Envelope has a
+        // single incoming neighbor (the body). With a wired header it has two — the
+        // body and the header — distinguished by `header_upstream`; the body is the
+        // other one. Draining the body slot returns its records and punctuations.
+        let header_pred = if header_input.is_empty() {
+            None
+        } else {
+            Some(resolved_header_predecessor(
+                name,
+                header_input,
+                header_upstream,
+            )?)
+        };
+        let body_pred = match header_pred {
+            Some(header_pred) => {
+                body_predecessor_excluding(current_dag, node_idx, name, header_pred)?
+            }
+            None => single_predecessor(current_dag, node_idx, "envelope", name)?,
+        };
+        let body_port = current_dag
             .graph
-            .edges_connecting(header_pred, node_idx)
+            .edges_connecting(body_pred, node_idx)
             .next()
             .and_then(|edge| edge.weight().producer_port.as_deref());
-        let header_input = require_node_buffer_input(
+        let body_key = single_input_node_buffer_key(
+            ctx.walk_reclaim.borrow().slots().buffers(),
+            node_idx,
+            body_pred,
+            body_port,
+        );
+        let body_input = require_node_buffer_input(
             ctx,
-            NodeBufferKey::with_port(header_pred, header_port),
+            body_key,
             name,
-            current_dag.graph[header_pred].name(),
-            header_port,
+            current_dag.graph[body_pred].name(),
+            body_port,
         )?;
-        let (header_input, _header_reservation) =
-            header_input.into_materialized_parts(&ctx.memory_budget, name)?;
-        let (header_records, _header_puncts) = header_input.drain_split()?;
-        replace_headers_by_grain(name, &mut records, &header_records)?;
-    }
+        let (body_input, _body_reservation) =
+            body_input.into_materialized_parts(&ctx.memory_budget, name)?;
+        let (mut records, puncts) = body_input.drain_split()?;
 
-    // Exhaustive over `EnvelopeStrategy`. `preserve` forwards the body
-    // (with any replaced headers) unchanged; `concat` consolidates the whole
-    // body onto one document; the synthesizing strategies are additive variants
-    // that will add their own arms. Both arms re-park into THIS node's own slot
-    // — every downstream consumer resolves its input from its predecessor's
-    // slot, so writing to `node_idx` is exactly where each successor looks (the
-    // Transform/Sort linear-producer convention, not the Route/Cull
-    // per-successor fork).
-    let (mut records, mut puncts) = match strategy {
-        EnvelopeStrategy::Preserve => {
-            // Leave each record's grain untouched (header replacement, when
-            // wired, preserved the grain) and forward the body's punctuations
-            // verbatim.
-            (records, puncts)
+        // Drain the wired header stream and replace each body grain's ambient
+        // envelope with its grain-matched header record. This runs BEFORE the
+        // per-strategy step, so `preserve` forwards the replaced headers verbatim
+        // and `concat` folds them — the replacement is strategy-independent.
+        if let Some(header_pred) = header_pred {
+            // The header stream's own punctuations are intentionally dropped: the
+            // body's punctuations drive output framing, and the header is a
+            // 1-row-per-grain metadata stream whose document boundaries are not part
+            // of the framed body.
+            let header_port = current_dag
+                .graph
+                .edges_connecting(header_pred, node_idx)
+                .next()
+                .and_then(|edge| edge.weight().producer_port.as_deref());
+            let header_input = require_node_buffer_input(
+                ctx,
+                NodeBufferKey::with_port(header_pred, header_port),
+                name,
+                current_dag.graph[header_pred].name(),
+                header_port,
+            )?;
+            let (header_input, _header_reservation) =
+                header_input.into_materialized_parts(&ctx.memory_budget, name)?;
+            let (header_records, _header_puncts) = header_input.drain_split()?;
+            replace_headers_by_grain(name, &mut records, &header_records)?;
         }
-        EnvelopeStrategy::Concat => consolidate(name, records, puncts)?,
-    };
 
-    // Declarative header/footer synthesis layers on top of either strategy: it
-    // groups the framed body by document grain (one grain per output document —
-    // exactly one after concat, one per body document after preserve) and per
-    // grain stamps the synthesized header/footer sections into the document's
-    // envelope, then re-stamps the grain's records and punctuations onto the
-    // rebuilt context. Skipped when the node declares no synthesis.
-    if let Some(synthesis) = synthesis {
-        synthesize_sections(ctx, name, synthesis, &mut records, &mut puncts)?;
-    }
+        // Exhaustive over `EnvelopeStrategy`. `preserve` forwards the body
+        // (with any replaced headers) unchanged; `concat` consolidates the whole
+        // body onto one document; the synthesizing strategies are additive variants
+        // that will add their own arms. Both arms re-park into THIS node's own slot
+        // — every downstream consumer resolves its input from its predecessor's
+        // slot, so writing to `node_idx` is exactly where each successor looks (the
+        // Transform/Sort linear-producer convention, not the Route/Cull
+        // per-successor fork).
+        let (mut records, mut puncts) = match strategy {
+            EnvelopeStrategy::Preserve => {
+                // Leave each record's grain untouched (header replacement, when
+                // wired, preserved the grain) and forward the body's punctuations
+                // verbatim.
+                (records, puncts)
+            }
+            EnvelopeStrategy::Concat => consolidate(name, records, puncts)?,
+        };
 
-    admit_node_buffer(
-        ctx,
-        current_dag,
-        name,
-        node_idx,
-        records,
-        puncts,
-        node_buffer_spill_allowed(current_dag, node_idx),
-    )?;
-    Ok(())
+        // Declarative header/footer synthesis layers on top of either strategy: it
+        // groups the framed body by document grain (one grain per output document —
+        // exactly one after concat, one per body document after preserve) and per
+        // grain stamps the synthesized header/footer sections into the document's
+        // envelope, then re-stamps the grain's records and punctuations onto the
+        // rebuilt context. Skipped when the node declares no synthesis.
+        if let Some(synthesis) = synthesis {
+            synthesize_sections(ctx, name, synthesis, &mut records, &mut puncts)?;
+        }
+
+        let records_out = records.len() as u64;
+        admit_node_buffer(
+            ctx,
+            current_dag,
+            name,
+            node_idx,
+            records,
+            puncts,
+            node_buffer_spill_allowed(current_dag, node_idx),
+        )?;
+        Ok(records_out)
+    })();
+    ctx.finish_operator_signal(op_signal, &result);
+    result.map(|_| ())
 }
 
 /// Unwrap the resolved header predecessor index for a node whose `header:` port

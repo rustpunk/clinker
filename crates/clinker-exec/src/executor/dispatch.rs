@@ -2013,6 +2013,11 @@ pub(crate) struct ExecutorContext<'a> {
     /// an error, a signal, or a panic did not close is reported as an
     /// interrupted execution rather than discarded.
     pub(crate) transform_signal_carry: crate::log_dispatch::ParkedTransformSignals,
+    /// Parked lifecycle observations for intermediate operators dispatched
+    /// inside a deferred region, keyed by `(OperatorKind, qualified_node_name)`.
+    /// Mirrors [`Self::transform_signal_carry`]: closed once when the
+    /// cascading-retraction loop converges, or reported as interrupted on drop.
+    pub(crate) operator_signal_carry: crate::telemetry::ParkedOperatorSignals,
 
     /// Streaming-hop senders keyed by the producer's `NodeIndex`: one per
     /// edge the compiled plan certified as streaming, installed at executor
@@ -2279,6 +2284,48 @@ impl<'a> ExecutorContext<'a> {
             }
             qualified.push_str(name);
             Cow::Owned(qualified)
+        }
+    }
+
+    /// Begin an operator lifecycle observation using [`Self::qualified_node_name`].
+    /// Inside a deferred-dispatch pass, resumes any parked carry so retraction
+    /// iterations emit one `*Started` metric and one closed span.
+    pub(crate) fn start_operator_signal(
+        &mut self,
+        kind: crate::telemetry::OperatorKind,
+        name: &str,
+    ) -> Option<crate::telemetry::OperatorSignal> {
+        let producer = self.telemetry_producer.clone()?;
+        let logical_node = self.qualified_node_name(name).into_owned();
+        let signal = if self.in_deferred_dispatch {
+            let carry = self.operator_signal_carry.take(kind, &logical_node);
+            crate::telemetry::OperatorSignal::deferred(producer, kind, logical_node, carry)
+        } else {
+            crate::telemetry::OperatorSignal::new(producer, kind, logical_node)
+        };
+        Some(signal)
+    }
+
+    /// Close an operator lifecycle observation, or park it for convergence
+    /// when `self.in_deferred_dispatch` is active and the pass succeeded.
+    pub(crate) fn finish_operator_signal(
+        &mut self,
+        signal: Option<crate::telemetry::OperatorSignal>,
+        result: &Result<u64, PipelineError>,
+    ) {
+        let Some(signal) = signal else {
+            return;
+        };
+        match result {
+            Ok(records_out) if self.in_deferred_dispatch => {
+                self.operator_signal_carry
+                    .park(signal.into_carry(*records_out));
+            }
+            Ok(records_out) => signal.complete(*records_out),
+            Err(error) if crate::executor::preparation::is_explicit_cancellation(error) => {
+                signal.interrupt();
+            }
+            Err(_) => signal.fail(),
         }
     }
 
@@ -4518,6 +4565,7 @@ pub(crate) struct MergeStreamHandoff<'a> {
 pub(crate) struct FusedMergeOutput {
     pub(crate) records: Vec<(Record, crate::executor::stream_event::SourceRowId)>,
     pub(crate) puncts: Vec<crate::executor::stream_event::Punctuation>,
+    pub(crate) records_emitted: u64,
 }
 
 /// Drive the fused `Merge.mode: interleave` arm when every direct
@@ -4705,6 +4753,7 @@ pub(crate) fn merge_fused_interleave(
         ctx.activate_source_for_drain(&state.source_name_string);
     }
     let n = receivers.len();
+    let mut streamed_records: u64 = 0;
     let loop_result: Result<(), PipelineError> = (|| {
         loop {
             // Honor cooperative shutdown at the chunk boundary before blocking on
@@ -4826,6 +4875,7 @@ pub(crate) fn merge_fused_interleave(
                         // stopping its `select()` calls and letting the Source
                         // channels fill.
                         Some(batch) => {
+                            streamed_records = streamed_records.saturating_add(1);
                             batch.push_record(rec, rn);
                             if batch.len() >= batch_size {
                                 let full = std::mem::replace(
@@ -4917,12 +4967,15 @@ pub(crate) fn merge_fused_interleave(
         return Ok(FusedMergeOutput {
             records: Vec::new(),
             puncts: Vec::new(),
+            records_emitted: streamed_records,
         });
     }
 
+    let records_emitted = merged.len() as u64;
     Ok(FusedMergeOutput {
         records: merged,
         puncts: deduped_puncts,
+        records_emitted,
     })
 }
 
