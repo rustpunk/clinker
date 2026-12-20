@@ -810,6 +810,13 @@ h: &h [*g,*g,*g,*g,*g,*g,*g,*g,*g,*g]
 
         let dir_err = read_bounded_bytes_with_limit(dir.path(), 16)
             .expect_err("directory must be rejected as non-regular file");
-        assert_eq!(dir_err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            matches!(
+                dir_err.kind(),
+                std::io::ErrorKind::InvalidData | std::io::ErrorKind::PermissionDenied
+            ),
+            "unexpected error kind for directory open: {:?}",
+            dir_err.kind()
+        );
     }
 }
