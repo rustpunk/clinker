@@ -1,0 +1,4 @@
+fn clamp_non_neg(v) {
+  if v < 0 { 0 } else { v }
+}
+let k = 42

@@ -1,0 +1,14 @@
+name: sample
+sources:
+  in:
+    type: csv
+    path: input.csv
+transforms:
+  pass:
+    input: in
+    cxl: "emit { id: id }"
+outputs:
+  out:
+    input: pass
+    type: csv
+    path: output.csv

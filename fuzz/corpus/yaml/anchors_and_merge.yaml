@@ -1,0 +1,11 @@
+defaults: &base
+  type: csv
+  options: &opts
+    delimiter: ","
+    has_header: true
+pipeline:
+  a:
+    <<: *base
+    options: *opts
+  b: *base
+  c: [*base, *opts]

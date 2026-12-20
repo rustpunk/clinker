@@ -1,0 +1,3 @@
+let doubled = id * 2
+let label = if flag { name } else { "none" }
+emit { id: doubled, label: label, total: amount }

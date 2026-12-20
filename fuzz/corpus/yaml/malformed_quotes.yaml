@@ -1,0 +1,5 @@
+name: "unterminated
+sources:
+  in: { a: [1, 2, { b: 'bad }
+  dup: 1
+  dup: 2
