@@ -396,14 +396,15 @@ mod tests {
             "negative overflow",
         );
         // i128 extremes as the integer part.
+        const TWO_TO_127: f64 = (1_u128 << 127) as f64;
         assert_bits(
             ExactSum::new().round_with(i128::MIN),
-            -(2.0_f64.powi(127)),
+            -TWO_TO_127,
             "i128::MIN",
         );
         assert_bits(
             ExactSum::new().round_with(i128::MAX),
-            2.0_f64.powi(127),
+            TWO_TO_127,
             "i128::MAX",
         );
     }
@@ -416,7 +417,7 @@ mod tests {
             1e-300,
             f64::from_bits(7),
             -1e300,
-            2.0_f64.powi(-1022),
+            f64::MIN_POSITIVE,
         ];
         let whole = sum_of(&values);
         for at in 0..=values.len() {

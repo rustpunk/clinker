@@ -23,10 +23,17 @@ jobs:
           toolchain: nightly-2026-12-01
           components: miri
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - name: Run Miri on clinker-record and clinker-format reserved tests
+      - name: Run Miri on unsafe modules and exact_sum
         run: |
-          cargo +nightly-2026-12-01 miri test --locked -p clinker-record --lib
-          cargo +nightly-2026-12-01 miri test --locked -p clinker-format --lib reserved
+          # Scope to modules containing `unsafe` (`field_str`, `owned_storage`,
+          # and `reserved`) plus `accumulator::exact_sum`. Module-qualified
+          # filters avoid matching unrelated `accumulator::tests` entries such
+          # as `decimal_avg_is_sum_over_count` (stalled past the 30-min CI
+          # timeout) and the two 1,000,000-iteration float summation loops
+          # (`test_sum_of_many_floats_is_the_exact_sum_rounded_once` and
+          # `test_avg_of_many_floats_divides_the_exact_sum_rounded_once`).
+          cargo +nightly-2026-12-01 miri test --locked -p clinker-record --lib -- field_str:: owned_storage:: accumulator::exact_sum::
+          cargo +nightly-2026-12-01 miri test --locked -p clinker-format --lib -- reserved::
 
   fuzz-smoke:
     name: Fuzz smoke
