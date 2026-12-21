@@ -639,11 +639,25 @@ fn render_plan_diagnostic(
 fn display_source_path(path: &std::path::Path, config_path: &std::path::Path) -> String {
     if config_path.is_relative()
         && let Ok(cwd) = std::env::current_dir()
-        && let Ok(rel) = path.strip_prefix(&cwd)
     {
-        return rel.to_string_lossy().into_owned();
+        if let Ok(rel) = path.strip_prefix(&cwd) {
+            return rel.to_string_lossy().into_owned();
+        }
+        // On Windows, `path` may carry a `\\?\` verbatim prefix while
+        // `current_dir()` does not. Canonicalizing `cwd` aligns both prefixes.
+        if let Ok(canon) = std::fs::canonicalize(&cwd)
+            && let Ok(rel) = path.strip_prefix(&canon)
+        {
+            return rel.to_string_lossy().into_owned();
+        }
     }
     path.to_string_lossy().into_owned()
+}
+
+struct LoadedSource {
+    display: String,
+    source: Option<std::sync::Arc<miette::NamedSource<String>>>,
+    text: Option<String>,
 }
 
 /// Render a batch of plan-time diagnostics (errors or warnings) to stderr,
@@ -661,74 +675,73 @@ pub(crate) fn render_plan_diagnostics(
     extra_vars: &[(&str, &str)],
     anchors_trusted: bool,
 ) {
-    let mut pipeline_loaded: Option<(
-        String,
-        Option<std::sync::Arc<miette::NamedSource<String>>>,
-        Option<String>,
-    )> = None;
-    let mut body_sources: std::collections::HashMap<
-        std::path::PathBuf,
-        (
-            String,
-            Option<(std::sync::Arc<miette::NamedSource<String>>, String)>,
-        ),
-    > = std::collections::HashMap::new();
+    let mut pipeline_loaded: Option<LoadedSource> = None;
+    let mut body_sources: std::collections::HashMap<std::path::PathBuf, LoadedSource> =
+        std::collections::HashMap::new();
 
     for diag in diagnostics {
         if let Some(body_path) = diag.source_file.as_deref() {
-            let (display_name, loaded) = body_sources
+            let loaded = body_sources
                 .entry(body_path.to_path_buf())
                 .or_insert_with(|| {
-                    let display_name = display_source_path(body_path, config_path);
-                    let loaded = if anchors_trusted {
-                        clinker_plan::yaml::read_bounded_to_string(body_path)
-                            .ok()
-                            .map(|text| {
+                    let display = display_source_path(body_path, config_path);
+                    let (source, text) = if anchors_trusted {
+                        match clinker_plan::yaml::read_bounded_to_string(body_path) {
+                            Ok(text) => {
                                 let source = std::sync::Arc::new(miette::NamedSource::new(
-                                    display_name.clone(),
+                                    display.clone(),
                                     text.clone(),
                                 ));
-                                (source, text)
-                            })
+                                (Some(source), Some(text))
+                            }
+                            Err(_) => (None, None),
+                        }
                     } else {
-                        None
+                        (None, None)
                     };
-                    (display_name, loaded)
+                    LoadedSource {
+                        display,
+                        source,
+                        text,
+                    }
                 });
-            let (source, text) = match loaded {
-                Some((source, text)) => (Some(&*source), Some(text.as_str())),
-                None => (None, None),
-            };
-            render_plan_diagnostic(diag, Some(display_name.as_str()), source, text);
+            render_plan_diagnostic(
+                diag,
+                Some(loaded.display.as_str()),
+                loaded.source.as_ref(),
+                loaded.text.as_deref(),
+            );
             continue;
         }
 
-        let (filename, source, anchor_text) = pipeline_loaded.get_or_insert_with(|| {
-            let filename = config_path.to_string_lossy().into_owned();
+        let loaded = pipeline_loaded.get_or_insert_with(|| {
+            let display = config_path.to_string_lossy().into_owned();
             if !anchors_trusted {
-                return (filename, None, None);
+                return LoadedSource {
+                    display,
+                    source: None,
+                    text: None,
+                };
             }
             let raw = clinker_plan::yaml::read_bounded_to_string(config_path).ok();
             let shifted = raw.as_deref().is_some_and(|text| {
                 !clinker_plan::config::interpolate_env_vars_with_metadata(text, extra_vars)
                     .is_ok_and(|i| !i.shifted_lines)
             });
-            if shifted {
-                let source = raw.as_ref().map(|s| {
-                    std::sync::Arc::new(miette::NamedSource::new(filename.clone(), s.clone()))
-                });
-                return (filename, source, None);
+            let source = raw
+                .as_ref()
+                .map(|s| std::sync::Arc::new(miette::NamedSource::new(display.clone(), s.clone())));
+            LoadedSource {
+                display,
+                source,
+                text: if shifted { None } else { raw },
             }
-            let source = raw.as_ref().map(|s| {
-                std::sync::Arc::new(miette::NamedSource::new(filename.clone(), s.clone()))
-            });
-            (filename, source, raw)
         });
         render_plan_diagnostic(
             diag,
-            Some(filename.as_str()),
-            source.as_ref(),
-            anchor_text.as_deref(),
+            Some(loaded.display.as_str()),
+            loaded.source.as_ref(),
+            loaded.text.as_deref(),
         );
     }
 }

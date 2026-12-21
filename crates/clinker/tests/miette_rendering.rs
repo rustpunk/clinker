@@ -1467,8 +1467,8 @@ nodes:
 
     assert!(flat.contains("E169"), "got:\n{stderr}");
     assert!(
-        quotes_a_snippet_from(&flat, "compositions/c.comp.yaml"),
-        "E169 must quote compositions/c.comp.yaml; got:\n{stderr}"
+        quotes_a_snippet_from(&flat, "c.comp.yaml"),
+        "E169 must quote c.comp.yaml; got:\n{stderr}"
     );
     assert!(
         !quotes_a_snippet_from(&flat, "pipeline.yaml"),
@@ -1567,8 +1567,8 @@ nodes:
     let run_flat = flatten_report(&run_stderr);
     assert!(run_flat.contains("W101"), "got:\n{run_stderr}");
     assert!(
-        quotes_a_snippet_from(&run_flat, "compositions/w.comp.yaml"),
-        "W101 must quote compositions/w.comp.yaml; got:\n{run_stderr}"
+        quotes_a_snippet_from(&run_flat, "w.comp.yaml"),
+        "W101 must quote w.comp.yaml; got:\n{run_stderr}"
     );
     assert!(
         !quotes_a_snippet_from(&run_flat, "pipeline.yaml"),
@@ -1592,8 +1592,8 @@ nodes:
     let explain_flat = flatten_report(&explain_stderr);
     assert!(explain_flat.contains("W101"), "got:\n{explain_stderr}");
     assert!(
-        quotes_a_snippet_from(&explain_flat, "compositions/w.comp.yaml"),
-        "W101 on --explain must quote compositions/w.comp.yaml; got:\n{explain_stderr}"
+        quotes_a_snippet_from(&explain_flat, "w.comp.yaml"),
+        "W101 on --explain must quote w.comp.yaml; got:\n{explain_stderr}"
     );
 
     // 3. `clinker run --explain=json` exits 0, keeps stdout valid JSON,
@@ -1618,8 +1618,8 @@ nodes:
     let json_flat = flatten_report(&json_stderr);
     assert!(json_flat.contains("W101"), "got:\n{json_stderr}");
     assert!(
-        quotes_a_snippet_from(&json_flat, "compositions/w.comp.yaml"),
-        "W101 on --explain=json must quote compositions/w.comp.yaml; got:\n{json_stderr}"
+        quotes_a_snippet_from(&json_flat, "w.comp.yaml"),
+        "W101 on --explain=json must quote w.comp.yaml; got:\n{json_stderr}"
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
