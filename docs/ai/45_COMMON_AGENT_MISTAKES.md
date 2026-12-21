@@ -25,7 +25,7 @@ Validate this page against:
 - [docs/ai/80_OPEN_QUESTIONS.md](80_OPEN_QUESTIONS.md)
 - `crates/clinker-plan/src/config/pipeline_node.rs`
 - `crates/clinker-plan/src/plan/execution/mod.rs`
-- `crates/clinker-exec/src/executor/dispatch.rs`
+- `crates/clinker-exec/src/executor/dispatch/`
 - `crates/clinker-exec/src/executor/*_dispatch.rs`
 - `crates/clinker-plan/src/config/format.rs`
 - `crates/clinker-plan/src/config/source.rs`

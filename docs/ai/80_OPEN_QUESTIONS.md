@@ -42,7 +42,7 @@ evidence.
   `docs/ai/30_DESIGN_RULES.md`, `crates/clinker-exec/AGENTS.md`,
   `crates/clinker-plan/AGENTS.md`, `crates/clinker-exec/src/executor/mod.rs`,
   `crates/clinker-plan/src/plan/compiled.rs`,
-  `crates/clinker-plan/src/config/pipeline.rs`.
+  `crates/clinker-plan/src/config/pipeline/`.
 - Suggested way to resolve it: Trace the executor run path and decide whether
   direct DAG execution is the target. Add regression tests around plan reuse or
   document the deliberate recompile step with its invariants.
@@ -75,7 +75,7 @@ The per-value `fixed`-lock half of this entry is resolved; see the archive.)
   `crates/clinker-channel/src/resolve.rs`,
   `crates/clinker-plan/src/config/composition/resource.rs`,
   `crates/clinker-plan/src/resources/mod.rs`,
-  `crates/clinker-plan/src/plan/bind_schema.rs`,
+  `crates/clinker-plan/src/plan/bind_schema/`,
   `docs/user/src/pipelines/compositions.md`.
 - Resolution evidence: `crates/clinker-plan/tests/runtime_resources.rs`,
   `crates/clinker-channel/tests/resource_rebinding.rs`, and
@@ -139,7 +139,7 @@ strengthen-or-keep-advisory decision.)
   `docs/ai/90_CRATE_AGENT_PLAN.md`, `crates/clinker-schema/AGENTS.md`,
   `crates/clinker-schema/src/lib.rs`, `crates/clinker-schema/src/validate.rs`,
   `crates/clinker-schema/src/discovery.rs`, `crates/clinker-plan/src/schema/`,
-  `crates/clinker-plan/src/config/pipeline.rs`.
+  `crates/clinker-plan/src/config/pipeline/`.
 - Suggested way to resolve it: Maintainers should choose the boundary and
   document it in crate docs and AI docs. If `clinker-schema` stays advisory,
   user docs should avoid compiler-grade claims and tests should pin the current
@@ -475,7 +475,7 @@ stale-user-docs sweep.)
   `docs/ai/30_DESIGN_RULES.md`,
   `crates/clinker-record/src/schema.rs`,
   `crates/clinker-plan/src/plan/execution/mod.rs`,
-  `crates/clinker-exec/src/executor/dispatch.rs`.
+  `crates/clinker-exec/src/executor/dispatch/`.
 - Suggested way to resolve it: Maintainers should review the human-review notes
   in `40_COMMON_PATTERNS.md` and either move approved items into
   `30_DESIGN_RULES.md` or label them explicitly as local patterns.
@@ -521,7 +521,7 @@ stale-user-docs sweep.)
   real.
 - Files/modules involved:
   `crates/clinker-plan/src/plan/explain_provenance.rs` (`ProvenanceDb`),
-  `crates/clinker-plan/src/plan/bind_schema.rs` (`bind_composition` provenance
+  `crates/clinker-plan/src/plan/bind_schema/` (`bind_composition` provenance
   population), the `explain --provenance` CLI path.
 - Suggested way to resolve it: Decide whether cross-scope node-name reuse is
   supported for provenance-tracked compositions. If so, key the internal store
@@ -611,7 +611,7 @@ landed. Runtime admission still rejects unresolved `numeric` with E158.)
   composition names.
 - Files/modules involved:
   `crates/clinker-plan/src/config/pipeline_node.rs`,
-  `crates/clinker-plan/src/plan/bind_schema.rs` (`compute_output_rows`),
+  `crates/clinker-plan/src/plan/bind_schema/` (`compute_output_rows`),
   `docs/user/src/pipelines/compositions.md`.
 - Resolution evidence: `crates/clinker-plan/tests/runtime_resources.rs` covers
   top-level and nested negatives plus accepted `_compose.outputs`;
@@ -637,7 +637,7 @@ landed. Runtime admission still rejects unresolved `numeric` with E158.)
   Accepting a setting that does nothing can produce a successful run whose
   formatting, logging, or provenance behavior differs from the author's
   expectation.
-- Files/modules involved: `crates/clinker-plan/src/config/pipeline.rs`,
+- Files/modules involved: `crates/clinker-plan/src/config/pipeline/`,
   `docs/user/src/pipelines/structure.md`, planner and executor consumers chosen
   by the eventual behavior.
 - Suggested way to resolve it: Choose reject, remove, or implement for each
@@ -649,7 +649,7 @@ landed. Runtime admission still rejects unresolved `numeric` with E158.)
   `include_provenance` have no runtime effect; `log_rules` remains undocumented.
 - Status: Resolved
 - Decision: D-24
-- Evidence: `docs/ai/15_PRODUCTION_CONTRACTS.md` requires rejection until each field has end-to-end behavior; `crates/clinker-plan/src/config/pipeline.rs` contains the current accepted specification stubs.
+- Evidence: `docs/ai/15_PRODUCTION_CONTRACTS.md` requires rejection until each field has end-to-end behavior; `crates/clinker-plan/src/config/pipeline/` contains the current accepted specification stubs.
 - Implementation owner: Phase 2 / CORR-05
 - Verified: 2026-07-29
 
@@ -800,12 +800,12 @@ landed. Runtime admission still rejects unresolved `numeric` with E158.)
   pipeline-wide DLQ rate breach, and `PipelineError::DlqRateExceeded` renders
   it so. The planner also emits E315 at compile time when Merge inputs
   disagree on the `$widened` sidecar policy
-  (`crates/clinker-plan/src/plan/bind_schema.rs`), and
+  (`crates/clinker-plan/src/plan/bind_schema/`), and
   `docs/user/src/formats/auto-widen.md` documents that meaning. Separately,
   the registry describes E318 as "`max_rate` out of `[0.0, 1.0]`", while
   `validate_dlq_per_source` accepts only `(0.0, 1.0]` and rejects `0.0`.
 - Files/modules involved: `crates/clinker-core-types/src/diagnostic.rs`,
-  `crates/clinker-plan/src/plan/bind_schema.rs`,
+  `crates/clinker-plan/src/plan/bind_schema/`,
   `docs/user/src/formats/auto-widen.md`.
 - Suggested way to resolve it: Give the Merge policy disagreement its own
   code (a user-visible diagnostic change), and correct E318's registry text to
@@ -1021,7 +1021,7 @@ landed. Runtime admission still rejects unresolved `numeric` with E158.)
   `crates/clinker-exec/src/executor/parked_generations.rs` (`park`, the
   edge's reclaimable figure), `crates/clinker-exec/src/executor/node_buffer.rs`
   (`resident_record_reclaimable_bytes`), `crates/clinker-exec/src/executor/source_dispatch.rs`
-  (`dispatch_source`), `crates/clinker-exec/src/executor/dispatch.rs`
+  (`dispatch_source`), `crates/clinker-exec/src/executor/dispatch/`
   (`dispatch_plan_node`, `release_source_consumer`),
   `crates/clinker-exec/src/pipeline/memory.rs` (`unregister_consumer`),
   `crates/clinker-exec/src/pipeline/memory/protocol.rs` (the finished
@@ -1174,7 +1174,7 @@ count-derived classifier, `NumericDomain`, that the three finalizers match
 exhaustively, so a silent drop or a substitute null cannot be written
 (`crates/clinker-record/src/accumulator/mod.rs`). At compile time every `if`,
 `match` and `??` whose branches are a decimal and a float is an E200 naming
-the branches and the fix (`crates/cxl/src/typecheck/pass.rs`), so the mix
+the branches and the fix (`crates/cxl/src/typecheck/pass/`), so the mix
 reaches an aggregate only through a value typecheck cannot see (an untyped
 column, a `numeric` result such as `decimal.clamp(lo, hi)`), where the
 run-time error is the backstop. See `docs/user/src/cxl/aggregates.md`.
@@ -1239,7 +1239,7 @@ Numbers are never reused. One line per entry: the answer and its evidence.
   in `CompileArtifacts` are keyed by a dense `PlanNodeId` minted at graph
   construction (stronger than `(scope, name)`; `ScopedNodeId`/`NodeScope`
   deleted), eliminating the cross-scope last-writer-wins collision
-  (`crates/clinker-plan/src/plan/bind_schema.rs`). The one name-keyed facility
+  (`crates/clinker-plan/src/plan/bind_schema/`). The one name-keyed facility
   left by design is `ProvenanceDb` — open question 29.
 - **31 (partial, schema-resolver unification; resolved 2026-07-03):** The two
   per-source schema representations collapsed into one `Column`/`SourceSchema`;
@@ -1268,7 +1268,7 @@ Numbers are never reused. One line per entry: the answer and its evidence.
   `<Kind>DispatchContext` enum, `From` impl, and
   `dispatch_<kind>_mismatch_for_testing` helper (for example
   `crates/clinker-exec/src/executor/cull_dispatch.rs`), differing in nothing
-  but the operator name. One generic carrier in `dispatch.rs` would serve all
+  but the operator name. One generic carrier in `dispatch/` would serve all
   of them. Left as is for now because collapsing them touches every operator
   entry point at once; the risk is that a thirteenth operator copies the block
   again, or that one copy is edited inconsistently and quietly loses its
@@ -1361,7 +1361,7 @@ Numbers are never reused. One line per entry: the answer and its evidence.
   template into the failure, which the search does not currently hold.
 - **42 (filed 2026-08-09):** The dispatcher set is now written out four times:
   the fault-injection enum, its string-to-variant map, the re-dispatch match
-  in `dispatch.rs`, and the twelve per-file mismatch helpers. This is the same
+  in `dispatch/`, and the twelve per-file mismatch helpers. This is the same
   duplication as open question 33 seen from the test-support side; whatever
   single carrier resolves 33 should absorb these too, so the count is one
   place rather than four.
@@ -1423,7 +1423,7 @@ Numbers are never reused. One line per entry: the answer and its evidence.
   is never formatted or written. The error-handling guide now says so in the
   `path` row of its DLQ configuration table, replacing its earlier claim that
   such records were "logged". Evidence: `DlqWalkState::push` in
-  `crates/clinker-exec/src/executor/dispatch.rs` writes only when the entry's
+  `crates/clinker-exec/src/executor/dispatch/` writes only when the entry's
   source has a bucket; `no_destination_rows_count_and_write_nothing` in
   `crates/clinker/tests/dlq_streaming.rs`.
 - **50 (filed 2026-08-09):** `destination_identity` falls back to the

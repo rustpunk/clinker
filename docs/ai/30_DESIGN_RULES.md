@@ -72,7 +72,7 @@ to [open questions](80_OPEN_QUESTIONS.md) rather than promoting it here.
   explain output, and exhaustive dispatch aligned and prevents runtime code
   from inventing a second graph interpretation.
 - **Evidence:** `PipelineConfig::compile` and `ExecutionPlanDag` in
-  `crates/clinker-plan/src/config/pipeline.rs` and
+  `crates/clinker-plan/src/config/pipeline/` and
   `crates/clinker-plan/src/plan/execution/`, plus the compiled-plan executor
   entry point and compile-fail boundary in
   `crates/clinker-exec/src/executor/mod.rs`.

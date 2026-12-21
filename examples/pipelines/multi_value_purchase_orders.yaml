@@ -38,12 +38,12 @@ nodes:
       schema:
         - { name: order_id, type: string }
         - { name: customer, type: string }
-        - { name: tags, type: string, source_name: Tag, multiple: true }
-        - { name: cost_centres, type: string, multiple: true }
-        - { name: line_no, type: int }
-        - { name: sku, type: string }
-        - { name: qty, type: int }
-        - { name: unit_price, type: float }
+        - { name: tags, type: { nullable: string }, source_name: Tag, multiple: true }
+        - { name: cost_centres, type: { nullable: string }, multiple: true }
+        - { name: line_no, type: { nullable: int } }
+        - { name: sku, type: { nullable: string } }
+        - { name: qty, type: { nullable: int } }
+        - { name: unit_price, type: { nullable: float } }
 
   - type: transform
     name: priced_lines

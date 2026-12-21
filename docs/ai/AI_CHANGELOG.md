@@ -125,7 +125,7 @@ ledger follows node-buffer state through Composition and deferred scopes;
 successful scope completion rejects slot/count/registration residue. Both
 ordinary and event-aware Output paths use this ownership rule, so several
 Outputs reading one producer are a complete broadcast rather than a partial or
-order-dependent write. Evidence: `crates/clinker-exec/src/executor/dispatch.rs`,
+order-dependent write. Evidence: `crates/clinker-exec/src/executor/dispatch/`,
 the direct fan-out and composition executor regressions, and Scenario 02.
 
 ### 2026-07-26: A Missing Planned Node Buffer Is Not Empty Input
@@ -139,7 +139,7 @@ and producer/port; it is never converted to an empty collection. A real zero-
 row stage remains represented by an occupied `NodeBuffer::Memory(Vec::new())`.
 The guard is allocation-free on the successful path and deliberately does not
 change fan-out reader counts, slot addressing, clone reservation, or spill
-eligibility. Evidence: `crates/clinker-exec/src/executor/dispatch.rs` and the
+eligibility. Evidence: `crates/clinker-exec/src/executor/dispatch/` and the
 dispatcher integration tests.
 
 ### 2026-07-25: `ErrorStrategy` Has Exactly Two Variants
@@ -153,7 +153,7 @@ second spelling for `Continue` on a surface that promised a third disposition.
 `ErrorStrategy` now hand-rolls `Deserialize` (the `Serialize` derive stays) so
 `strategy: best_effort` is rejected with a migration message naming
 `strategy: continue`, instead of a bare unknown-variant list. Evidence:
-`crates/clinker-plan/src/config/pipeline.rs` (`ErrorStrategy`,
+`crates/clinker-plan/src/config/pipeline/` (`ErrorStrategy`,
 `ERROR_STRATEGY_VARIANTS`, `mod error_strategy_tests`);
 `docs/user/src/pipelines/error-handling.md`.
 
@@ -221,7 +221,7 @@ Type: Source-backed fact (PRs #845-#885 spanning 2026-07-09 through
 
 Summary: Every combine strategy is now bounded on both the input and output
 axes. Pure-range IEJoin became a block-band external join (#856, output axis
-#846/#860, equi+range input axis #871; `pipeline/iejoin/block.rs`); sort-merge
+#846/#860, equi+range input axis #871; `pipeline/iejoin/block/`); sort-merge
 join gained complete multi-run external sort (#849); unmatched-driver
 residency is bounded (#852); `match: collect` gained an output backstop
 (#848/#853) and `match: first` unified on post-match-projection semantics

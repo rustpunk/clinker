@@ -66,7 +66,7 @@ permanent stability.
   registered `runtime.invariant.dispatch_mismatch` code, internal-invariant
   category, policy-required retry advice, and fixed safe guidance.
 - **Evidence:** Dispatcher entry modules under
-  `crates/clinker-exec/src/executor/`, `crates/clinker-exec/src/executor/dispatch.rs`,
+  `crates/clinker-exec/src/executor/`, `crates/clinker-exec/src/executor/dispatch/`,
   and `crates/clinker-exec/tests/invariant_errors.rs`.
 - **Counterexamples / limits:** Do not include records, paths, runtime state, or
   authored secret-bearing values. Locally proven internal algorithm and Output
@@ -159,7 +159,7 @@ permanent stability.
   records is semantic; forward events unchanged through operators that do not
   consume them.
 - **Evidence:** `crates/clinker-exec/src/executor/stream_event.rs`,
-  `batch_handoff.rs`, `source_stream.rs`, and `dispatch.rs`.
+  `batch_handoff.rs`, `source_stream.rs`, and `dispatch/`.
 - **Counterexamples / limits:** Progress and cancellation are run control, not
   record-ordered data, and use separate bounded mechanisms. Inline events are
   not a reason to count punctuation as a record.
@@ -191,7 +191,7 @@ permanent stability.
   artifact, and dispatch path. Keep plan construction in `clinker-plan` and
   effects in `clinker-exec`.
 - **Evidence:** `crates/clinker-plan/src/plan/execution/`,
-  `crates/clinker-exec/src/executor/dispatch.rs`, and node dispatch modules.
+  `crates/clinker-exec/src/executor/dispatch/`, and node dispatch modules.
 - **Counterexamples / limits:** Synthetic `PlanNode` variants are not author
   syntax. Do not infer a dynamic plug-in model or create a second runtime graph.
   The authoritative-topology rule is specified in

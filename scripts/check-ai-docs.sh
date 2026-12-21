@@ -369,6 +369,54 @@ scan_rendered_html_file() {
   done < "$file"
 }
 
+check_backticked_repo_paths() {
+  local relative=$1
+  local line_number=$2
+  local line=$3
+  local rest=$line
+  local span
+  local inner
+  local candidate
+  local path_part
+  local resolved
+  local path_re='(^|[^A-Za-z0-9_./-])((crates|tools|scripts)/[A-Za-z0-9_./:-]+)'
+
+  while [[ "$rest" =~ \`([^\`]*)\` ]]; do
+    span=${BASH_REMATCH[1]}
+    rest=${rest#*"${BASH_REMATCH[0]}"}
+
+    case "$span" in
+      *'*'*|*'<'*|*'{'*) continue ;;
+    esac
+
+    inner=$span
+    while [[ "$inner" =~ $path_re ]]; do
+      candidate=${BASH_REMATCH[2]}
+      inner=${inner#*"${BASH_REMATCH[0]}"}
+
+      path_part=${candidate%%#*}
+      path_part=${path_part%%:*}
+
+      resolved=$(resolve_portable_path "$SUBJECT_ROOT/$path_part") || resolved=
+      case "$resolved" in
+        "$SUBJECT_ROOT"|"$SUBJECT_ROOT"/*) ;;
+        *)
+          report_failure "$relative:$line_number" \
+            "backticked repository path '$path_part' escapes the repository" \
+            "use a repository-relative path that exists under the repository root"
+          continue
+          ;;
+      esac
+
+      if [ ! -e "$resolved" ]; then
+        report_failure "$relative:$line_number" \
+          "backticked repository path '$path_part' has a missing target" \
+          "update the path to match the repository layout"
+      fi
+    done
+  done
+}
+
 scan_markdown_file() {
   local file=$1
   local relative
@@ -427,6 +475,8 @@ scan_markdown_file() {
       target=${target%>}
       check_local_reference "$file" "$relative" "$line_number" "$target"
     fi
+
+    check_backticked_repo_paths "$relative" "$line_number" "$line"
   done < "$file"
 
   if [ "$in_fence" -ne 0 ]; then
@@ -925,6 +975,10 @@ run_scan() {
       "add at least one .md file beneath docs/ai"
   fi
 
+  if [ -f "$SUBJECT_ROOT/AGENTS.md" ]; then
+    scan_markdown_file "$SUBJECT_ROOT/AGENTS.md"
+  fi
+
   check_contract_register
   finish_check "AI documentation check"
 }
@@ -1192,6 +1246,8 @@ run_self_test() {
   {
     printf '%s\n\n' '# Fixture contracts'
     printf '%s\n' '[package]' > "$fixture_root/Cargo.toml"
+    mkdir -p "$fixture_root/scripts"
+    : > "$fixture_root/scripts/check-ai-docs.sh"
     printf '%s\n' \
       '| Contract | Audience | Status | Observed now | Locked target | Requirement | Owner | Compatibility / reversibility | Evidence | Last verified |' \
       '|---|---|---|---|---|---|---|---|---|---|'
@@ -1384,6 +1440,53 @@ run_self_test() {
     printf 'self-test failed: incomplete contract row was not rejected\n' >&2
     return 1
   fi
+
+  cp "$fixture_root/contracts.clean" "$fixture_root/docs/ai/15_PRODUCTION_CONTRACTS.md"
+  mkdir -p "$fixture_root/crates/demo" "$fixture_root/scripts"
+  : > "$fixture_root/crates/demo/lib.rs"
+  : > "$fixture_root/scripts/demo.sh"
+  printf '%s\n' \
+    '# Valid paths' \
+    '' \
+    'See `crates/demo/lib.rs`, `crates/demo/lib.rs:12`, `crates/demo/lib.rs#section`, `scripts/demo.sh`, `crates/demo/*.rs`, `crates/demo/<name>.rs`, and `crates/demo/{a,b}.rs`.' \
+    '' \
+    '```text' \
+    'crates/nonexistent/in_fence.rs' \
+    '```' \
+    > "$fixture_root/docs/ai/valid-paths.md"
+  printf '%s\n' \
+    '# Agents' \
+    '' \
+    'See `crates/demo/lib.rs:3` and `scripts/demo.sh`.' \
+    > "$fixture_root/AGENTS.md"
+  if ! run_scan >/dev/null; then
+    printf 'self-test failed: valid backticked repository paths were rejected\n' >&2
+    return 1
+  fi
+
+  printf '%s\n' \
+    '# Missing doc path' \
+    '' \
+    'See `crates/demo/missing.rs:42`.' \
+    > "$fixture_root/docs/ai/missing-path.md"
+  if run_scan >"$failure_log" 2>&1 \
+    || ! grep -q "docs/ai/missing-path.md:3: backticked repository path 'crates/demo/missing.rs' has a missing target" "$failure_log"; then
+    printf 'self-test failed: missing backticked path in docs/ai was not rejected\n' >&2
+    return 1
+  fi
+  rm -f "$fixture_root/docs/ai/missing-path.md"
+
+  printf '%s\n' \
+    '# Agents' \
+    '' \
+    'See `scripts/missing.sh`.' \
+    > "$fixture_root/AGENTS.md"
+  if run_scan >"$failure_log" 2>&1 \
+    || ! grep -q "AGENTS.md:3: backticked repository path 'scripts/missing.sh' has a missing target" "$failure_log"; then
+    printf 'self-test failed: missing backticked path in AGENTS.md was not rejected\n' >&2
+    return 1
+  fi
+  rm -f "$fixture_root/docs/ai/valid-paths.md" "$fixture_root/AGENTS.md"
 
   printf 'AI documentation checker self-test passed.\n'
 }

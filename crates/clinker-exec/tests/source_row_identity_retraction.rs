@@ -355,10 +355,11 @@ fn predecoded_startup_releases_waiter_when_peer_exits() {
 fn dlq_document_collateral_preserves_identity_and_records_when_spilled() {
     use memory_pressure::{assert_capacity_below_ample_peak, assert_spill_engaged};
 
-    // 1 MiB, the limit the test ran under before capacity existed, kept
-    // verbatim: the run completes at 250,000 bytes, and the same input with
-    // ample memory charges 3,532,464 bytes at its peak.
-    let capacity: u64 = 1024 * 1024;
+    // With process memory disabled, 1 MiB leaves the document collateral
+    // bucket (`out`, ~107 KiB peak) resident once upstream queues drain; the
+    // 250,000-byte budget already noted here keeps the run above single-step
+    // reservations while forcing `out` to spill without relying on process RSS.
+    let capacity: u64 = 250_000;
     let src_a = large_source("a");
     let src_b = large_source("b");
     let plan = pressure_plan("1G");
@@ -383,11 +384,17 @@ fn dlq_document_collateral_preserves_identity_and_records_when_spilled() {
             })
             .collect()
     };
-    let (resident, _, resident_rows) = run_failure_pipeline_with_readers(&plan, readers(&plan));
+    let (resident, _, resident_rows) = run_failure_pipeline_with(
+        &plan,
+        readers(&plan),
+        MemoryTestOverrides::default().with_no_process_memory(),
+    );
     let (spilled, output, spilled_rows) = run_failure_pipeline_with(
         &plan,
         readers(&plan),
-        MemoryTestOverrides::default().with_ledger_capacity(capacity),
+        MemoryTestOverrides::default()
+            .with_no_process_memory()
+            .with_ledger_capacity(capacity),
     );
     assert_spill_engaged(&spilled);
     assert_capacity_below_ample_peak(capacity, &resident);
@@ -400,11 +407,11 @@ fn dlq_document_collateral_preserves_identity_and_records_when_spilled() {
     assert!(output.lines().nth(1).is_none());
     assert!(
         spilled
-            .per_stage_spill_bytes
+            .per_stage_spill_bytes_written
             .get("out")
             .is_some_and(|bytes| *bytes > 0),
         "the document collateral bucket must spill: {:?}",
-        spilled.per_stage_spill_bytes
+        spilled.per_stage_spill_bytes_written
     );
 
     let evidence = |rows: &[DlqRow]| {

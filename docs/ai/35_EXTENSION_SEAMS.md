@@ -12,7 +12,7 @@ Validate this page against:
 
 - `Cargo.toml` and `crates/*/Cargo.toml`
 - `crates/clinker-plan/src/config/pipeline_node.rs`
-- `crates/clinker-plan/src/config/pipeline.rs`
+- `crates/clinker-plan/src/config/pipeline/`
 - `crates/clinker-plan/src/plan/execution/`
 - `crates/clinker-exec/src/executor/`
 - `crates/clinker-format/src/traits.rs`
@@ -281,7 +281,7 @@ workspace tests. Follow the file-descriptor guidance in
 
 Every input a step reads ends explicitly; a channel closing is never the end of
 input. A new streaming producer or consumer follows these rules
-(`executor/stream_hop.rs`, `executor/dispatch.rs`):
+(`executor/stream_hop.rs`, `executor/dispatch/`):
 
 - A streaming consumer finishes (an Aggregate finalizes, a probe Combine
   completes, a Sink closes its output) only on `HopMessage::End`, read through
