@@ -544,6 +544,7 @@ pub const EXPLAIN_PAGES: &[(&str, &str)] = &[
     ("E166", include_str!("../../../../docs/explain/E166.md")),
     ("E167", include_str!("../../../../docs/explain/E167.md")),
     ("E168", include_str!("../../../../docs/explain/E168.md")),
+    ("E169", include_str!("../../../../docs/explain/E169.md")),
     ("E171", include_str!("../../../../docs/explain/E171.md")),
     ("E172", include_str!("../../../../docs/explain/E172.md")),
     ("E173", include_str!("../../../../docs/explain/E173.md")),

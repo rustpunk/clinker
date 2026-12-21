@@ -27,6 +27,7 @@ mod validation;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use composition::author_path;
 pub(crate) use schema_cxl::resolve_use_path;
 pub(crate) use validation::{
     validate_dlq_per_source, validate_log_event_shapes, validate_output_path_collisions,
@@ -44,6 +45,7 @@ use crate::yaml::Spanned;
 use bind_loop::bind_schema_inner;
 use clinker_core_types::span::{FileId, Span};
 use clinker_core_types::{Diagnostic, LabeledSpan};
+use composition::PassedContractCheck;
 use cxl::typecheck::{Row, TypedProgram};
 use indexmap::IndexMap;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -255,9 +257,34 @@ pub struct CompileArtifacts {
     /// entry. Moved onto `CompiledPlan` and read by tooling; the executor
     /// never consults it.
     pub top_level_rows: IndexMap<String, Row>,
+    /// How many times a composition body was bound during this compile,
+    /// counting the check of a body against its ports' declared types and
+    /// the bind that produces the call's rows separately. Read by tests
+    /// that pin the cost of nesting; nothing else consults it.
+    pub(crate) body_binds: u32,
 }
 
 impl CompileArtifacts {
+    /// Empty artifacts whose id counters continue this one's, for a bind
+    /// whose outcome is read from its diagnostics alone (a composition
+    /// body's check against its ports' declared types).
+    ///
+    /// A body bind reads nothing from the artifacts it binds into: the
+    /// module closure comes from the compile context, and a node reads only
+    /// the entries the same bind wrote for the nodes before it. So the check
+    /// needs none of this one's contents. Its counters continue from here
+    /// so an id minted during the check never names an entry this one
+    /// already holds.
+    pub(crate) fn scratch(&self) -> Self {
+        Self {
+            next_body_id: self.next_body_id,
+            next_file_id: self.next_file_id,
+            next_tail_var: self.next_tail_var,
+            next_node_id: self.next_node_id,
+            ..Self::default()
+        }
+    }
+
     /// Look up a node's typed CXL program by its stable [`PlanNodeId`].
     /// The table is per-node and only read at compile time and executor
     /// startup, so this is not hot.
@@ -374,6 +401,23 @@ pub(crate) struct BindContext<'a> {
     pub scoped_vars: cxl::resolve::ScopedVarsRegistry,
     /// Bounded typed workspace resources admitted before the bind walk.
     pub resource_catalog: &'a WorkspaceCatalog,
+    /// Every composition body check against its ports' declared types that
+    /// has already passed in this bind, so a later call with the same
+    /// inputs can reuse it when its warnings are not needed.
+    pub passed_contract_checks: Vec<PassedContractCheck>,
+    /// Provided-type passes discard warnings, but still check errors for
+    /// E000. Their nested calls may reuse successful warning-bearing checks.
+    pub warnings_discarded: bool,
+    /// The body nodes the composition being bound names as its outputs;
+    /// empty at the top level.
+    pub body_outputs: HashSet<String>,
+    /// The input ports the call being bound binds, in the order the
+    /// composition declares them; empty at the top level.
+    pub body_ports: Vec<String>,
+    /// Whether this bind is a trial of an edit a help would print (see
+    /// [`crate::plan::fix_offer`]). A trial only has to say whether the edit
+    /// compiles, so the helps raised inside it are not checked in turn.
+    pub verifying: bool,
 }
 
 // ─── Public entry point ─────────────────────────────────────────────
@@ -448,6 +492,11 @@ pub fn bind_schema(
         origin_dir: pipeline_dir.to_path_buf(),
         scoped_vars,
         resource_catalog: &resource_catalog,
+        passed_contract_checks: Vec::new(),
+        warnings_discarded: false,
+        body_outputs: HashSet::new(),
+        body_ports: Vec::new(),
+        verifying: false,
     };
     bind_schema_inner(
         nodes,

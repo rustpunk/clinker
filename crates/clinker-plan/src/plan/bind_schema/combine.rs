@@ -1,7 +1,13 @@
 //! Schema binding and predicate/body typechecking for `Combine` nodes.
 
 use super::CompileArtifacts;
-use super::schema_cxl::{input_target, resolve_failure_diagnostic, typecheck_cxl};
+use super::composition::{
+    BodyReads, ResolveSite, resolve_against_row, undeclared_column_diagnostic,
+};
+use super::schema_cxl::{
+    Authored, CxlSource, FailedProgram, ProgramText, Recheck, body_type_errors,
+};
+use super::schema_cxl::{input_target, typecheck_cxl};
 use super::validation::{fold_body_config, synthetic_typed_program};
 use crate::config::node_header::CombineHeader;
 use crate::config::pipeline_node::{CombineBody, MatchMode, PropagateCkSpec};
@@ -11,7 +17,9 @@ use crate::plan::types::JoinSide;
 use clinker_core_types::span::Span;
 use clinker_core_types::{Diagnostic, LabeledSpan};
 use cxl::ast::{Expr, Statement};
-use cxl::typecheck::{AggregateMode, ColumnLookup, QualifiedField, Row, Type, TypedProgram};
+use cxl::typecheck::{
+    AggregateMode, ColumnLookup, ColumnMark, QualifiedField, Row, Type, TypedProgram,
+};
 use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -155,7 +163,31 @@ pub(super) fn bind_combine(
     artifacts.combine_strategy_hints.insert(id, config.strategy);
 
     let cxl_span = cxl::lexer::Span::new(span.start as usize, span.start as usize);
-    let merged_row = Row::closed(merged_declared, cxl_span);
+    let mut merged_row = Row::closed(merged_declared, cxl_span);
+    // Each input's marks stay on its columns under their qualifier, so
+    // `b.extra` is refused where `b`'s port does not declare `extra`.
+    let inputs_in_body = artifacts
+        .combine_inputs
+        .get(&id)
+        .is_some_and(|inputs| inputs.values().any(|input| input.row.in_body_scope()));
+    if inputs_in_body {
+        merged_row.enter_body_scope();
+    }
+    for (qualifier, input) in artifacts
+        .combine_inputs
+        .get(&id)
+        .into_iter()
+        .flat_map(|inputs| inputs.iter())
+    {
+        for field in input.row.field_names() {
+            if let Some(mark) = input.row.mark_of(field) {
+                merged_row.mark(
+                    QualifiedField::qualified(qualifier.as_str(), field.name.clone()),
+                    mark.clone(),
+                );
+            }
+        }
+    }
 
     // ── Where-clause typecheck ─────────────────────────────────────
     let typed_where = match typecheck_combine_where(
@@ -177,7 +209,8 @@ pub(super) fn bind_combine(
         .insert(id, Arc::clone(&typed_where));
 
     // Post-walk for E304 (unknown / 3-part qualified refs in where).
-    let e304_before = diags.iter().filter(|d| d.code == "E304").count();
+    let refused_where = |d: &Diagnostic| d.code == "E304" || d.code == "E169";
+    let e304_before = diags.iter().filter(|d| refused_where(d)).count();
     if let Some(Statement::Filter { predicate, .. }) = typed_where.program.statements.first() {
         walk_for_unknown_refs(
             predicate,
@@ -191,7 +224,7 @@ pub(super) fn bind_combine(
             diags,
         );
     }
-    let e304_fired = diags.iter().filter(|d| d.code == "E304").count() > e304_before;
+    let e304_fired = diags.iter().filter(|d| refused_where(d)).count() > e304_before;
 
     // Decompose predicate → DecomposedPredicate. The shared typed_where
     // Arc is threaded through so each EqualityConjunct captures the
@@ -334,7 +367,21 @@ pub(super) fn bind_combine(
                 }
             }
         }
-        let output_row = Row::closed(output_decl, cxl_span);
+        let mut output_row = Row::closed(output_decl, cxl_span);
+        // The driver's columns pass through collect mode unchanged; the
+        // matched-array column and the propagated keys are the engine's.
+        output_row.inherit_marks(&driver_input.row, |_| true);
+        let own: Vec<QualifiedField> = output_row
+            .field_names()
+            .filter(|field| {
+                field.name.as_ref() == build_qualifier.as_str()
+                    || (field.name.starts_with('$') && driver_input.row.mark_of(field).is_none())
+            })
+            .cloned()
+            .collect();
+        for field in own {
+            output_row.mark(field, ColumnMark::Own);
+        }
         schema_by_name.insert(name.to_string(), output_row.clone());
         artifacts.typed_insert(id, Arc::new(synthetic_typed_program(output_row)));
         return;
@@ -343,7 +390,12 @@ pub(super) fn bind_combine(
     // ── Body typecheck ─────────────────────────────────────────────
     let body_typed = match typecheck_cxl(
         name,
-        &config.cxl.source,
+        name,
+        CxlSource {
+            text: &config.cxl.source,
+
+            authored: Authored::Program,
+        },
         &merged_row,
         AggregateMode::Row,
         span,
@@ -351,7 +403,7 @@ pub(super) fn bind_combine(
     ) {
         Ok(t) => t,
         Err(d) => {
-            diags.push(d);
+            diags.extend(d);
             return;
         }
     };
@@ -387,7 +439,7 @@ pub(super) fn bind_combine(
         .map(|input| input.row.clone());
     let driver_qualifier_for_row = artifacts.combine_driving.get(&id).cloned();
     let inputs_for_row = artifacts.combine_inputs.get(&id);
-    let output_row = combine_output_row(
+    let mut output_row = combine_output_row(
         &body_typed,
         driver_row.as_ref(),
         inputs_for_row,
@@ -395,6 +447,15 @@ pub(super) fn bind_combine(
         &config.propagate_ck,
         cxl_span,
     );
+    // The output holds only the body's emits and the engine's columns: in a
+    // composition body every one of them is the body's own.
+    if inputs_in_body {
+        output_row.enter_body_scope();
+        let own: Vec<QualifiedField> = output_row.field_names().cloned().collect();
+        for field in own {
+            output_row.mark(field, ColumnMark::Own);
+        }
+    }
     schema_by_name.insert(name.to_string(), output_row.clone());
     let mut body_typed = body_typed;
     body_typed.output_row = output_row;
@@ -599,6 +660,11 @@ fn walk_expr_for_qualified_refs(
 /// - Parse failures → E202
 /// - Name-resolution failures → the resolver's own code when every failure
 ///   names the same one, else E203; see [`resolve_failure_diagnostic`]
+/// - Typecheck errors in a composition body that come from a column an
+///   input port declares `{ nullable: T }` and the predicate does not
+///   handle being empty → the E200 naming the composition, the port and
+///   the column, as for every other body program (see
+///   [`possibly_empty_errors`])
 /// - Typecheck "filter predicate must be type Bool" → E303
 /// - Other typecheck errors → E200
 fn typecheck_combine_where(
@@ -624,70 +690,97 @@ fn typecheck_combine_where(
         )]);
     }
 
-    let field_refs: Vec<&str> = merged_row
-        .field_names()
-        .map(|qf| qf.name.as_ref())
-        .collect();
-    let resolved = match cxl::resolve::resolve_program_with_modules_and_vars(
-        parse_result.ast,
-        &field_refs,
-        parse_result.node_count,
-        &std::collections::HashMap::new(),
-        scoped_vars,
-    ) {
-        Ok(r) => r,
-        Err(rd) => {
-            return Err(vec![resolve_failure_diagnostic(
-                &format!("combine {combine_name:?} where-clause name resolution"),
-                rd,
-                span,
-            )]);
-        }
+    let context = format!("combine {combine_name:?} where-clause name resolution");
+    let site = ResolveSite {
+        node: combine_name,
+        context: &context,
+        span,
     };
-
-    match cxl::typecheck::pass::type_check_with_mode_and_vars(
-        resolved,
+    let no_modules = std::collections::HashMap::new();
+    let resolved = resolve_against_row(
+        site,
+        parse_result.ast,
+        parse_result.node_count,
         merged_row,
-        cxl::typecheck::pass::AggregateMode::Row,
+        &no_modules,
         scoped_vars,
-    ) {
-        Ok(mut typed) => {
-            fold_body_config(&mut typed, scoped_vars);
-            Ok(typed.with_source(std::sync::Arc::from(wrapped.as_str())))
-        }
-        Err(type_diags) => {
-            let mut out = Vec::new();
-            for td in type_diags.into_iter().filter(|d| !d.is_warning) {
-                // Typechecker's Filter-statement check emits a specific
-                // error message when the predicate's type is neither
-                // Bool nor Any — that is exactly E303 territory.
+    )?;
+    let reads = if merged_row.in_body_scope() {
+        BodyReads::collect(&resolved)
+    } else {
+        BodyReads::default()
+    };
+    let mode = cxl::typecheck::pass::AggregateMode::Row;
+    // Typechecker's Filter-statement check emits a specific error message
+    // when the predicate's type is neither Bool nor Any — that is exactly
+    // E303 territory.
+    let plain = |errors: &[&cxl::typecheck::TypeDiagnostic]| -> Vec<Diagnostic> {
+        errors
+            .iter()
+            .map(|td| {
                 if td.message.starts_with("filter predicate must be type Bool") {
-                    out.push(
-                        Diagnostic::error(
-                            "E303",
-                            format!(
-                                "combine {combine_name:?} where-clause is not boolean: {}",
-                                td.message
-                            ),
-                            LabeledSpan::primary(span, String::new()),
-                        )
-                        .with_help(
-                            "the `where:` predicate must return Bool — use a comparison \
-                             (e.g. `a.id == b.id`)",
+                    Diagnostic::error(
+                        "E303",
+                        format!(
+                            "combine {combine_name:?} where-clause is not boolean: {}",
+                            td.message
                         ),
-                    );
+                        LabeledSpan::primary(span, String::new()),
+                    )
+                    .with_help(
+                        "the `where:` predicate must return Bool — use a comparison \
+                         (e.g. `a.id == b.id`)",
+                    )
                 } else {
-                    out.push(Diagnostic::error(
+                    Diagnostic::error(
                         "E200",
                         format!(
                             "combine {combine_name:?} where-clause type error: {}",
                             td.message
                         ),
                         LabeledSpan::primary(span, String::new()),
-                    ));
+                    )
                 }
-            }
-            Err(out)
+            })
+            .collect()
+    };
+
+    match cxl::typecheck::pass::type_check_returning_program(
+        resolved,
+        merged_row,
+        mode.clone(),
+        scoped_vars,
+    ) {
+        Ok(mut typed) => {
+            fold_body_config(&mut typed, scoped_vars);
+            Ok(typed.with_source(std::sync::Arc::from(wrapped.as_str())))
+        }
+        Err((type_diags, resolved)) => {
+            let errors: Vec<cxl::typecheck::TypeDiagnostic> =
+                type_diags.into_iter().filter(|d| !d.is_warning).collect();
+            Err(body_type_errors(
+                &FailedProgram {
+                    recheck: Recheck {
+                        site,
+                        program: &resolved.program,
+                        node_count: parse_result.node_count,
+                        row: merged_row,
+                        mode: &mode,
+                        module_exports: &no_modules,
+                        scoped_vars,
+                    },
+                    reads: &reads,
+                    authored: Authored::Expression {
+                        key: "where",
+                        text: where_src,
+                        at: "filter ".len(),
+                    },
+                    parsed: &wrapped,
+                    text: ProgramText::AsParsed,
+                },
+                &errors,
+                plain,
+            ))
         }
     }
 }
@@ -739,6 +832,24 @@ fn walk_for_unknown_refs(expr: &Expr, cx: CombineWalkContext<'_>, diags: &mut Ve
                          Transform before the combine",
                     ),
                 );
+            } else if parts.len() == 2
+                && let Some((_, carried)) = cx
+                    .merged_row
+                    .undeclared_carried_qualified(&parts[0], &parts[1])
+            {
+                // The input's composition port carries the column undeclared.
+                let diag = undeclared_column_diagnostic(
+                    cx.combine_name,
+                    &parts[1],
+                    carried,
+                    cx.combine_span,
+                );
+                if !diags
+                    .iter()
+                    .any(|seen| seen.code == diag.code && seen.message == diag.message)
+                {
+                    diags.push(diag);
+                }
             } else if parts.len() == 2
                 && matches!(
                     cx.merged_row.lookup_qualified(&parts[0], &parts[1]),

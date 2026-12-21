@@ -1,5 +1,10 @@
 //! Source schema resolution, `use:` path resolution, and CXL typechecking helpers.
 
+use super::composition::{
+    BodyReads, ResolveSite, conversion_method, nameable_columns, port_column_type,
+    refuse_undeclared, resolve_against_row,
+};
+use super::reshape_cull::CULL_RULE_PARSE_PREFIX;
 use super::validation::fold_body_config;
 use crate::config::composition::CompositionSymbolTable;
 use crate::config::pipeline_node::OnUnmapped;
@@ -9,7 +14,10 @@ use clinker_core_types::{Diagnostic, LabeledSpan};
 use clinker_format::{Column, SourceSchema};
 use clinker_record::owned_storage::SharedStorage;
 use cxl::ast::Statement;
-use cxl::typecheck::{AggregateMode, ColumnLookup, QualifiedField, Row, Type, TypedProgram};
+use cxl::typecheck::{
+    AggregateMode, CarriedColumn, ColumnLookup, PortAccess, PortOrigin, QualifiedField, Row, Type,
+    TypedProgram,
+};
 use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -325,11 +333,48 @@ pub(super) fn upstream_target_name(input: &crate::config::node_header::NodeInput
 /// several rule-level checks; the program-specific inputs (AST, node count,
 /// display source) stay direct arguments.
 pub(super) struct CxlTypecheckCtx<'a> {
+    /// The node the program belongs to, as the author named it.
+    pub(super) node: &'a str,
+    /// The node and the part of it the program compiles, for diagnostics
+    /// (`"t1"`, `"r (branch high)"`, `"t1:log[0]:condition"`).
     pub(super) node_name: &'a str,
     pub(super) schema: &'a Row,
     pub(super) mode: &'a AggregateMode,
     pub(super) span: Span,
     pub(super) scoped_vars: &'a cxl::resolve::ScopedVarsRegistry,
+    /// How the author wrote the program, so a help that rewrites one of
+    /// its lines prints the author's YAML.
+    pub(super) authored: Authored<'a>,
+    /// How the program is built from the text it was parsed from.
+    pub(super) text: ProgramText,
+}
+
+/// A CXL program to typecheck: its text, and how the author wrote it.
+#[derive(Clone, Copy)]
+pub(super) struct CxlSource<'a> {
+    pub(super) text: &'a str,
+    pub(super) authored: Authored<'a>,
+}
+
+/// How the author wrote the program a [`CxlTypecheckCtx`] typechecks. A
+/// help that prints one of its lines rewritten (the E200 for a column that
+/// may be empty) prints what the author wrote, under the key they wrote it
+/// under, and never the program the planner synthesized around it.
+#[derive(Clone, Copy)]
+pub(super) enum Authored<'a> {
+    /// The program is the author's `cxl:` block as written.
+    Program,
+    /// The program wraps one authored expression, `text`, written under the
+    /// YAML key `key` (a Route branch, a Reshape `when:`, a log
+    /// `condition:`, a Cull rule, a Reshape `set` or `overrides` entry);
+    /// `text` starts at byte `at` of the program's source.
+    Expression {
+        key: &'a str,
+        text: &'a str,
+        at: usize,
+    },
+    /// The program is the planner's own; no line of it is the author's.
+    Synthesized,
 }
 
 /// The engine-supplied opening of a gate's program: the transform's `use`
@@ -396,10 +441,10 @@ const LOG_FIELD_ROW_LISTING_LIMIT: usize = 12;
 /// program runs, for `per_record` and `on_error` alike, so the row a selector
 /// must name is the input row, not the projected output.
 ///
-/// Only a closed row decides this. A row left open at a composition port
-/// carries columns the planner never sees, and a selector naming one of those
-/// is not decidable here — those stay with the runtime miss counter this check
-/// backs up.
+/// Only a closed row decides this. Every row the bind walk produces is closed
+/// (a composition body binds against its caller's row), so an open row reaches
+/// here only from a caller that builds one; a selector against it is not
+/// decidable and stays with the runtime miss counter this check backs up.
 pub(super) fn log_field_diagnostics(
     node_name: &str,
     directives: &[LogDirective],
@@ -412,11 +457,17 @@ pub(super) fn log_field_diagnostics(
             continue;
         };
         for field in fields {
+            if let Some(refused) = refuse_undeclared(upstream, node_name, field, span) {
+                diags.push(refused);
+                continue;
+            }
             if !matches!(upstream.lookup(field), ColumnLookup::Unknown) {
                 continue;
             }
-            let mut names = upstream
-                .field_names()
+            // Only columns this node may name: a caller column a composition
+            // port carries undeclared would lead to E169 if requested.
+            let mut names = nameable_columns(upstream)
+                .into_iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>();
             let elided = names.len().saturating_sub(LOG_FIELD_ROW_LISTING_LIMIT);
@@ -448,7 +499,8 @@ pub(super) fn log_field_diagnostics(
     diags
 }
 
-/// The declared column an unmatched selector most likely meant, if any.
+/// The declared column an unmatched selector most likely meant, if any,
+/// among the columns the node may name.
 ///
 /// Folding case and separators out before measuring is what lets `orderId`
 /// reach `order_id`: the two differ by an underscore and a capital, which is
@@ -463,8 +515,8 @@ fn nearest_column(field: &str, upstream: &Row) -> Option<String> {
     }
     let folded = fold(field);
     let threshold = 1 + folded.len() / 8;
-    upstream
-        .field_names()
+    nameable_columns(upstream)
+        .into_iter()
         .filter_map(|column| {
             let name = column.to_string();
             let distance =
@@ -475,15 +527,23 @@ fn nearest_column(field: &str, upstream: &Row) -> Option<String> {
         .map(|(_, name)| name)
 }
 
-#[allow(clippy::result_large_err)]
+/// Parse, resolve and typecheck one CXL program of node `node` against
+/// `schema`. `node_name` labels the program in diagnostics. A failure is one
+/// or more diagnostics: E169 once per column a composition port carries
+/// undeclared, otherwise the one parse, resolve or type error.
 pub(super) fn typecheck_cxl(
+    node: &str,
     node_name: &str,
-    source: &str,
+    source: CxlSource<'_>,
     schema: &Row,
     mode: AggregateMode,
     span: Span,
     scoped_vars: &cxl::resolve::ScopedVarsRegistry,
-) -> Result<TypedProgram, Diagnostic> {
+) -> Result<TypedProgram, Vec<Diagnostic>> {
+    let CxlSource {
+        text: source,
+        authored,
+    } = source;
     let parse_result = cxl::parser::Parser::parse(source);
     if !parse_result.errors.is_empty() {
         let messages: Vec<String> = parse_result
@@ -491,18 +551,21 @@ pub(super) fn typecheck_cxl(
             .iter()
             .map(|e| e.message.clone())
             .collect();
-        return Err(Diagnostic::error(
+        return Err(vec![Diagnostic::error(
             "E202",
             format!("CXL parse error in {node_name:?}: {}", messages.join("; ")),
             LabeledSpan::primary(span, String::new()),
-        ));
+        )]);
     }
     let ctx = CxlTypecheckCtx {
+        node,
         node_name,
         schema,
         mode: &mode,
         span,
         scoped_vars,
+        authored,
+        text: ProgramText::AsParsed,
     };
     typecheck_parsed_program(
         &ctx,
@@ -593,65 +656,690 @@ pub(super) fn resolve_failure_diagnostic(
 /// `program` (the resolver/typechecker size their per-node side-tables by
 /// it); a synthesizing caller is responsible for keeping ids dense and
 /// below it.
-#[allow(clippy::result_large_err)]
+///
+/// Inside a composition body, `source` is also the text the program was
+/// parsed from (see [`ProgramText`]): a help that rewrites one of its lines
+/// is checked by compiling the text with the line rewritten.
+/// `program` (the resolver/typechecker size their per-node side-tables by
+/// it); a synthesizing caller is responsible for keeping ids dense and
+/// below it.
+///
+/// Inside a composition body, `source` is also the text the program was
+/// parsed from (see [`ProgramText`]): a help that rewrites one of its lines
+/// is checked by compiling the text with the line rewritten.
 pub(super) fn typecheck_parsed_program(
     ctx: &CxlTypecheckCtx<'_>,
     program: cxl::ast::Program,
     node_count: u32,
     source: Arc<str>,
-) -> Result<TypedProgram, Diagnostic> {
+) -> Result<TypedProgram, Vec<Diagnostic>> {
     let CxlTypecheckCtx {
+        node,
         node_name,
         schema,
         mode,
         span,
         scoped_vars,
+        authored,
+        text,
     } = *ctx;
-    // Collect unqualified field names for CXL resolve. In the non-combine
-    // case all fields are bare; in the combine case (C.1.1+) qualified
-    // fields collapse to their `.name` — the resolver only needs to know
-    // which identifiers are "field-like," and combine bodies address
-    // qualified fields via `Expr::QualifiedFieldRef` (handled in
-    // typecheck/pass.rs, not resolve).
-    let field_refs: Vec<&str> = schema.field_names().map(|qf| qf.name.as_ref()).collect();
-    let resolved = cxl::resolve::resolve_program_with_modules_and_vars(
+    // Field names for CXL resolve. In the non-combine case all fields are
+    // bare; in the combine case qualified fields collapse to their `.name` —
+    // the resolver only needs to know which identifiers are "field-like",
+    // and combine bodies address qualified fields via
+    // `Expr::QualifiedFieldRef` (handled in typecheck/pass.rs, not resolve).
+    let context = format!("CXL name resolution failed in {node_name:?}");
+    let site = ResolveSite {
+        node,
+        context: &context,
+        span,
+    };
+    let resolved = resolve_against_row(
+        site,
         program,
-        &field_refs,
         node_count,
+        schema,
         &scoped_vars.module_exports,
         scoped_vars,
-    )
-    .map_err(|diags| {
-        resolve_failure_diagnostic(
-            &format!("CXL name resolution failed in {node_name:?}"),
-            diags,
-            span,
-        )
-    })?;
-    cxl::typecheck::pass::type_check_with_mode_and_vars(resolved, schema, mode.clone(), scoped_vars)
-        .map(|mut typed| {
+    )?;
+    // The composition-body checks walk the program once, and only inside a
+    // body: outside one no column carries a mark.
+    let reads = if schema.in_body_scope() {
+        BodyReads::collect(&resolved)
+    } else {
+        BodyReads::default()
+    };
+    let refused = reads.refused(schema, node, span);
+    if !refused.is_empty() {
+        return Err(refused);
+    }
+    let plain = |errors: &[&cxl::typecheck::TypeDiagnostic]| -> Vec<Diagnostic> {
+        let joined = errors
+            .iter()
+            .map(|d| d.message.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let helps: Vec<&str> = errors.iter().filter_map(|d| d.help.as_deref()).collect();
+        let diag = Diagnostic::error(
+            "E200",
+            format!("CXL type error in {node_name:?}: {joined}"),
+            LabeledSpan::primary(span, String::new()),
+        );
+        vec![if helps.is_empty() {
+            diag
+        } else {
+            diag.with_help(helps.join("; "))
+        }]
+    };
+    match cxl::typecheck::pass::type_check_returning_program(
+        resolved,
+        schema,
+        mode.clone(),
+        scoped_vars,
+    ) {
+        Ok(mut typed) => {
             fold_body_config(&mut typed, scoped_vars);
-            typed.with_source(source)
+            Ok(typed.with_source(source))
+        }
+        Err((diags, resolved)) => Err(body_type_errors(
+            &FailedProgram {
+                recheck: Recheck {
+                    site,
+                    program: &resolved.program,
+                    node_count,
+                    row: schema,
+                    mode,
+                    module_exports: &scoped_vars.module_exports,
+                    scoped_vars,
+                },
+                reads: &reads,
+                authored,
+                parsed: &source,
+                text,
+            },
+            &diags,
+            plain,
+        )),
+    }
+}
+
+/// How the program a [`CxlTypecheckCtx`] typechecks is built from the text
+/// it was parsed from, so a fix pasted into that text compiles as the
+/// program would.
+#[derive(Clone, Copy)]
+pub(super) enum ProgramText {
+    /// The program is the text as parsed.
+    AsParsed,
+    /// The text is [`CULL_RULE_PARSE_PREFIX`] and one Cull rule; the
+    /// program reads the rule's predicate `or false` (see
+    /// [`typecheck_cull_rule`]).
+    CullRule,
+}
+
+/// A body program that failed to typecheck, with what its errors are
+/// worded and their fixes checked against.
+pub(super) struct FailedProgram<'a> {
+    /// The program as it failed, to typecheck again with columns retyped.
+    pub(super) recheck: Recheck<'a>,
+    pub(super) reads: &'a BodyReads,
+    pub(super) authored: Authored<'a>,
+    /// The text the program was parsed from; the reads' spans address it.
+    pub(super) parsed: &'a str,
+    pub(super) text: ProgramText,
+}
+
+impl FailedProgram<'_> {
+    /// Whether `parsed`, the program's text with a fix pasted in, compiles
+    /// against the row the program failed against, under the same name and
+    /// type rules.
+    fn compiles(&self, parsed: &str) -> bool {
+        let built;
+        let program_text = match self.text {
+            ProgramText::AsParsed => parsed,
+            ProgramText::CullRule => {
+                let Some(rule) = parsed.strip_prefix(CULL_RULE_PARSE_PREFIX) else {
+                    return false;
+                };
+                built = format!("{CULL_RULE_PARSE_PREFIX}({rule}) or false");
+                &built
+            }
+        };
+        let parsed = cxl::parser::Parser::parse(program_text);
+        if !parsed.errors.is_empty() {
+            return false;
+        }
+        let recheck = &self.recheck;
+        let Ok(resolved) = resolve_against_row(
+            recheck.site,
+            parsed.ast,
+            parsed.node_count,
+            recheck.row,
+            recheck.module_exports,
+            recheck.scoped_vars,
+        ) else {
+            return false;
+        };
+        if recheck.row.in_body_scope()
+            && !BodyReads::collect(&resolved)
+                .refused(recheck.row, recheck.site.node, recheck.site.span)
+                .is_empty()
+        {
+            return false;
+        }
+        cxl::typecheck::pass::type_check_with_mode_and_vars(
+            resolved,
+            recheck.row,
+            recheck.mode.clone(),
+            recheck.scoped_vars,
+        )
+        .is_ok()
+    }
+
+    /// Where a help finds the author's line to rewrite, for errors spanning
+    /// `within`.
+    fn line<'w>(&'w self, within: &'w [cxl::lexer::Span]) -> AuthoredLine<'w> {
+        AuthoredLine {
+            authored: self.authored,
+            source: self.parsed,
+            within,
+            row: self.recheck.row,
+        }
+    }
+}
+
+/// The diagnostics for the type errors `diags` of a program, `failed`.
+///
+/// Inside a composition body an error that reads a column its port
+/// declares `any` is the call's (see [`caller_typed_type_error`]), and one
+/// that only fails because a `{ nullable: T }` column may be empty is the
+/// composition's (see [`possibly_empty_errors`]); `plain` words every other
+/// error as the node's own. Every program a body typechecks reaches its
+/// errors through here, so no site can word them another way.
+pub(super) fn body_type_errors(
+    failed: &FailedProgram<'_>,
+    diags: &[cxl::typecheck::TypeDiagnostic],
+    plain: impl FnOnce(&[&cxl::typecheck::TypeDiagnostic]) -> Vec<Diagnostic>,
+) -> Vec<Diagnostic> {
+    let errors: Vec<&cxl::typecheck::TypeDiagnostic> =
+        diags.iter().filter(|d| !d.is_warning).collect();
+    let errors = if errors.is_empty() {
+        diags.iter().collect()
+    } else {
+        errors
+    };
+    let schema = failed.recheck.row;
+    if !schema.in_body_scope() {
+        return plain(&errors);
+    }
+    // An error inside an expression that reads a column the port declares
+    // `any` is this call's: the node sees the type the call provides, so the
+    // author has to learn that first. Every other error is the node's own.
+    let mut out: Vec<Diagnostic> = Vec::new();
+    let mut by_column: Vec<CallerTypedErrors<'_>> = Vec::new();
+    let mut rest: Vec<&cxl::typecheck::TypeDiagnostic> = Vec::new();
+    for error in errors {
+        match failed.reads.caller_typed_in(schema, error.span) {
+            Some((field, provided, column)) => {
+                match by_column.iter_mut().find(|seen| seen.field == field) {
+                    Some(seen) => {
+                        seen.details.push(&error.message);
+                        seen.within.push(error.span);
+                    }
+                    None => by_column.push(CallerTypedErrors {
+                        field,
+                        provided,
+                        column,
+                        details: vec![&error.message],
+                        within: vec![error.span],
+                    }),
+                }
+            }
+            None => rest.push(error),
+        }
+    }
+    for errors in &by_column {
+        out.push(caller_typed_type_error(failed, errors));
+    }
+    if let Some(blamed) = possibly_empty_errors(failed, &rest) {
+        out.extend(blamed);
+        return out;
+    }
+    if !rest.is_empty() {
+        out.extend(plain(&rest));
+    }
+    out
+}
+
+/// A body row column whose input port declares it `{ nullable: T }` with a
+/// concrete `T`.
+pub(super) struct MayBeEmpty {
+    pub(super) field: QualifiedField,
+    /// The port's declaration, `{ nullable: T }`: the column's type in the
+    /// row the body is checked against.
+    declared: Type,
+    column: CarriedColumn,
+}
+
+/// The columns of a body row that a port declares `{ nullable: T }` with a
+/// concrete `T`: a body is checked as if each could be empty.
+fn may_be_empty_by_port(row: &Row) -> Vec<MayBeEmpty> {
+    if !row.in_body_scope() {
+        return Vec::new();
+    }
+    row.carried_columns()
+        .filter(|(_, ty, column)| {
+            column.access == PortAccess::Declared
+                && matches!(ty, Type::Nullable(inner) if !matches!(inner.as_ref(), Type::Any))
         })
-        .map_err(|diags| {
-            let errors: Vec<String> = diags
-                .iter()
-                .filter(|d| !d.is_warning)
-                .map(|d| d.message.clone())
-                .collect();
-            let joined = if errors.is_empty() {
-                diags
-                    .into_iter()
-                    .map(|d| d.message)
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            } else {
-                errors.join("; ")
-            };
-            Diagnostic::error(
-                "E200",
-                format!("CXL type error in {node_name:?}: {joined}"),
-                LabeledSpan::primary(span, String::new()),
+        .map(|(field, ty, column)| MayBeEmpty {
+            field: field.clone(),
+            declared: ty.clone(),
+            column: column.clone(),
+        })
+        .collect()
+}
+
+/// A body program that failed to typecheck against `row`, kept to
+/// typecheck again with some of `row`'s columns retyped: whether it then
+/// passes tells which column's type failed it.
+pub(super) struct Recheck<'a> {
+    pub(super) site: ResolveSite<'a>,
+    /// The program's syntax tree, handed back by the type check that
+    /// failed: a program that compiles is never kept for a recheck.
+    pub(super) program: &'a cxl::ast::Program,
+    pub(super) node_count: u32,
+    pub(super) row: &'a Row,
+    pub(super) mode: &'a AggregateMode,
+    pub(super) module_exports: &'a HashMap<String, cxl::resolve::ModuleExports>,
+    pub(super) scoped_vars: &'a cxl::resolve::ScopedVarsRegistry,
+}
+
+impl Recheck<'_> {
+    /// Whether the program typechecks once each column of `retyped` has the
+    /// type given with it, every other column keeping its type.
+    fn passes_with(&self, retyped: &[(&QualifiedField, Type)]) -> bool {
+        let columns: IndexMap<QualifiedField, Type> = self
+            .row
+            .fields()
+            .map(|(field, ty)| {
+                let ty = retyped
+                    .iter()
+                    .find(|(column, _)| *column == field)
+                    .map_or_else(|| ty.clone(), |(_, retyped)| retyped.clone());
+                (field.clone(), ty)
+            })
+            .collect();
+        // Built outside a body scope: the program's names were already
+        // checked against `row`, and this check is about types only.
+        let row = Row::from_parts(columns, self.row.declared_span, self.row.tail.clone());
+        let Ok(resolved) = resolve_against_row(
+            self.site,
+            self.program.clone(),
+            self.node_count,
+            &row,
+            self.module_exports,
+            self.scoped_vars,
+        ) else {
+            return false;
+        };
+        cxl::typecheck::pass::type_check_with_mode_and_vars(
+            resolved,
+            &row,
+            self.mode.clone(),
+            self.scoped_vars,
+        )
+        .is_ok()
+    }
+
+    /// Whether the program typechecks once every column in `never_empty` is
+    /// known never to be empty: then the column's possible emptiness is
+    /// what the node does not handle.
+    fn passes_when_never_empty(&self, never_empty: &[&MayBeEmpty]) -> bool {
+        let retyped: Vec<(&QualifiedField, Type)> = never_empty
+            .iter()
+            .map(|empty| (&empty.field, empty.declared.unwrap_nullable().clone()))
+            .collect();
+        self.passes_with(&retyped)
+    }
+}
+
+/// The E200s for a body program whose type errors `plain` come from a
+/// column its input port declares `{ nullable: T }` that it does not handle
+/// being empty: one per column whose possible emptiness fails it. `None`
+/// when the errors are not about an empty value, or when no column the
+/// program reads can be blamed; the caller then reports the errors as they
+/// are.
+fn possibly_empty_errors(
+    failed: &FailedProgram<'_>,
+    plain: &[&cxl::typecheck::TypeDiagnostic],
+) -> Option<Vec<Diagnostic>> {
+    let recheck = &failed.recheck;
+    let empty_by_port = may_be_empty_by_port(recheck.row);
+    if plain.is_empty()
+        || empty_by_port.is_empty()
+        || !recheck.passes_when_never_empty(&empty_by_port.iter().collect::<Vec<_>>())
+    {
+        return None;
+    }
+    let detail = plain
+        .iter()
+        .map(|d| d.message.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let within: Vec<cxl::lexer::Span> = plain.iter().map(|d| d.span).collect();
+    // Blame a column only when its possible emptiness is what fails the
+    // node: one that, never empty on its own, lets the node compile. When
+    // no single column does, the columns the failing expressions read are
+    // needed together.
+    let candidates = failed
+        .reads
+        .possibly_empty_in(recheck.row, &empty_by_port, &within);
+    let on_their_own: Vec<&MayBeEmpty> = candidates
+        .iter()
+        .copied()
+        .filter(|empty| candidates.len() == 1 || recheck.passes_when_never_empty(&[empty]))
+        .collect();
+    let blamed = if on_their_own.is_empty() {
+        candidates
+    } else {
+        on_their_own
+    };
+    if blamed.is_empty() {
+        return None;
+    }
+    let ResolveSite { node, span, .. } = recheck.site;
+    Some(
+        blamed
+            .into_iter()
+            .map(|empty| {
+                possibly_empty_type_error(
+                    &PossiblyEmpty {
+                        node,
+                        field: &empty.field,
+                        column: &empty.column,
+                        declared: &empty.declared,
+                        span,
+                    },
+                    failed,
+                    &within,
+                    &detail,
+                )
+            })
+            .collect(),
+    )
+}
+
+/// Where a help finds the author's line to rewrite: how the program was
+/// written, the text it was parsed from, the spans of the failing
+/// expressions, and the row it was checked against.
+pub(super) struct AuthoredLine<'a> {
+    pub(super) authored: Authored<'a>,
+    pub(super) source: &'a str,
+    pub(super) within: &'a [cxl::lexer::Span],
+    pub(super) row: &'a Row,
+}
+
+/// One of the author's lines rewritten by a fix: as the help shows it, and
+/// the program's text with it, to compile.
+pub(super) struct Rewrite {
+    pub(super) shown: String,
+    pub(super) program: String,
+}
+
+/// `key: '<expr>'` as a YAML entry the author can paste: single-quoted
+/// unless the expression holds a single quote, then double-quoted unless
+/// that needs escaping too.
+pub(super) fn yaml_entry(key: &str, expr: &str) -> Option<String> {
+    if !expr.contains('\'') {
+        Some(format!("{key}: '{expr}'"))
+    } else if !expr.contains('"') && !expr.contains('\\') {
+        Some(format!("{key}: \"{expr}\""))
+    } else {
+        None
+    }
+}
+
+/// `detail`, a CXL type checker message, with each type spelled as a port
+/// schema spells it: `Nullable(Int)` as `{ nullable: int }`, `Bool` as
+/// `bool`. Every other word is kept.
+pub(super) fn author_spelling(detail: &str) -> String {
+    fn spelled(word: &str) -> Option<&'static str> {
+        Some(match word {
+            "Bool" => "bool",
+            "Int" => "int",
+            "Float" => "float",
+            "Decimal" => "decimal",
+            "String" => "string",
+            "Date" => "date",
+            "DateTime" => "date_time",
+            _ => return None,
+        })
+    }
+    let mut out = String::with_capacity(detail.len());
+    let mut rest = detail;
+    while !rest.is_empty() {
+        let word_end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        if word_end == 0 {
+            let mut chars = rest.chars();
+            out.push(chars.next().expect("non-empty"));
+            rest = chars.as_str();
+            continue;
+        }
+        let word = &rest[..word_end];
+        rest = &rest[word_end..];
+        if word == "Nullable"
+            && let Some(inner) = rest.strip_prefix('(')
+            && let Some(close) = inner.find(')')
+            && let Some(inner_spelling) = spelled(&inner[..close])
+        {
+            out.push_str(&format!("{{ nullable: {inner_spelling} }}"));
+            rest = &inner[close + 1..];
+            continue;
+        }
+        out.push_str(spelled(word).unwrap_or(word));
+    }
+    out
+}
+
+/// A body node that cannot use a column while it may be empty.
+struct PossiblyEmpty<'a> {
+    node: &'a str,
+    field: &'a QualifiedField,
+    column: &'a CarriedColumn,
+    /// The port's declaration, `{ nullable: T }`.
+    declared: &'a Type,
+    span: Span,
+}
+
+/// A value of `ty` a `??` can stand in for an empty one with, where CXL has
+/// a literal for it.
+fn empty_stand_in(ty: &Type) -> Option<&'static str> {
+    Some(match ty {
+        Type::Int => "0",
+        Type::Float => "0.0",
+        Type::String => "\"\"",
+        Type::Bool => "false",
+        _ => return None,
+    })
+}
+
+/// E200 for a body node that fails because a column its input port declares
+/// `{ nullable: T }` may be empty. Every call checks the body as if the
+/// column could be empty, so this fails at every call, whoever the caller
+/// is; the fix is in the composition: the node's line with the empty case
+/// handled, shown only once the node compiles with it.
+fn possibly_empty_type_error(
+    at: &PossiblyEmpty<'_>,
+    failed: &FailedProgram<'_>,
+    within: &[cxl::lexer::Span],
+    detail: &str,
+) -> Diagnostic {
+    let PossiblyEmpty {
+        node,
+        field,
+        column,
+        span,
+        ..
+    } = at;
+    let PortOrigin {
+        call,
+        port,
+        body_file,
+    } = column.port.as_ref();
+    let name = field.name.as_ref();
+    let declared = port_column_type(at.declared);
+    let inner = at.declared.unwrap_nullable();
+    let rewrite = empty_stand_in(inner).and_then(|stand_in| {
+        failed
+            .reads
+            .line_with_stand_in(&failed.line(within), field, stand_in)
+    });
+    let fix = crate::plan::fix_offer::offer_fix(
+        format!("give node {node:?} in `{body_file}` a value to use when `{name}` is empty"),
+        "",
+        rewrite.map(|rewrite| {
+            (
+                crate::plan::fix_offer::PasteFix::new(
+                    format!(
+                        "handle an empty `{name}` in node {node:?} in `{body_file}`, so the \
+                         composition works for callers whose `{name}` can be empty"
+                    ),
+                    rewrite.shown,
+                ),
+                rewrite.program,
             )
-        })
+        }),
+        |program| failed.compiles(program),
+    );
+    Diagnostic::error(
+        "E200",
+        format!(
+            "node {node:?} in composition {call:?} cannot use `{name}` while it may be empty: \
+             input port `{port}` declares `{name}` as `{declared}`, so the composition is \
+             checked at every call as if `{name}` could be empty"
+        ),
+        LabeledSpan::primary(*span, String::new()),
+    )
+    .with_help(format!(
+        "{fix}. Technical detail: {}",
+        author_spelling(detail)
+    ))
+}
+
+/// The type errors of one body node inside expressions that read one
+/// column its input port declares `any`.
+struct CallerTypedErrors<'a> {
+    field: &'a QualifiedField,
+    /// The type this call provides for the column.
+    provided: &'a Type,
+    column: &'a CarriedColumn,
+    details: Vec<&'a str>,
+    /// The failing expressions' spans.
+    within: Vec<cxl::lexer::Span>,
+}
+
+/// The types a node can need a caller-typed column to have, in the order
+/// a fix tries them: each has a CXL conversion method.
+const CONVERTIBLE_TYPES: [Type; 7] = [
+    Type::String,
+    Type::Int,
+    Type::Float,
+    Type::Decimal,
+    Type::Bool,
+    Type::Date,
+    Type::DateTime,
+];
+
+/// Whether a value of type `provided` can be converted to `needed` at all.
+/// A string may hold any value, so it may convert to every type, depending
+/// on its values; every value converts to a string; numbers convert to one
+/// another, and dates to date-times and back. A date never converts to a
+/// number or a yes/no, nor a number or a yes/no to a date, so a conversion
+/// between them fails on every row.
+fn may_convert(provided: &Type, needed: &Type) -> bool {
+    let numeric = |ty: &Type| matches!(ty, Type::Int | Type::Float | Type::Decimal);
+    let dated = |ty: &Type| matches!(ty, Type::Date | Type::DateTime);
+    match (provided.unwrap_nullable(), needed) {
+        (_, Type::String) | (Type::String | Type::Any | Type::Null, _) => true,
+        (from, to) if from == to => true,
+        (from, to) if numeric(from) && numeric(to) => true,
+        (from, to) if dated(from) && dated(to) => true,
+        _ => false,
+    }
+}
+
+/// E200 for a type error in a composition body node that reads a column
+/// its input port declares `any`. The body sees the type this call
+/// provides, so the composition and the port are what the author has to
+/// read first. The fix is the node's failing line with the column converted
+/// to the type the node needs (`v.to_string()`), for the first type the
+/// provided values can convert to with which the node compiles; it is shown
+/// only once the node compiles with the line. The type checker's detail
+/// follows the fix.
+fn caller_typed_type_error(
+    failed: &FailedProgram<'_>,
+    errors: &CallerTypedErrors<'_>,
+) -> Diagnostic {
+    let PortOrigin {
+        call,
+        port,
+        body_file,
+    } = errors.column.port.as_ref();
+    let node = failed.recheck.site.node;
+    let span = failed.recheck.site.span;
+    let name = errors.field.name.as_ref();
+    let detail = errors.details.join("; ");
+    let line = failed.line(&errors.within);
+    let candidates = CONVERTIBLE_TYPES.iter().filter_map(|needed| {
+        if !may_convert(errors.provided, needed)
+            || !failed
+                .recheck
+                .passes_with(&[(errors.field, needed.clone())])
+        {
+            return None;
+        }
+        let method = conversion_method(needed)?;
+        let rewrite = failed
+            .reads
+            .line_rewriting(&line, errors.field, &|written| {
+                format!("{written}.{method}()")
+            })?;
+        Some((
+            crate::plan::fix_offer::PasteFix::new(
+                format!(
+                    "convert `{name}` where node {node:?} in `{body_file}` uses it, so the node \
+                     gets the `{}` it needs whatever type a call provides, as long as its \
+                     values convert",
+                    port_column_type(needed)
+                ),
+                rewrite.shown,
+            ),
+            rewrite.program,
+        ))
+    });
+    let fix = crate::plan::fix_offer::offer_fix(
+        format!(
+            "declare on input port `{port}` in `{body_file}` the type node {node:?} needs for \
+             `{name}`, in place of `any`, so every call has to provide that type"
+        ),
+        "",
+        candidates,
+        |program| failed.compiles(program),
+    );
+    Diagnostic::error(
+        "E200",
+        format!(
+            "composition {call:?} passes column `{name}` to node {node:?} as `{}`, the type \
+             this call provides, because its input port `{port}` declares `{name}` as `any`, \
+             and node {node:?} cannot use it that way",
+            port_column_type(errors.provided)
+        ),
+        LabeledSpan::primary(span, String::new()),
+    )
+    .with_help(format!(
+        "{fix}. Technical detail: {}",
+        author_spelling(&detail)
+    ))
 }

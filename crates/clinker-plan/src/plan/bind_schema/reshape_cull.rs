@@ -1,6 +1,8 @@
 //! Schema binding and CXL rule typechecking for `Reshape` and `Cull` nodes.
 
 use super::CompileArtifacts;
+use super::composition::refuse_undeclared_names;
+use super::schema_cxl::{Authored, CxlSource, ProgramText};
 use super::schema_cxl::{CxlTypecheckCtx, typecheck_cxl, typecheck_parsed_program};
 use super::validation::synthetic_typed_program;
 use crate::config::pipeline_node::{CopyFrom, CullBody, ReshapeBody};
@@ -9,7 +11,7 @@ use crate::plan::PlanNodeId;
 use clinker_core_types::span::Span;
 use clinker_core_types::{Diagnostic, LabeledSpan, QuoteName};
 use cxl::ast::{Expr, Statement};
-use cxl::typecheck::{AggregateMode, QualifiedField, Row, Type, TypedProgram};
+use cxl::typecheck::{AggregateMode, ColumnMark, QualifiedField, Row, Type, TypedProgram};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -69,6 +71,25 @@ pub(super) fn bind_reshape(
         id,
     } = node;
     let mut ok = true;
+
+    // Every column a Reshape names outside CXL must be one the body may name.
+    // A `set` target and an override name count: both require the column to
+    // exist, and every row the rule does not touch keeps the caller's value,
+    // so a body writing one still depends on the caller having it.
+    let mut named: Vec<&str> = Vec::new();
+    named.extend(config.partition_by.iter().map(String::as_str));
+    named.extend(config.order_by.iter().map(|sf| sf.field.as_str()));
+    for rule in &config.rules {
+        if let Some(mutate) = &rule.mutate {
+            named.extend(mutate.set.keys().map(String::as_str));
+        }
+        if let Some(synth) = &rule.synthesize {
+            named.extend(synth.overrides.keys().map(String::as_str));
+        }
+    }
+    if refuse_undeclared_names(upstream, name, named, span, diags) {
+        return;
+    }
 
     // `partition_by` fields must exist upstream.
     for pk in &config.partition_by {
@@ -135,8 +156,17 @@ pub(super) fn bind_reshape(
         // `when` predicate compiles as a row filter.
         let when_src = format!("filter {}", rule.when.source);
         let when_prog = match typecheck_cxl(
+            name,
             &format!("{name}:{}:when", rule.name),
-            &when_src,
+            CxlSource {
+                text: &when_src,
+
+                authored: Authored::Expression {
+                    key: "when",
+                    text: &rule.when.source,
+                    at: "filter ".len(),
+                },
+            },
             upstream,
             AggregateMode::Row,
             span,
@@ -148,7 +178,7 @@ pub(super) fn bind_reshape(
                 Some(prog)
             }
             Err(d) => {
-                diags.push(d);
+                diags.extend(d);
                 ok = false;
                 None
             }
@@ -201,9 +231,19 @@ pub(super) fn bind_reshape(
                     );
                     ok = false;
                 }
+                let assignment = format!("emit {field} = ");
                 match typecheck_cxl(
+                    name,
                     &format!("{name}:{}:set.{field}", rule.name),
-                    &format!("emit {field} = {}", value.source),
+                    CxlSource {
+                        text: &format!("{assignment}{}", value.source),
+
+                        authored: Authored::Expression {
+                            key: field,
+                            text: &value.source,
+                            at: assignment.len(),
+                        },
+                    },
                     upstream,
                     AggregateMode::Row,
                     span,
@@ -218,7 +258,7 @@ pub(super) fn bind_reshape(
                         set.push((field.clone(), prog));
                     }
                     Err(d) => {
-                        diags.push(d);
+                        diags.extend(d);
                         ok = false;
                     }
                 }
@@ -232,7 +272,12 @@ pub(super) fn bind_reshape(
             if synth.copy_from == CopyFrom::None {
                 for (qf, _) in upstream.fields() {
                     let col = qf.name.as_ref();
-                    if col.starts_with('$') {
+                    // Engine columns are the engine's to fill. A column a
+                    // composition port carries undeclared is not the body's
+                    // to name, so it cannot be overridden; a synthesized row
+                    // leaves it empty, as it did before a body bound against
+                    // the caller's row.
+                    if col.starts_with('$') || upstream.undeclared_carried(col).is_some() {
                         continue;
                     }
                     if !synth.overrides.keys().any(|k| k == col) {
@@ -258,9 +303,19 @@ pub(super) fn bind_reshape(
             }
             let mut overrides: Vec<(String, Arc<TypedProgram>)> = Vec::new();
             for (field, value) in &synth.overrides {
+                let assignment = format!("emit {field} = ");
                 match typecheck_cxl(
+                    name,
                     &format!("{name}:{}:override.{field}", rule.name),
-                    &format!("emit {field} = {}", value.source),
+                    CxlSource {
+                        text: &format!("{assignment}{}", value.source),
+
+                        authored: Authored::Expression {
+                            key: field,
+                            text: &value.source,
+                            at: assignment.len(),
+                        },
+                    },
                     upstream,
                     AggregateMode::Row,
                     span,
@@ -275,7 +330,7 @@ pub(super) fn bind_reshape(
                         overrides.push((field.clone(), prog));
                     }
                     Err(d) => {
-                        diags.push(d);
+                        diags.extend(d);
                         ok = false;
                     }
                 }
@@ -374,7 +429,18 @@ pub(super) fn bind_reshape(
         QualifiedField::bare(RESHAPE_MUTATED_BY_COLUMN),
         Type::String,
     );
-    let out = Row::from_parts(declared, upstream.declared_span, upstream.tail.clone());
+    let mut out = Row::from_parts(declared, upstream.declared_span, upstream.tail.clone());
+    // A `set` or override keeps the caller's value on every row its rule does
+    // not touch, so a carried column stays the caller's through Reshape. The
+    // audit columns are the engine's.
+    out.inherit_marks(upstream, |_| true);
+    for audit in [
+        RESHAPE_SYNTHETIC_COLUMN,
+        RESHAPE_SYNTHESIZED_BY_COLUMN,
+        RESHAPE_MUTATED_BY_COLUMN,
+    ] {
+        out.mark(QualifiedField::bare(audit), ColumnMark::Own);
+    }
     schema_by_name.insert(name.to_string(), out.clone());
     // Bind→lowering handoff: lowering stamps these onto
     // `PlanNode::Reshape.compiled_rules`. Every rule is present here (each
@@ -441,6 +507,15 @@ pub(super) fn bind_cull(
         id,
     } = node;
     let mut ok = true;
+
+    let named = config
+        .partition_by
+        .iter()
+        .map(String::as_str)
+        .chain(config.order_by.iter().map(|sf| sf.field.as_str()));
+    if refuse_undeclared_names(upstream, name, named, span, diags) {
+        return;
+    }
 
     // `partition_by` fields must exist upstream.
     for pk in &config.partition_by {
@@ -673,11 +748,14 @@ pub(super) fn bind_cull(
     // absent from `cull_decision_typed`).
     let decision_label = format!("{name}:drop_group_when");
     let decision_ctx = CxlTypecheckCtx {
+        node: name,
         node_name: &decision_label,
         schema: upstream,
         mode: &agg_mode,
         span,
         scoped_vars,
+        authored: Authored::Synthesized,
+        text: ProgramText::AsParsed,
     };
     match typecheck_parsed_program(
         &decision_ctx,
@@ -693,19 +771,36 @@ pub(super) fn bind_cull(
             for rule in &config.rules {
                 let rule_label = format!("{name}:{}:drop_group_when", rule.name);
                 let rule_ctx = CxlTypecheckCtx {
+                    node: name,
                     node_name: &rule_label,
                     schema: upstream,
                     mode: &agg_mode,
                     span,
                     scoped_vars,
+                    authored: Authored::Expression {
+                        key: "drop_group_when",
+                        text: &rule.drop_group_when.source,
+                        at: CULL_RULE_PARSE_PREFIX.len(),
+                    },
+                    text: ProgramText::CullRule,
                 };
-                if let Err(d) = typecheck_cull_rule(&rule_ctx, &rule.drop_group_when.source) {
-                    diags.push(d);
+                if let Err(rule_diags) =
+                    typecheck_cull_rule(&rule_ctx, &rule.drop_group_when.source)
+                {
+                    // Two rules naming one undeclared column are one fault.
+                    for d in rule_diags {
+                        if !diags
+                            .iter()
+                            .any(|seen| seen.code == d.code && seen.message == d.message)
+                        {
+                            diags.push(d);
+                        }
+                    }
                     attributed = true;
                 }
             }
             if !attributed {
-                diags.push(combined);
+                diags.extend(combined);
             }
             return;
         }
@@ -735,7 +830,7 @@ pub(super) fn bind_cull(
 /// to a source that begins immediately after this prefix. `bind_cull` shifts
 /// those spans by the distance to where the rule's text lands in the
 /// reconstructed decision source, so keep the two uses in lockstep.
-const CULL_RULE_PARSE_PREFIX: &str = "emit __cull_pred = ";
+pub(super) const CULL_RULE_PARSE_PREFIX: &str = "emit __cull_pred = ";
 
 /// Parse one Cull rule's `drop_group_when` predicate into a stand-alone
 /// expression, relocating its node ids past `base_id`.
@@ -801,12 +896,12 @@ fn parse_cull_rule_predicate(
 /// surfacing a non-boolean predicate as the same type error the combined
 /// program raises. Returns `Ok` if this rule alone typechecks cleanly,
 /// `Err` with the attributed diagnostic otherwise.
-#[allow(clippy::result_large_err)]
 fn typecheck_cull_rule(
     ctx: &CxlTypecheckCtx<'_>,
     source: &str,
-) -> Result<TypedProgram, Diagnostic> {
-    let (predicate, mut next_id) = parse_cull_rule_predicate(ctx.node_name, source, 0, ctx.span)?;
+) -> Result<TypedProgram, Vec<Diagnostic>> {
+    let (predicate, mut next_id) =
+        parse_cull_rule_predicate(ctx.node_name, source, 0, ctx.span).map_err(|d| vec![d])?;
     let body_span = predicate.span();
     let false_id = cxl::ast::NodeId(next_id);
     next_id += 1;
@@ -835,7 +930,9 @@ fn typecheck_cull_rule(
         }],
         span: cxl::lexer::Span::default(),
     };
-    let display = format!("emit __cull_pred = ({source}) or false");
+    // The text the rule was parsed from, which the predicate's spans
+    // address; the program is built from it as `ProgramText::CullRule` says.
+    let display = format!("{CULL_RULE_PARSE_PREFIX}{source}");
     typecheck_parsed_program(
         ctx,
         program,

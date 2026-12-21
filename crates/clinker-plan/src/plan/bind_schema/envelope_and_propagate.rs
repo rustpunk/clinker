@@ -1,11 +1,12 @@
 //! Envelope header/footer synthesis compilation and row-type propagation.
 
+use super::schema_cxl::{Authored, CxlSource};
 use super::schema_cxl::{input_target, typecheck_cxl};
 use crate::config::node_header::CombineHeader;
 use clinker_core_types::span::Span;
 use clinker_core_types::{Diagnostic, LabeledSpan};
 use cxl::ast::{Expr, Statement};
-use cxl::typecheck::{AggregateMode, QualifiedField, Row, Type, TypedProgram};
+use cxl::typecheck::{AggregateMode, ColumnMark, QualifiedField, Row, Type, TypedProgram};
 use indexmap::IndexMap;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -106,8 +107,13 @@ fn compile_header_section(
     }
 
     let typed = match typecheck_cxl(
+        name,
         &format!("{name}:header.{section}"),
-        &program,
+        CxlSource {
+            text: &program,
+
+            authored: Authored::Synthesized,
+        },
         body_row,
         AggregateMode::Row,
         span,
@@ -115,7 +121,7 @@ fn compile_header_section(
     ) {
         Ok(t) => t,
         Err(d) => {
-            diags.push(d);
+            diags.extend(d);
             return None;
         }
     };
@@ -263,8 +269,13 @@ fn compile_footer_section(
     }
 
     let typed = match typecheck_cxl(
+        name,
         &format!("{name}:footer.{section}"),
-        &program,
+        CxlSource {
+            text: &program,
+
+            authored: Authored::Synthesized,
+        },
         body_row,
         AggregateMode::GroupBy {
             group_by_fields: HashSet::new(),
@@ -274,7 +285,7 @@ fn compile_footer_section(
     ) {
         Ok(t) => t,
         Err(d) => {
-            diags.push(d);
+            diags.extend(d);
             return None;
         }
     };
@@ -370,9 +381,11 @@ fn compile_footer_section(
 /// statement. Output field names come from the `emit name = expr` LHS
 /// and are always bare (`QualifiedField::bare`). Preserves the upstream
 /// tail (Closed / Open) so pass-through semantics propagate across
-/// Transform boundaries.
+/// Transform boundaries. A column a composition port carried in keeps its
+/// mark unless the Transform writes it, which makes it the body's own.
 pub(super) fn propagate_row(upstream: &Row, typed: &TypedProgram) -> Row {
     let mut out = upstream.declared_map().clone();
+    let mut written: Vec<QualifiedField> = Vec::new();
     cxl::ast::for_each_field_emit(&typed.program.statements, &mut |name, expr| {
         let emit_type = typed
             .types
@@ -380,8 +393,14 @@ pub(super) fn propagate_row(upstream: &Row, typed: &TypedProgram) -> Row {
             .and_then(|t| t.clone())
             .unwrap_or(Type::Any);
         out.insert(QualifiedField::bare(name), emit_type);
+        written.push(QualifiedField::bare(name));
     });
-    Row::from_parts(out, upstream.declared_span, upstream.tail.clone())
+    let mut row = Row::from_parts(out, upstream.declared_span, upstream.tail.clone());
+    row.inherit_marks(upstream, |field| !written.contains(field));
+    for field in written {
+        row.mark(field, ColumnMark::Own);
+    }
+    row
 }
 
 /// Propagate the authored multi-value declaration through one Transform.
@@ -558,6 +577,7 @@ pub(super) fn propagate_aggregate(
     // here still recurses so the typed `output_row` stays coherent with
     // every other emit-name collector — the rejection diagnostic
     // supersedes whatever schema this produces.
+    let mut written: Vec<QualifiedField> = Vec::new();
     cxl::ast::for_each_field_emit(&typed.program.statements, &mut |name, expr| {
         let emit_type = typed
             .types
@@ -565,6 +585,7 @@ pub(super) fn propagate_aggregate(
             .and_then(|t| t.clone())
             .unwrap_or(Type::Any);
         out.insert(QualifiedField::bare(name), emit_type);
+        written.push(QualifiedField::bare(name));
     });
     // Detect relaxed mode by walking the upstream row for `$ck.<field>`
     // shadow columns whose source field is missing from `group_by`.
@@ -608,7 +629,21 @@ pub(super) fn propagate_aggregate(
             Type::Any,
         );
     }
-    Row::from_parts(out, upstream.declared_span, upstream.tail.clone())
+    let mut row = Row::from_parts(out, upstream.declared_span, upstream.tail.clone());
+    // A group key holds the caller's value; an emitted column and the
+    // engine's own columns are the body's.
+    row.inherit_marks(upstream, |field| {
+        group_by.iter().any(|gb| gb == field.name.as_ref()) && !written.contains(field)
+    });
+    let own: Vec<QualifiedField> = row
+        .field_names()
+        .filter(|field| written.contains(field) || field.name.starts_with('$'))
+        .cloned()
+        .collect();
+    for field in own {
+        row.mark(field, ColumnMark::Own);
+    }
+    row
 }
 
 // ─── Combine arm (Phase Combine C.1.1 + C.1.2 + C.1.3) ──────────────

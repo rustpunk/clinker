@@ -3,6 +3,7 @@
 //! and scoped-variable helpers for composition bodies.
 
 use super::CompileArtifacts;
+use super::composition::nameable_columns;
 use crate::config::compile_context::ConfigOverrides;
 use crate::config::composition::{CompositionSignature, ParamType};
 use crate::config::pipeline_node::PipelineNode;
@@ -1197,13 +1198,12 @@ pub(crate) fn validate_log_event_shapes(
 /// serve the passthrough column's value under the renamed column's header —
 /// the renamed value silently dropped.
 ///
-/// Both run only against a **closed** row. An open row is the composition-port
-/// case: the caller's extra columns bind to the row variable and flow through,
-/// so a name missing from `declared` there is not evidence the column is absent
-/// at run time, and an unlisted column set that cannot be enumerated cannot be
-/// checked for collisions either. Reporting either would reject a body that is
-/// correct for every caller. The runtime carries its own guard for both, which
-/// is what covers the open-row and sidecar cases.
+/// Both judge the row bound to the Sink's input. Every bound row is closed:
+/// a Source declares a typed schema, each node's row derives from it, and a
+/// composition body binds against the row its call feeds it, so a body Sink
+/// is judged against the caller's columns as the same Sink written inline
+/// would be. The runtime carries its own guard for the `auto_widen` sidecar
+/// case, which the planner cannot enumerate.
 pub(super) fn validate_output_mapping_columns(
     node_name: &str,
     output: &crate::config::SinkConfig,
@@ -1214,9 +1214,6 @@ pub(super) fn validate_output_mapping_columns(
     let Some(mapping) = output.mapping.as_ref() else {
         return;
     };
-    if !matches!(upstream.tail, cxl::typecheck::RowTail::Closed) {
-        return;
-    }
     // A Sink's upstream row carries only bare names: a Combine publishes its
     // merged row as `QualifiedField::bare`, so the qualified spelling never
     // reaches here and matching it would accept a name the record cannot carry.
@@ -1236,12 +1233,14 @@ pub(super) fn validate_output_mapping_columns(
     let sidecar_expands = upstream.has_field(crate::config::pipeline_node::WIDENED_SIDECAR_COLUMN)
         && output.include_unmapped;
 
-    // Suggest only author-facing columns: the engine-stamped namespaces
-    // (`$widened`, `$source.*`, `$ck.*`) are not names a pipeline author types.
-    let candidates: Vec<String> = upstream
-        .fields()
-        .map(|(qf, _)| qf.name.to_string())
+    // Suggest only author-facing columns the Sink may name: the engine-stamped
+    // namespaces (`$widened`, `$source.*`, `$ck.*`) are not names a pipeline
+    // author types, and a caller column a composition port carries undeclared
+    // would lead to E169.
+    let candidates: Vec<String> = nameable_columns(upstream)
+        .into_iter()
         .filter(|n| !n.starts_with('$'))
+        .map(str::to_string)
         .collect();
     let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
     let available = if candidate_refs.is_empty() {

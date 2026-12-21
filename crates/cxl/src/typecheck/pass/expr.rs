@@ -238,18 +238,34 @@ impl<'a> TypeChecker<'a> {
                                 // "qualify with X or Y" suggestion rather
                                 // than silently typing as Any. Reachable only
                                 // from combine body typechecks (C.1.3).
+                                // Where the row lets only one of the
+                                // matches be named (the others came through
+                                // a composition port that does not declare
+                                // them), nothing is ambiguous: the bare name
+                                // still reads no column at run time, so the
+                                // author writes the one qualified name.
                                 let suggestions: Vec<String> =
                                     matches.iter().map(|qf| qf.to_string()).collect();
-                                self.error(
-                                    *span,
-                                    format!(
-                                        "field '{name}' is ambiguous — matches multiple inputs"
+                                let (message, help) = match suggestions.as_slice() {
+                                    [only] => (
+                                        format!(
+                                            "field '{name}' is on more than one input, and \
+                                             only `{only}` may be named here"
+                                        ),
+                                        format!("write the qualified name: `{only}`"),
                                     ),
-                                    Some(format!(
-                                        "qualify the reference: `{}`",
-                                        suggestions.join("` or `")
-                                    )),
-                                );
+                                    _ => (
+                                        format!(
+                                            "field '{name}' is ambiguous — matches multiple \
+                                             inputs"
+                                        ),
+                                        format!(
+                                            "qualify the reference: `{}`",
+                                            suggestions.join("` or `")
+                                        ),
+                                    ),
+                                };
+                                self.error(*span, message, Some(help));
                                 Type::Any
                             }
                         }

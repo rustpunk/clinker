@@ -1842,3 +1842,51 @@ fn walk_agg_ctx_handles_comprehension_and_closure_bindings_in_let() {
         );
     }
 }
+
+/// A bare name matching two inputs of which only one may be named (the
+/// other came through a composition port that does not declare it) is
+/// not ambiguous: the error names the one qualified spelling to write.
+#[test]
+fn a_bare_name_with_one_nameable_match_is_told_the_name_to_write() {
+    use super::super::row::{CarriedColumn, ColumnMark, PortAccess, PortOrigin, QualifiedField};
+    use std::sync::Arc;
+
+    let mut cols = IndexMap::new();
+    cols.insert(QualifiedField::qualified("a", "wt"), Type::Int);
+    cols.insert(QualifiedField::qualified("b", "wt"), Type::Int);
+    let mut schema = Row::closed(cols, Span::new(0, 0));
+    schema.enter_body_scope();
+    let origin = Arc::new(PortOrigin {
+        call: Arc::from("call"),
+        port: Arc::from("pa"),
+        body_file: Arc::from("c.comp.yaml"),
+    });
+    schema.mark(
+        QualifiedField::qualified("a", "wt"),
+        ColumnMark::Carried(CarriedColumn::new(origin, PortAccess::Undeclared)),
+    );
+    schema.mark(QualifiedField::qualified("b", "wt"), ColumnMark::Own);
+
+    let parsed = Parser::parse("emit z = wt");
+    assert!(parsed.errors.is_empty(), "parse: {:?}", parsed.errors);
+    let resolved = resolve_program(parsed.ast, &["wt"], parsed.node_count).unwrap();
+    let diags = type_check(resolved, &schema).expect_err("the bare name reads no column");
+    let messages: Vec<&String> = diags.iter().map(|d| &d.message).collect();
+    assert!(
+        diags.iter().any(|d| d
+            .message
+            .contains("field 'wt' is on more than one input, and only `b.wt` may be named here")),
+        "{messages:?}"
+    );
+    assert!(
+        !diags.iter().any(|d| d.message.contains("ambiguous")),
+        "{messages:?}"
+    );
+    let helps: Vec<&String> = diags.iter().filter_map(|d| d.help.as_ref()).collect();
+    assert!(
+        helps
+            .iter()
+            .any(|h| h.contains("write the qualified name: `b.wt`")),
+        "{helps:?}"
+    );
+}

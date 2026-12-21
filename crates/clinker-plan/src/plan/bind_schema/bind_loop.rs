@@ -1,6 +1,10 @@
 //! Recursive topological bind walk (`bind_schema_inner`).
 
 use super::combine::{CombineNodeBinding, bind_combine};
+use super::composition::{
+    BodyInputFix, BodyInputs, bind_order, body_input_diagnostics, check_body_input_fix,
+    node_input_names, refuse_undeclared, refuse_undeclared_names,
+};
 use super::composition::{CompositionBindParams, bind_composition};
 use super::envelope_and_propagate::{
     compile_envelope_synthesis, propagate_aggregate, propagate_combine_declared_multiple,
@@ -8,9 +12,9 @@ use super::envelope_and_propagate::{
 };
 use super::reshape_cull::{CullNodeBinding, ReshapeNodeBinding, bind_cull, bind_reshape};
 use super::schema_cxl::{
-    authored_gate_statements, columns_from_decl, input_target, log_field_diagnostics,
-    module_use_prelude, resolve_source_columns, typecheck_cxl, upstream_schema,
-    upstream_target_name,
+    Authored, CxlSource, authored_gate_statements, columns_from_decl, input_target,
+    log_field_diagnostics, module_use_prelude, resolve_source_columns, typecheck_cxl,
+    upstream_schema, upstream_target_name,
 };
 use super::validation::{
     authored_value_span, synthetic_typed_program, validate_output_mapping_columns,
@@ -20,9 +24,12 @@ use crate::config::pipeline_node::PipelineNode;
 use crate::config::sort::{OrderField, OrderingSite};
 use crate::plan::PlanNodeId;
 use crate::yaml::Spanned;
+use clinker_core_types::diagnostic::Severity;
 use clinker_core_types::span::Span;
 use clinker_core_types::{Diagnostic, LabeledSpan, QuoteName};
-use cxl::typecheck::{AggregateMode, Row, TypedProgram};
+use cxl::typecheck::{
+    AggregateMode, CarriedColumn, ColumnMark, PortAccess, QualifiedField, Row, TypedProgram,
+};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -46,7 +53,7 @@ pub(super) fn bind_schema_inner(
     artifacts: &mut CompileArtifacts,
     schema_by_name: &mut HashMap<String, Row>,
     declared_multiple_by_name: &mut HashMap<String, BTreeSet<String>>,
-) {
+) -> HashSet<String> {
     let span_for = |spanned: &Spanned<PipelineNode>| -> Span {
         let line = spanned.referenced.line() as u32;
         if line > 0 {
@@ -72,11 +79,86 @@ pub(super) fn bind_schema_inner(
     // Keep the shared shape in sync across both when either changes.
     let mut source_has_watermark: HashMap<String, bool> = HashMap::new();
     let mut upstream_sources: HashMap<String, HashSet<String>> = HashMap::new();
+    // This scope's Source nodes, which a composition call's E102 points at.
+    let source_nodes: HashSet<String> = nodes
+        .iter()
+        .filter(|spanned| matches!(spanned.value, PipelineNode::Source { .. }))
+        .map(|spanned| spanned.value.name().to_string())
+        .collect();
+    // Bind each node after the nodes of this scope it reads. An author may
+    // list a node before its input; binding in list order left such a node
+    // unbound, so it escaped every check and wrote no rows.
+    let (order, unplaced) = bind_order(nodes);
+    // The nodes of this scope that failed to bind: each whose own bind
+    // raised an error, each left without a row because a node it reads
+    // failed, and in a body the nodes on a cycle (E107 and E004 report
+    // those below). A call reading one of them is not told a second time
+    // that it reads a node with no row. At pipeline level a node `bind_order`
+    // could not place is not one: E003 does not see a cycle through a
+    // call's `inputs:` ports, so the call's E102 is what refuses it.
+    let mut failed_nodes: HashSet<String> = HashSet::new();
+    // The node being bound (its index) and where its diagnostics start.
+    let mut binding: Option<(usize, usize)> = None;
+    fn settle(
+        binding: &mut Option<(usize, usize)>,
+        nodes: &[Spanned<PipelineNode>],
+        diags: &[Diagnostic],
+        schema_by_name: &HashMap<String, Row>,
+        failed_nodes: &mut HashSet<String>,
+    ) {
+        let Some((i, from)) = binding.take() else {
+            return;
+        };
+        let node = &nodes[i].value;
+        let name = node.name();
+        let own_error = diags[from..].iter().any(|d| d.severity == Severity::Error);
+        let upstream_failed = !schema_by_name.contains_key(name)
+            && node_input_names(node)
+                .iter()
+                .any(|input| failed_nodes.contains(*input));
+        if own_error || upstream_failed {
+            failed_nodes.insert(name.to_string());
+        }
+    }
+    // In a body, the inputs no node or port names, the nodes that read
+    // themselves and the cycles; each such node has failed before it binds.
+    let mut body_fixes: Vec<BodyInputFix> = Vec::new();
+    if bind_ctx.depth > 0 {
+        let ports: HashSet<&str> = schema_by_name.keys().map(String::as_str).collect();
+        let faults = body_input_diagnostics(
+            &BodyInputs {
+                nodes,
+                unplaced: &unplaced,
+                ports: &ports,
+                declared_ports: &bind_ctx.body_ports,
+                enclosing: &bind_ctx.enclosing_scope_names,
+                outputs: &bind_ctx.body_outputs,
+            },
+            diags,
+        );
+        failed_nodes.extend(faults.failed);
+        body_fixes = faults.fixes;
+    }
 
-    for spanned in nodes {
+    for &index in &order {
+        settle(
+            &mut binding,
+            nodes,
+            diags,
+            schema_by_name,
+            &mut failed_nodes,
+        );
+        let spanned = &nodes[index];
         let node = &spanned.value;
         let name = node.name().to_string();
         let span = span_for(spanned);
+        // A body node that cannot receive a row (it reads itself, a name
+        // that is nothing in the body, or sits on or after a cycle) was
+        // reported above; binding it would only raise followers.
+        if bind_ctx.depth > 0 && failed_nodes.contains(&name) {
+            continue;
+        }
+        binding = Some((index, diags.len()));
         // The node's stable id for this scope. Pre-minted before the walk
         // (top-level vector zip, or body pre-mint), so every visited node
         // is present. A missing entry can only mean an internal pre-mint /
@@ -123,7 +205,7 @@ pub(super) fn bind_schema_inner(
         };
         upstream_sources.insert(name.clone(), node_sources);
 
-        match node {
+        match &node {
             PipelineNode::Source { config, .. } => {
                 if bind_ctx.depth == 0
                     && let Some(resource) = config.resource.as_ref()
@@ -262,7 +344,16 @@ pub(super) fn bind_schema_inner(
                     }
                 }
                 let cxl_span = cxl::lexer::Span::new(span.start as usize, span.start as usize);
-                let row = Row::closed(columns, cxl_span);
+                let mut row = Row::closed(columns, cxl_span);
+                if bind_ctx.depth > 0 {
+                    // A Source inside a composition body reads the body's own
+                    // data: every column is the body's.
+                    row.enter_body_scope();
+                    let own: Vec<QualifiedField> = row.field_names().cloned().collect();
+                    for field in own {
+                        row.mark(field, ColumnMark::Own);
+                    }
+                }
                 schema_by_name.insert(name.clone(), row.clone());
                 artifacts.typed_insert(node_id, Arc::new(synthetic_typed_program(row)));
             }
@@ -310,9 +401,27 @@ pub(super) fn bind_schema_inner(
                     Some(s) => s.clone(),
                     None => continue,
                 };
+                // Column names the Transform uses outside CXL: a window's
+                // partition and order keys, and a validation's field.
+                let mut named: Vec<&str> = Vec::new();
+                if let Some(window) = &config.analytic_window {
+                    named.extend(window.group_by.iter().map(String::as_str));
+                    named.extend(window.sort_by.iter().map(|sf| sf.field.as_str()));
+                }
+                for validation in config.validations.iter().flatten() {
+                    named.extend(validation.field.iter().map(String::as_str));
+                }
+                if refuse_undeclared_names(&upstream, &name, named, span, diags) {
+                    continue;
+                }
                 match typecheck_cxl(
                     &name,
-                    &config.cxl.source,
+                    &name,
+                    CxlSource {
+                        text: &config.cxl.source,
+
+                        authored: Authored::Program,
+                    },
                     &upstream,
                     AggregateMode::Row,
                     span,
@@ -334,7 +443,7 @@ pub(super) fn bind_schema_inner(
                         typed.output_row = out;
                         artifacts.typed_insert(node_id, Arc::new(typed));
                     }
-                    Err(d) => diags.push(d),
+                    Err(d) => diags.extend(d),
                 }
                 // Log-directive gates typecheck against the INPUT row, not the
                 // projected output: dispatch fires before the transform's own
@@ -360,8 +469,17 @@ pub(super) fn bind_schema_inner(
                             continue;
                         };
                         match typecheck_cxl(
+                            &name,
                             &format!("{name}:log[{index}]:condition"),
-                            &format!("{}filter {}", use_prelude.source, condition.source),
+                            CxlSource {
+                                text: &format!("{}filter {}", use_prelude.source, condition.source),
+
+                                authored: Authored::Expression {
+                                    key: "condition",
+                                    text: &condition.source,
+                                    at: use_prelude.source.len() + "filter ".len(),
+                                },
+                            },
                             &upstream,
                             AggregateMode::Row,
                             span,
@@ -396,7 +514,7 @@ pub(super) fn bind_schema_inner(
                                 every_condition_bound = false;
                             }
                             Err(d) => {
-                                diags.push(d);
+                                diags.extend(d);
                                 every_condition_bound = false;
                             }
                         }
@@ -454,6 +572,17 @@ pub(super) fn bind_schema_inner(
                         continue;
                     }
                 }
+                // A group_by naming a column a composition port carries
+                // undeclared is E169; any other absent field is E200.
+                let refused: Vec<Diagnostic> = config
+                    .group_by
+                    .iter()
+                    .filter_map(|gb| refuse_undeclared(&upstream, &name, gb, span))
+                    .collect();
+                if !refused.is_empty() {
+                    diags.extend(refused);
+                    continue;
+                }
                 // Validate group_by fields exist in the upstream schema.
                 let mut missing = Vec::new();
                 for gb in &config.group_by {
@@ -483,7 +612,12 @@ pub(super) fn bind_schema_inner(
                 };
                 match typecheck_cxl(
                     &name,
-                    &config.cxl.source,
+                    &name,
+                    CxlSource {
+                        text: &config.cxl.source,
+
+                        authored: Authored::Program,
+                    },
                     &upstream,
                     agg_mode,
                     span,
@@ -509,7 +643,7 @@ pub(super) fn bind_schema_inner(
                         typed.output_row = out;
                         artifacts.typed_insert(node_id, Arc::new(typed));
                     }
-                    Err(d) => diags.push(d),
+                    Err(d) => diags.extend(d),
                 }
             }
             PipelineNode::Route { header, config } => {
@@ -517,7 +651,12 @@ pub(super) fn bind_schema_inner(
                     let cloned = upstream.clone();
                     if let Ok(mut empty) = typecheck_cxl(
                         &name,
-                        "",
+                        &name,
+                        CxlSource {
+                            text: "",
+
+                            authored: Authored::Synthesized,
+                        },
                         &cloned,
                         AggregateMode::Row,
                         span,
@@ -548,15 +687,24 @@ pub(super) fn bind_schema_inner(
                         // type error in a multi-branch route points at the
                         // offending branch, not just the route node.
                         match typecheck_cxl(
+                            &name,
                             &format!("{name} (branch {branch_name})"),
-                            &format!("filter {}", cond.source),
+                            CxlSource {
+                                text: &format!("filter {}", cond.source),
+
+                                authored: Authored::Expression {
+                                    key: branch_name,
+                                    text: &cond.source,
+                                    at: "filter ".len(),
+                                },
+                            },
                             &cloned,
                             AggregateMode::Row,
                             span,
                             &bind_ctx.scoped_vars,
                         ) {
                             Ok(typed) => branch_programs.push(Arc::new(typed)),
-                            Err(d) => diags.push(d),
+                            Err(d) => diags.extend(d),
                         }
                     }
                     // Record the programs only when every branch typechecked: a
@@ -654,7 +802,48 @@ pub(super) fn bind_schema_inner(
                     artifacts
                         .declared_multiple
                         .insert(node_id, declared_multiple);
-                    let row = upstream.clone();
+                    let mut row = upstream.clone();
+                    // A column any input carries in keeps every contributing
+                    // port origin, and `Undeclared` wins so records arriving
+                    // from an undeclared port stay unnamed after the Merge.
+                    for input in header.inputs.iter().skip(1) {
+                        if let Some(other) = schema_by_name.get(input_target(&input.value)) {
+                            let carried: Vec<(QualifiedField, CarriedColumn)> = other
+                                .carried_columns()
+                                .map(|(field, _, column)| (field.clone(), column.clone()))
+                                .collect();
+                            for (field, incoming) in carried {
+                                match row.mark_of(&field) {
+                                    Some(ColumnMark::Carried(existing)) => {
+                                        let mut merged = if incoming.access
+                                            == PortAccess::Undeclared
+                                            && existing.access != PortAccess::Undeclared
+                                        {
+                                            let mut next = incoming.clone();
+                                            for origin in existing.origins() {
+                                                next.push_origin(Arc::clone(origin));
+                                            }
+                                            next
+                                        } else {
+                                            let mut next = existing.clone();
+                                            for origin in incoming.origins() {
+                                                next.push_origin(Arc::clone(origin));
+                                            }
+                                            next
+                                        };
+                                        if incoming.access == PortAccess::Undeclared {
+                                            merged.access = PortAccess::Undeclared;
+                                        }
+                                        row.mark(field, ColumnMark::Carried(merged));
+                                    }
+                                    _ if incoming.access == PortAccess::Undeclared => {
+                                        row.mark(field, ColumnMark::Carried(incoming));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
                     schema_by_name.insert(name.clone(), row.clone());
                     artifacts.typed_insert(node_id, Arc::new(synthetic_typed_program(row)));
                 }
@@ -675,6 +864,34 @@ pub(super) fn bind_schema_inner(
                         .declared_multiple
                         .insert(node_id, declared_multiple);
                     let row = upstream.clone();
+                    // Every column the Sink names: mapping sources, exclusions,
+                    // the split group key and the sort keys.
+                    let sink = &config.sink;
+                    let mut named: Vec<String> = Vec::new();
+                    if let Some(mapping) = &sink.mapping {
+                        named.extend(mapping.entries().iter().map(|e| e.source.clone()));
+                    }
+                    named.extend(sink.exclude.iter().flatten().cloned());
+                    named.extend(
+                        sink.split
+                            .iter()
+                            .filter_map(|split| split.group_key.clone()),
+                    );
+                    named.extend(
+                        sink.sort_order
+                            .iter()
+                            .flatten()
+                            .map(|spec| spec.clone().into_sort_field().field),
+                    );
+                    if refuse_undeclared_names(
+                        &row,
+                        &name,
+                        named.iter().map(String::as_str),
+                        span,
+                        diags,
+                    ) {
+                        continue;
+                    }
                     validate_output_mapping_columns(&name, &config.sink, &row, span, diags);
                     schema_by_name.insert(name.clone(), row.clone());
                     artifacts.typed_insert(node_id, Arc::new(synthetic_typed_program(row)));
@@ -826,6 +1043,10 @@ pub(super) fn bind_schema_inner(
                         call_inputs: inputs,
                         call_config: config,
                         call_resources: resources,
+                        source_nodes: &source_nodes,
+                        scope: nodes,
+                        failed_nodes: &failed_nodes,
+                        signature: None,
                         span,
                     },
                     diags,
@@ -837,6 +1058,53 @@ pub(super) fn bind_schema_inner(
             }
         }
     }
+    settle(
+        &mut binding,
+        nodes,
+        diags,
+        schema_by_name,
+        &mut failed_nodes,
+    );
+
+    // Each fix a body input diagnostic would print is shown only once the
+    // body, edited as it says, binds without the error.
+    if !bind_ctx.verifying {
+        for fix in body_fixes {
+            check_body_input_fix(
+                fix,
+                nodes,
+                diags,
+                bind_ctx,
+                artifacts,
+                schema_by_name,
+                declared_multiple_by_name,
+            );
+        }
+    }
+
+    // Inside a composition body every bound row must carry its marks: a
+    // row built without them would let a node name every column. A node
+    // kind that forgets to pass the marks on is caught here, loudly, instead
+    // of silently widening what the body may name.
+    if bind_ctx.depth > 0 {
+        for spanned in nodes {
+            let name = spanned.value.name();
+            if schema_by_name
+                .get(name)
+                .is_some_and(|row| !row.in_body_scope())
+            {
+                diags.push(Diagnostic::error(
+                    "E000",
+                    format!(
+                        "internal error: composition node {name:?} was bound without the \
+                         marks that say which columns the composition may use"
+                    ),
+                    LabeledSpan::primary(span_for(spanned), String::new()),
+                ));
+            }
+        }
+    }
+    failed_nodes
 }
 
 // ─── Composition binding ────────────────────────────────────────────
