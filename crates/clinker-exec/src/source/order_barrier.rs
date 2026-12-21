@@ -53,7 +53,7 @@ impl SourceOrderConfig {
         expected_source_name: &str,
         schema: &clinker_format::SourceSchema,
     ) -> Result<Self, PipelineError> {
-        let invariant = |detail: String| PipelineError::Internal {
+        let invariant = |detail: String| PipelineError::PlanMismatch {
             op: "source-order-contract",
             node: expected_source_name.to_string(),
             detail,
@@ -2164,7 +2164,7 @@ nodes:
         assert!(
             matches!(
                 wrong_source,
-                PipelineError::Internal {
+                PipelineError::PlanMismatch {
                     op: "source-order-contract",
                     ..
                 }
@@ -2179,7 +2179,7 @@ nodes:
         assert!(
             matches!(
                 wrong_schema,
-                PipelineError::Internal {
+                PipelineError::PlanMismatch {
                     op: "source-order-contract",
                     ..
                 }
@@ -2194,7 +2194,7 @@ nodes:
         assert!(
             matches!(
                 wrong_type,
-                PipelineError::Internal {
+                PipelineError::PlanMismatch {
                     op: "source-order-contract",
                     ..
                 }

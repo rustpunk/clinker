@@ -352,7 +352,7 @@ where
                     // Streaming + retraction-mode is rejected at
                     // compile time (E15Y); reaching this branch is
                     // a planner-pass bug.
-                    return Err(PipelineError::Internal {
+                    return Err(PipelineError::PlanMismatch {
                         op: "aggregation",
                         node: name.clone(),
                         detail: "retraction-mode aggregate produced a non-Hash \
@@ -2144,7 +2144,7 @@ fn run_time_windowed_aggregate(
         TimeWindowSpec::Tumbling { size } => {
             let size_nanos = duration_to_nanos(*size);
             if size_nanos <= 0 {
-                return Err(PipelineError::Internal {
+                return Err(PipelineError::PlanMismatch {
                     op: "time-windowed-aggregation",
                     node: name.to_string(),
                     detail: "tumbling window size must be > 0".to_string(),
@@ -2198,7 +2198,7 @@ fn run_time_windowed_aggregate(
             let size_nanos = duration_to_nanos(*size);
             let slide_nanos = duration_to_nanos(*slide);
             if size_nanos <= 0 || slide_nanos <= 0 {
-                return Err(PipelineError::Internal {
+                return Err(PipelineError::PlanMismatch {
                     op: "time-windowed-aggregation",
                     node: name.to_string(),
                     detail: "hopping window size and slide must both be > 0".to_string(),
@@ -2269,7 +2269,7 @@ fn run_time_windowed_aggregate(
         TimeWindowSpec::Session { gap } => {
             let gap_nanos = duration_to_nanos(*gap);
             if gap_nanos <= 0 {
-                return Err(PipelineError::Internal {
+                return Err(PipelineError::PlanMismatch {
                     op: "time-windowed-aggregation",
                     node: name.to_string(),
                     detail: "session window gap must be > 0".to_string(),

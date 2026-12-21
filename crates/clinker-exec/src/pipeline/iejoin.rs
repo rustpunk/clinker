@@ -624,7 +624,7 @@ pub(crate) fn execute_combine_iejoin(
         build_input_charge,
     } = args;
     if decomposed.ranges.is_empty() {
-        return Err(PipelineError::Internal {
+        return Err(PipelineError::PlanMismatch {
             op: "combine",
             node: name.to_string(),
             detail: "iejoin executor invoked with zero range conjuncts; planner bug".to_string(),
@@ -642,7 +642,7 @@ pub(crate) fn execute_combine_iejoin(
         Arc::clone(&eq.left_program)
     } else {
         Arc::clone(decomposed.residual.as_ref().ok_or_else(|| {
-            PipelineError::Internal {
+            PipelineError::PlanMismatch {
                 op: "combine",
                 node: name.to_string(),
                 detail: "decomposed has range conjuncts but no equality program or residual; \
@@ -678,7 +678,7 @@ pub(crate) fn execute_combine_iejoin(
                     Arc::clone(&eq.right_program),
                 )
             } else {
-                return Err(PipelineError::Internal {
+                return Err(PipelineError::PlanMismatch {
                     op: "combine",
                     node: name.to_string(),
                     detail: format!(
@@ -723,7 +723,7 @@ pub(crate) fn execute_combine_iejoin(
             };
             (r.right_expr.clone(), r.left_expr.clone(), flipped)
         } else {
-            return Err(PipelineError::Internal {
+            return Err(PipelineError::PlanMismatch {
                 op: "combine",
                 node: name.to_string(),
                 detail: format!(
@@ -1678,7 +1678,7 @@ fn emit_match_row(
                 Ok(true)
             }
             Ok(EvalResult::Skip(_)) => Ok(false),
-            Ok(EvalResult::EmitMany { .. }) => Err(PipelineError::Internal {
+            Ok(EvalResult::EmitMany { .. }) => Err(PipelineError::PlanMismatch {
                 op: "iejoin body",
                 node: cfg.name.to_string(),
                 detail: "emit_each fan-out is not supported in a combine body".into(),
@@ -1710,18 +1710,20 @@ fn emit_match_row(
         // concatenate driver then build values onto the step's encoded schema.
         // Mirrors the HashBuildProbe passthrough; the downstream chain step
         // reads the encoded columns at their declared positions.
-        let target_schema = cfg.output_schema.ok_or_else(|| PipelineError::Internal {
-            op: "combine",
-            node: cfg.name.to_string(),
-            detail: "synthetic combine step has no output schema; \
+        let target_schema = cfg
+            .output_schema
+            .ok_or_else(|| PipelineError::PlanMismatch {
+                op: "combine",
+                node: cfg.name.to_string(),
+                detail: "synthetic combine step has no output schema; \
                      decomposition pass did not run"
-                .to_string(),
-        })?;
+                    .to_string(),
+            })?;
         let mut values: Vec<Value> = Vec::with_capacity(target_schema.column_count());
         values.extend(driver_record.values().iter().cloned());
         values.extend(build_record.values().iter().cloned());
         if values.len() != target_schema.column_count() {
-            return Err(PipelineError::Internal {
+            return Err(PipelineError::PlanMismatch {
                 op: "combine",
                 node: cfg.name.to_string(),
                 detail: format!(
@@ -1803,11 +1805,15 @@ fn dispatch_on_miss(
         }),
         OnMiss::NullFields => {
             let resolver = CombineResolver::new(cfg.resolver_mapping, driver_record, None);
-            let evaluator = evals.body.as_mut().ok_or_else(|| PipelineError::Internal {
-                op: "combine",
-                node: cfg.name.to_string(),
-                detail: "combine body typed program missing for on_miss: null_fields".to_string(),
-            })?;
+            let evaluator = evals
+                .body
+                .as_mut()
+                .ok_or_else(|| PipelineError::PlanMismatch {
+                    op: "combine",
+                    node: cfg.name.to_string(),
+                    detail: "combine body typed program missing for on_miss: null_fields"
+                        .to_string(),
+                })?;
             match evaluator.eval_record::<NullStorage>(
                 &cfg.ctx.with_row(driver_order.ordinal()),
                 &resolver,
@@ -1833,7 +1839,7 @@ fn dispatch_on_miss(
                     sink.push_row(rec, driver_order, driver_idx, u64::MAX)
                 }
                 Ok(EvalResult::Skip(_)) => Ok(()),
-                Ok(EvalResult::EmitMany { .. }) => Err(PipelineError::Internal {
+                Ok(EvalResult::EmitMany { .. }) => Err(PipelineError::PlanMismatch {
                     op: "iejoin on_miss body",
                     node: cfg.name.to_string(),
                     detail: "emit_each fan-out is not supported in a combine body".into(),

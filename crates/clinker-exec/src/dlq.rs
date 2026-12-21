@@ -229,7 +229,7 @@ fn record_positions<'c>(
         .iter()
         .position(|candidate| std::ptr::eq(candidate, bucket))
     else {
-        return Err(PipelineError::Internal {
+        return Err(PipelineError::PlanMismatch {
             op: "dead-letter",
             node: node(),
             detail: format!(
@@ -253,7 +253,7 @@ fn record_positions<'c>(
     let mut columns = vec![None; user_columns.len()];
     for (index, name) in dlq_user_columns(schema) {
         let Some(slot) = user_columns.iter().position(|column| column == name) else {
-            return Err(PipelineError::Internal {
+            return Err(PipelineError::PlanMismatch {
                 op: "dead-letter",
                 node: node(),
                 detail: format!(
@@ -922,7 +922,7 @@ nodes:
         );
         let mut encoder = DlqRowEncoder::new();
         match encoder.row(&layout, bucket, &refused) {
-            Err(PipelineError::Internal { op, detail, .. }) => {
+            Err(PipelineError::PlanMismatch { op, detail, .. }) => {
                 assert_eq!(op, "dead-letter");
                 assert!(
                     detail.contains("\"intruder\"")
@@ -930,7 +930,7 @@ nodes:
                     "{detail}"
                 );
             }
-            other => panic!("expected Internal, got {:?}", other.map(<[u8]>::to_vec)),
+            other => panic!("expected PlanMismatch, got {:?}", other.map(<[u8]>::to_vec)),
         }
         let good = name_value_entry(1, DlqErrorCategory::TypeCoercionFailure, "bad");
         let text = String::from_utf8(

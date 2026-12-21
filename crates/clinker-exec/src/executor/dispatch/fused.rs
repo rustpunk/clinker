@@ -206,7 +206,7 @@ pub(crate) fn canonicalize_to_source_schema(
 /// seeds; subsequent records skip the lock via the per-source
 /// `source_vars_seeded_files` set.
 ///
-/// Errors propagate as `PipelineError::Internal` if the stable
+/// Errors propagate as `PipelineError::PoisonedState` if the stable
 /// context's `RwLock` is poisoned — non-recoverable.
 pub(crate) fn seed_source_vars_for_record(
     ctx: &mut ExecutorContext<'_>,
@@ -232,7 +232,7 @@ pub(crate) fn seed_source_vars_for_record(
         .stable
         .source_vars
         .write()
-        .map_err(|_| PipelineError::Internal {
+        .map_err(|_| PipelineError::PoisonedState {
             op: "executor",
             node: source_name.to_string(),
             detail: "stable source_vars RwLock poisoned".to_string(),
@@ -389,14 +389,13 @@ pub(crate) fn finalize_node_rooted_windows(
             index: Arc::new(secondary_index),
         };
         if let Some(body_id) = ctx.window_runtime.active_stack.last().copied() {
-            let body =
-                ctx.composition_bodies
-                    .get(&body_id)
-                    .ok_or_else(|| PipelineError::Internal {
-                        op: "executor",
-                        node: current_dag.graph[upstream_idx].name().to_string(),
-                        detail: format!("active composition body {body_id:?} is missing"),
-                    })?;
+            let body = ctx.composition_bodies.get(&body_id).ok_or_else(|| {
+                PipelineError::PlanMismatch {
+                    op: "executor",
+                    node: current_dag.graph[upstream_idx].name().to_string(),
+                    detail: format!("active composition body {body_id:?} is missing"),
+                }
+            })?;
             let input_root = current_dag.graph[upstream_idx].id();
             let keys: Vec<_> = body
                 .window_bindings
@@ -405,7 +404,7 @@ pub(crate) fn finalize_node_rooted_windows(
                 .map(|binding| binding.key)
                 .collect();
             if keys.is_empty() {
-                return Err(PipelineError::Internal {
+                return Err(PipelineError::PlanMismatch {
                     op: "executor",
                     node: current_dag.graph[upstream_idx].name().to_string(),
                     detail: format!(
@@ -417,7 +416,7 @@ pub(crate) fn finalize_node_rooted_windows(
                 ctx.window_runtime.install_body(key, runtime.clone());
             }
         } else if !ctx.window_runtime.install_top(idx, runtime) {
-            return Err(PipelineError::Internal {
+            return Err(PipelineError::PlanMismatch {
                 op: "executor",
                 node: current_dag.graph[upstream_idx].name().to_string(),
                 detail: format!(
@@ -533,7 +532,7 @@ pub(crate) fn merge_fused_interleave(
     > = Vec::with_capacity(sorted_preds.len());
     for pred in sorted_preds {
         let PlanNode::Source { name, .. } = &current_dag.graph[*pred] else {
-            return Err(PipelineError::Internal {
+            return Err(PipelineError::PlanMismatch {
                 op: "executor",
                 node: merge_name.to_string(),
                 detail: format!(
@@ -906,7 +905,7 @@ pub(crate) fn transform_fused_consume(
         .graph
         .neighbors_directed(node_idx, Direction::Incoming)
         .next()
-        .ok_or_else(|| PipelineError::Internal {
+        .ok_or_else(|| PipelineError::PlanMismatch {
             op: "executor",
             node: name.to_string(),
             detail: format!(
@@ -918,7 +917,7 @@ pub(crate) fn transform_fused_consume(
         name: source_name, ..
     } = &current_dag.graph[pred_idx]
     else {
-        return Err(PipelineError::Internal {
+        return Err(PipelineError::PlanMismatch {
             op: "executor",
             node: name.to_string(),
             detail: format!(

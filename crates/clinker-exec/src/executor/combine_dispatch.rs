@@ -313,7 +313,7 @@ where
             CombineStrategy::GraceHash { partition_bits } => Dispatch::Grace(*partition_bits),
             CombineStrategy::SortMerge => Dispatch::SortMerge,
             CombineStrategy::InMemoryHash | CombineStrategy::BlockNestedLoop => {
-                return Err(PipelineError::Internal {
+                return Err(PipelineError::PlanMismatch {
                     op: "combine",
                     node: name.clone(),
                     detail: format!(
@@ -333,14 +333,14 @@ where
         let combine_inputs =
             combine_inputs_on_node
                 .as_ref()
-                .ok_or_else(|| PipelineError::Internal {
+                .ok_or_else(|| PipelineError::PlanMismatch {
                     op: "combine",
                     node: name.clone(),
                     detail: "no combine_inputs entry for combine node".to_string(),
                 })?;
         let decomposed = predicate_on_node
             .as_ref()
-            .ok_or_else(|| PipelineError::Internal {
+            .ok_or_else(|| PipelineError::PlanMismatch {
                 op: "combine",
                 node: name.clone(),
                 detail: "no combine_predicates entry for combine node".to_string(),
@@ -351,7 +351,7 @@ where
         // when the planner's post-pass skipped stamping —
         // that's a planner bug.
         if combine_inputs.len() != 2 {
-            return Err(PipelineError::Internal {
+            return Err(PipelineError::PlanMismatch {
                 op: "combine",
                 node: name.clone(),
                 detail: format!(
@@ -361,7 +361,7 @@ where
             });
         }
         if driving_input.is_empty() {
-            return Err(PipelineError::Internal {
+            return Err(PipelineError::PlanMismatch {
                 op: "combine",
                 node: name.clone(),
                 detail: "combine has no driving_input stamped (planner post-pass did not run)"
@@ -375,7 +375,7 @@ where
             .keys()
             .find(|q| q.as_str() != driving_input.as_str())
             .cloned()
-            .ok_or_else(|| PipelineError::Internal {
+            .ok_or_else(|| PipelineError::PlanMismatch {
                 op: "combine",
                 node: name.clone(),
                 detail: "no build-side input found among combine inputs".to_string(),
@@ -434,7 +434,7 @@ where
                 // when the qualifier named a port — so use the one edge directly.
                 candidates[0]
             } else if candidates.is_empty() {
-                return Err(PipelineError::Internal {
+                return Err(PipelineError::PlanMismatch {
                     op: "combine",
                     node: name.clone(),
                     detail: format!(
@@ -452,7 +452,7 @@ where
                 *candidates
                     .iter()
                     .find(|e| e.weight().producer_port.as_deref() == port_ref)
-                    .ok_or_else(|| PipelineError::Internal {
+                    .ok_or_else(|| PipelineError::PlanMismatch {
                         op: "combine",
                         node: name.clone(),
                         detail: format!(
@@ -592,7 +592,7 @@ where
         // symmetrically. Cleared at every Combine exit (inline,
         // IEJoin, Grace, SortMerge); the recoverable-DLQ rewind
         // path restores from this entry before clearing. Setup-time
-        // `PipelineError::Internal { op: "combine" }` invariant
+        // `PipelineError::PlanMismatch { op: "combine" }` invariant
         // violations still fail-fast and bypass the rewind.
         let mut combine_snapshot: HashMap<Arc<str>, u64> = HashMap::new();
         for (rec, _) in driver_buf.iter().chain(build_buf.iter()) {
@@ -639,7 +639,7 @@ where
                     // decomposition placed a foreign
                     // conjunct into `equalities`. Planner
                     // bug.
-                    return Err(PipelineError::Internal {
+                    return Err(PipelineError::PlanMismatch {
                         op: "combine",
                         node: name.clone(),
                         detail: format!(
@@ -2064,15 +2064,15 @@ impl CombineProbeKernel<'_> {
             }),
             OnMiss::NullFields => {
                 let resolver = CombineResolver::new(self.resolver_mapping, probe_record, None);
-                let body = self
-                    .body_program
-                    .as_ref()
-                    .ok_or_else(|| PipelineError::Internal {
-                        op: "combine",
-                        node: name.to_string(),
-                        detail: "combine body typed program missing for on_miss: null_fields"
-                            .to_string(),
-                    })?;
+                let body =
+                    self.body_program
+                        .as_ref()
+                        .ok_or_else(|| PipelineError::PlanMismatch {
+                            op: "combine",
+                            node: name.to_string(),
+                            detail: "combine body typed program missing for on_miss: null_fields"
+                                .to_string(),
+                        })?;
                 let mut evaluator = ProgramEvaluator::new(Arc::clone(body), false);
                 match evaluator.eval_record::<NullStorage>(eval_ctx, &resolver, None) {
                     Ok(EvalResult::Emit {
@@ -2102,7 +2102,7 @@ impl CombineProbeKernel<'_> {
                         counters.distinct += 1;
                         Ok(())
                     }
-                    Ok(EvalResult::EmitMany { .. }) => Err(PipelineError::Internal {
+                    Ok(EvalResult::EmitMany { .. }) => Err(PipelineError::PlanMismatch {
                         op: "combine on_miss body",
                         node: name.to_string(),
                         detail: "emit_each fan-out is not supported in a combine body".into(),
@@ -2411,7 +2411,7 @@ impl CombineProbeKernel<'_> {
                             Ok(EvalResult::Skip(SkipReason::Filtered)) => counters.filtered += 1,
                             Ok(EvalResult::Skip(SkipReason::Duplicate)) => counters.distinct += 1,
                             Ok(EvalResult::EmitMany { .. }) => {
-                                return Err(PipelineError::Internal {
+                                return Err(PipelineError::PlanMismatch {
                                     op: "combine matched body",
                                     node: name.to_string(),
                                     detail: "emit_each fan-out is not supported in a combine body"
@@ -2445,7 +2445,7 @@ impl CombineProbeKernel<'_> {
                     let target_schema =
                         self.combine_output_schema
                             .as_ref()
-                            .ok_or_else(|| PipelineError::Internal {
+                            .ok_or_else(|| PipelineError::PlanMismatch {
                                 op: "combine",
                                 node: name.to_string(),
                                 detail: "synthetic combine step has no output schema; decomposition pass did not run"
@@ -2457,7 +2457,7 @@ impl CombineProbeKernel<'_> {
                         values.extend(probe_record.values().iter().cloned());
                         values.extend(matched.record.values().iter().cloned());
                         if values.len() != target_schema.column_count() {
-                            return Err(PipelineError::Internal {
+                            return Err(PipelineError::PlanMismatch {
                                 op: "combine",
                                 node: name.to_string(),
                                 detail: format!(

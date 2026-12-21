@@ -80,7 +80,7 @@ pub fn compute_init_phase_node_set(
 
 /// Plan-invariant predecessor lookup for nodes that require exactly one
 /// upstream input (currently `PlanNode::Aggregation`). Returns
-/// `PipelineError::Internal` on misshapen plans — never panics. Mirrors
+/// `PipelineError::PlanMismatch` on misshapen plans — never panics. Mirrors
 /// DataFusion's `internal_err!` macro.
 pub fn single_predecessor(
     plan: &ExecutionPlanDag,
@@ -94,7 +94,7 @@ pub fn single_predecessor(
         .collect();
     match preds.as_slice() {
         [p] => Ok(*p),
-        _ => Err(PipelineError::Internal {
+        _ => Err(PipelineError::PlanMismatch {
             op,
             node: node_name.to_string(),
             detail: format!("expected exactly 1 predecessor, got {}", preds.len()),

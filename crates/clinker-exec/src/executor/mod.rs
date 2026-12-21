@@ -1099,7 +1099,7 @@ impl PipelineExecutor {
                             } if name == &src_cfg.name => Some(*id),
                             _ => None,
                         })
-                        .ok_or_else(|| PipelineError::Internal {
+                        .ok_or_else(|| PipelineError::PlanMismatch {
                             op: "source-ingest-identity",
                             node: src_cfg.name.clone(),
                             detail: String::from(
@@ -1132,7 +1132,7 @@ impl PipelineExecutor {
                     .config()
                     .source_bodies()
                     .find(|body| body.source.name == src_cfg.name)
-                    .ok_or_else(|| PipelineError::Internal {
+                    .ok_or_else(|| PipelineError::PlanMismatch {
                         op: "source-order-contract",
                         node: src_cfg.name.clone(),
                         detail: "compiled Source has no matching bound source body".to_string(),
@@ -1148,7 +1148,7 @@ impl PipelineExecutor {
                         )?,
                     ),
                     None if src_cfg.sort_order.is_some() => {
-                        return Err(PipelineError::Internal {
+                        return Err(PipelineError::PlanMismatch {
                         op: "source-order-contract",
                         node: src_cfg.name.clone(),
                         detail: "source declares `sort_order`, but the finalized DAG retained no compiled source-order proof".to_string(),

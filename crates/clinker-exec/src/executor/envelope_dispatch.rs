@@ -290,7 +290,7 @@ fn resolved_header_predecessor(
     header_input: &str,
     header_upstream: Option<NodeIndex>,
 ) -> Result<NodeIndex, PipelineError> {
-    header_upstream.ok_or_else(|| PipelineError::Internal {
+    header_upstream.ok_or_else(|| PipelineError::PlanMismatch {
         op: "envelope",
         node: name.to_string(),
         detail: format!(
@@ -321,12 +321,12 @@ fn body_predecessor_excluding(
     match preds.as_slice() {
         [a, b] if *a == header_pred => Ok(*b),
         [a, b] if *b == header_pred => Ok(*a),
-        [_, _] => Err(PipelineError::Internal {
+        [_, _] => Err(PipelineError::PlanMismatch {
             op: "envelope",
             node: name.to_string(),
             detail: "resolved header predecessor is not an incoming neighbor".to_string(),
         }),
-        _ => Err(PipelineError::Internal {
+        _ => Err(PipelineError::PlanMismatch {
             op: "envelope",
             node: name.to_string(),
             detail: format!(
@@ -684,7 +684,7 @@ fn fold_footer_section(
                 BindingArg::Wildcard => Value::Null,
                 // Unreachable: the compile-time allow-list rejects composed args.
                 BindingArg::Expr(_) | BindingArg::Pair(_, _) => {
-                    return Err(PipelineError::Internal {
+                    return Err(PipelineError::PlanMismatch {
                         op: "envelope",
                         node: name.to_string(),
                         detail: format!(

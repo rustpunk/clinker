@@ -287,7 +287,7 @@ fn collect_port_records(
             // (likely a rewrite that forgot to preserve the tag) and
             // surfaces here as an internal error rather than a silent
             // record drop.
-            return Err(PipelineError::Internal {
+            return Err(PipelineError::PlanMismatch {
                 op: "composition",
                 node: composition_name.to_string(),
                 detail: format!(
@@ -419,7 +419,7 @@ fn execute_composition_body(
                 });
             }
             let Some(seeded_node) = body_dag.graph.node_weight(slot_key.node) else {
-                return Err(PipelineError::Internal {
+                return Err(PipelineError::PlanMismatch {
                     op: "executor",
                     node: composition_name.to_string(),
                     detail: format!("composition body seed {slot_key:?} is not a body node"),

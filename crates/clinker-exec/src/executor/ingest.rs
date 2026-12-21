@@ -88,7 +88,7 @@ fn build_format_reader(
     // resolution-invariant breach, surfaced loudly rather than silently
     // re-reading the file.
     if let SourceSchema::File(path) = schema {
-        return Err(PipelineError::Internal {
+        return Err(PipelineError::PlanMismatch {
             op: "build_format_reader",
             node: input.name.clone(),
             detail: format!(
@@ -182,7 +182,7 @@ fn build_format_reader(
                     input.name
                 )),
             )),
-            SourceSchema::File(_) => Err(PipelineError::Internal {
+            SourceSchema::File(_) => Err(PipelineError::PlanMismatch {
                 op: "build_format_reader",
                 node: input.name.clone(),
                 detail: "SourceSchema::File was not resolved to an inline form before format \
@@ -479,7 +479,7 @@ fn coercible_columns(
     source_name: &str,
 ) -> Result<Option<Vec<Column>>, PipelineError> {
     match schema {
-        SourceSchema::File(path) => Err(PipelineError::Internal {
+        SourceSchema::File(path) => Err(PipelineError::PlanMismatch {
             op: "coercible_columns",
             node: source_name.to_string(),
             detail: format!(
@@ -1517,7 +1517,7 @@ fn drive_record_source(
                     let mut body_values =
                         vec![clinker_record::Value::Null; reader_schema.column_count()];
                     let record_type_index = reader_schema.index("record_type").ok_or_else(|| {
-                        PipelineError::Internal {
+                        PipelineError::PlanMismatch {
                             op: "source-ingest-rejection",
                             node: src_cfg.name.clone(),
                             detail: String::from(
@@ -2629,8 +2629,8 @@ mod tests {
         let schema = SourceSchema::File("cols.schema.yaml".to_string());
         let err = coercible_columns(&schema, "src").unwrap_err();
         assert!(
-            matches!(err, PipelineError::Internal { .. }),
-            "expected Internal invariant breach, got {err:?}"
+            matches!(err, PipelineError::PlanMismatch { .. }),
+            "expected PlanMismatch invariant breach, got {err:?}"
         );
     }
 

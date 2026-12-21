@@ -221,9 +221,9 @@ nodes:
         );
 
         let err = single_predecessor(&plan, agg_idx, "aggregation", "by_dept")
-            .expect_err("two predecessors must be Internal");
+            .expect_err("two predecessors must be PlanMismatch");
         match err {
-            PipelineError::Internal { op, node, detail } => {
+            PipelineError::PlanMismatch { op, node, detail } => {
                 assert_eq!(op, "aggregation");
                 assert_eq!(node, "by_dept");
                 assert!(
@@ -231,7 +231,7 @@ nodes:
                     "detail = {detail}"
                 );
             }
-            other => panic!("expected Internal, got {other:?}"),
+            other => panic!("expected PlanMismatch, got {other:?}"),
         }
     }
 

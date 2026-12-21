@@ -80,7 +80,7 @@ pub(crate) fn eval_predicate<S: clinker_record::RecordStorage + 'static>(
 ) -> Result<PredicateOutcome, PipelineError> {
     let result = program.eval_record::<S>(ctx, resolver, None);
     if let Ok(EvalResult::EmitMany { .. }) = result {
-        return Err(PipelineError::Internal {
+        return Err(PipelineError::PlanMismatch {
             op,
             node: name.to_string(),
             detail: "emit_each fan-out is not supported in a combine residual filter".into(),

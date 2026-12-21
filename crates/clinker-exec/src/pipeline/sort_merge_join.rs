@@ -813,7 +813,7 @@ fn execute_combine_sort_merge_inner(
     let mut output_eval_failures: Vec<CombineOutputEvalFailure> = Vec::new();
 
     if decomposed.ranges.is_empty() {
-        return Err(PipelineError::Internal {
+        return Err(PipelineError::PlanMismatch {
             op: "combine",
             node: name.to_string(),
             detail: "sort-merge executor invoked with zero range conjuncts; planner bug"
@@ -828,7 +828,7 @@ fn execute_combine_sort_merge_inner(
     // not a user-visible error — the planner never selects SortMerge
     // for multi-range predicates.
     if decomposed.ranges.len() > 1 {
-        return Err(PipelineError::Internal {
+        return Err(PipelineError::PlanMismatch {
             op: "combine",
             node: name.to_string(),
             detail: format!(
@@ -839,7 +839,7 @@ fn execute_combine_sort_merge_inner(
         });
     }
     if !decomposed.equalities.is_empty() {
-        return Err(PipelineError::Internal {
+        return Err(PipelineError::PlanMismatch {
             op: "combine",
             node: name.to_string(),
             detail: format!(
@@ -856,7 +856,7 @@ fn execute_combine_sort_merge_inner(
     // residual when ranges are present).
     let range_program: Arc<TypedProgram> =
         Arc::clone(decomposed.residual.as_ref().ok_or_else(|| {
-            PipelineError::Internal {
+            PipelineError::PlanMismatch {
                 op: "combine",
                 node: name.to_string(),
                 detail: "decomposed has range conjuncts but no residual program; \
@@ -886,7 +886,7 @@ fn execute_combine_sort_merge_inner(
             flipped,
         )
     } else {
-        return Err(PipelineError::Internal {
+        return Err(PipelineError::PlanMismatch {
             op: "combine",
             node: name.to_string(),
             detail: format!(
@@ -1399,7 +1399,7 @@ fn checked_presorted_charge<P>(
         if let Some(prev_key) = prev
             && cmp_range_keys(prev_key, key) == Ordering::Greater
         {
-            return Err(PipelineError::Internal {
+            return Err(PipelineError::PlanMismatch {
                 op: "combine",
                 node: name.to_string(),
                 detail: format!(
@@ -1505,7 +1505,7 @@ where
         // requires a simple field); keep resident with pre-extracted keys,
         // charged so the arbitrator sees it.
         if !presorted {
-            return Err(PipelineError::Internal {
+            return Err(PipelineError::PlanMismatch {
                 op: "combine",
                 node: name.to_string(),
                 detail: format!(
@@ -1852,7 +1852,7 @@ fn handle_on_miss(
         }
         OnMiss::NullFields => {
             let resolver = CombineResolver::new(ectx.resolver_mapping, driver.record, None);
-            let evaluator = body_eval.ok_or_else(|| PipelineError::Internal {
+            let evaluator = body_eval.ok_or_else(|| PipelineError::PlanMismatch {
                 op: "combine",
                 node: ectx.name.to_string(),
                 detail: "combine body typed program missing for on_miss: null_fields".to_string(),
@@ -1885,7 +1885,7 @@ fn handle_on_miss(
                     )
                 }
                 Ok(EvalResult::Skip(_)) => Ok(()),
-                Ok(EvalResult::EmitMany { .. }) => Err(PipelineError::Internal {
+                Ok(EvalResult::EmitMany { .. }) => Err(PipelineError::PlanMismatch {
                     op: "sort_merge_join on_miss body",
                     node: ectx.name.to_string(),
                     detail: "emit_each fan-out is not supported in a combine body".into(),
@@ -2320,7 +2320,7 @@ fn emit_pair(
                 push_output_row(output, rec, out_key, mspill)
             }
             Ok(EvalResult::Skip(SkipReason::Filtered | SkipReason::Duplicate)) => Ok(()),
-            Ok(EvalResult::EmitMany { .. }) => Err(PipelineError::Internal {
+            Ok(EvalResult::EmitMany { .. }) => Err(PipelineError::PlanMismatch {
                 op: "sort_merge_join body",
                 node: name.to_string(),
                 detail: "emit_each fan-out is not supported in a combine body".into(),
@@ -2351,7 +2351,7 @@ fn emit_pair(
         values.extend(driver.record.values().iter().cloned());
         values.extend(inner.values().iter().cloned());
         if values.len() != target_schema.column_count() {
-            return Err(PipelineError::Internal {
+            return Err(PipelineError::PlanMismatch {
                 op: "combine",
                 node: name.to_string(),
                 detail: format!(
@@ -5294,14 +5294,14 @@ mod tests {
         })
         .expect_err("a mis-certified pre-sorted (descending) driver must fail loud");
         match err {
-            PipelineError::Internal { op, detail, .. } => {
+            PipelineError::PlanMismatch { op, detail, .. } => {
                 assert_eq!(op, "combine");
                 assert!(
                     detail.contains("not ascending") && detail.contains("driver"),
                     "expected the driver ascending-order guard message; got: {detail}"
                 );
             }
-            other => panic!("expected Internal from the pre-sorted order guard; got {other:?}"),
+            other => panic!("expected PlanMismatch from the pre-sorted order guard; got {other:?}"),
         }
     }
 
@@ -5346,14 +5346,14 @@ mod tests {
         })
         .expect_err("a mis-certified pre-sorted (descending) build must fail loud");
         match err {
-            PipelineError::Internal { op, detail, .. } => {
+            PipelineError::PlanMismatch { op, detail, .. } => {
                 assert_eq!(op, "combine");
                 assert!(
                     detail.contains("not ascending") && detail.contains("build"),
                     "expected the build ascending-order guard message; got: {detail}"
                 );
             }
-            other => panic!("expected Internal from the pre-sorted order guard; got {other:?}"),
+            other => panic!("expected PlanMismatch from the pre-sorted order guard; got {other:?}"),
         }
     }
 

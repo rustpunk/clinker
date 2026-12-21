@@ -45,7 +45,7 @@ pub fn dispatch_compiled_transform_logs_for_testing(
             }
             _ => None,
         })
-        .ok_or_else(|| clinker_plan::error::PipelineError::Internal {
+        .ok_or_else(|| clinker_plan::error::PipelineError::PlanMismatch {
             op: "compiled-log-dispatch-test",
             node: transform_name.to_owned(),
             detail: "expected a resolved Transform in the compiled plan".to_owned(),

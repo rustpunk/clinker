@@ -324,7 +324,7 @@ where
         current_dag
             .indices_to_build
             .get(idx_num)
-            .ok_or_else(|| PipelineError::Internal {
+            .ok_or_else(|| PipelineError::PlanMismatch {
                 op: "executor",
                 node: name.clone(),
                 detail: format!(
@@ -333,18 +333,17 @@ where
                 ),
             })?;
         let binding = if let Some(body_id) = ctx.window_runtime.active_stack.last().copied() {
-            let body =
-                ctx.composition_bodies
-                    .get(&body_id)
-                    .ok_or_else(|| PipelineError::Internal {
-                        op: "executor",
-                        node: name.clone(),
-                        detail: format!(
-                            "transform {name:?} executes in missing composition body {body_id:?}"
-                        ),
-                    })?;
+            let body = ctx.composition_bodies.get(&body_id).ok_or_else(|| {
+                PipelineError::PlanMismatch {
+                    op: "executor",
+                    node: name.clone(),
+                    detail: format!(
+                        "transform {name:?} executes in missing composition body {body_id:?}"
+                    ),
+                }
+            })?;
             let binding = body.window_bindings.get(&node.id()).copied().ok_or_else(|| {
-                PipelineError::Internal {
+                PipelineError::PlanMismatch {
                     op: "executor",
                     node: name.clone(),
                     detail: format!(
@@ -353,7 +352,7 @@ where
                 }
             })?;
             if binding.index != idx_num {
-                return Err(PipelineError::Internal {
+                return Err(PipelineError::PlanMismatch {
                     op: "executor",
                     node: name.clone(),
                     detail: format!(
@@ -371,7 +370,7 @@ where
             None => ctx.window_runtime.resolve_top(idx_num).is_some(),
         };
         if !present {
-            return Err(PipelineError::Internal {
+            return Err(PipelineError::PlanMismatch {
                 op: "executor",
                 node: name.clone(),
                 detail: format!(
@@ -429,7 +428,7 @@ where
                         Some(key) => ctx.window_runtime.resolve_body(&key),
                         None => ctx.window_runtime.resolve_top(idx_num),
                     }
-                    .ok_or_else(|| PipelineError::Internal {
+                    .ok_or_else(|| PipelineError::PlanMismatch {
                         op: "executor",
                         node: name.clone(),
                         detail: format!(

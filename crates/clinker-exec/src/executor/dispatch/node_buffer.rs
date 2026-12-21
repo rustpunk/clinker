@@ -115,7 +115,7 @@ pub(crate) fn park_cross_region(
 ) -> Result<(), PipelineError> {
     let active_body = ctx.window_runtime.active_stack.last().copied();
     let Some((_, target)) = current_dag.graph.edge_endpoints(edge_id) else {
-        return Err(PipelineError::Internal {
+        return Err(PipelineError::PlanMismatch {
             op: "executor",
             node: current_dag.graph[producer_idx].name().to_string(),
             detail: format!(

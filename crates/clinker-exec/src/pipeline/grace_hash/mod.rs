@@ -884,7 +884,7 @@ pub(crate) fn execute_combine_grace_hash(
     } = args;
 
     if decomposed.equalities.is_empty() {
-        return Err(PipelineError::Internal {
+        return Err(PipelineError::PlanMismatch {
             op: "combine",
             node: name.to_string(),
             detail: "grace hash executor invoked without equality conjuncts; planner bug"
@@ -915,7 +915,7 @@ pub(crate) fn execute_combine_grace_hash(
                     Arc::clone(&eq.right_program),
                 )
             } else {
-                return Err(PipelineError::Internal {
+                return Err(PipelineError::PlanMismatch {
                     op: "combine",
                     node: name.to_string(),
                     detail: format!(

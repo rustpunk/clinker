@@ -74,7 +74,7 @@ Existing normal dependencies are intentional evidence:
 - Crash purge runs only for configured spill roots, not arbitrary OS temp dirs.
 - Document-boundary punctuations flow inline with records and must not be dropped or sent on side channels.
 - Runtime writes fields against schemas already widened/bound by planning.
-- Use `PipelineError::Internal` for violated plan/runtime invariants instead of panics.
+- Use `PipelineError::PlanMismatch` for violated compiled-plan/contract invariants, `PipelineError::PoisonedState` for poisoned locks, `PipelineError::DispatchMismatch` for wrong node kinds at a specialized dispatcher, and `PipelineError::Internal` for other violated runtime invariants instead of panics.
 - Snapshot tests, fixture YAML, and proptests are design contracts.
 - `bench-alloc` must remain strictly feature-gated and absent from default runtime paths unless the central open-question registry records a different decision.
 

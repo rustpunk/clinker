@@ -955,7 +955,7 @@ pub(crate) fn run(args: &RunArgs, machine: Option<&MachineEmitter>) -> Result<u8
         ),
         (None, None) => (None, None),
         _ => {
-            return Err(PipelineError::Internal {
+            return Err(PipelineError::PlanMismatch {
                 op: "observability runtime composition",
                 node: "pipeline".to_owned(),
                 detail: "admitted runtime and reserved telemetry arena disagree".to_owned(),
@@ -1132,7 +1132,7 @@ pub(crate) fn run(args: &RunArgs, machine: Option<&MachineEmitter>) -> Result<u8
             }
             #[cfg(not(feature = "rest"))]
             clinker_plan::config::SourceTransport::Rest(_) => {
-                return Err(PipelineError::Internal {
+                return Err(PipelineError::PlanMismatch {
                     op: "rest source discovery",
                     node: source.name.clone(),
                     detail: "a rest source survived the compiled-out capability check".to_owned(),

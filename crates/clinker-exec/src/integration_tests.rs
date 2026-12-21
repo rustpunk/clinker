@@ -105,6 +105,8 @@ mod tests {
                 | PipelineError::OverlayDiagnostics(_)
                 | PipelineError::Compilation { .. }
                 | PipelineError::Internal { .. }
+                | PipelineError::PlanMismatch { .. }
+                | PipelineError::PoisonedState { .. }
                 | PipelineError::DispatchMismatch { .. }
                 | PipelineError::SortOrderViolation { .. }
                 | PipelineError::MergeSortOrderViolation { .. }

@@ -92,7 +92,7 @@ impl SourceActivationController {
             .groups()
             .iter()
             .find(|group| group.members().contains(&instance))
-            .ok_or_else(|| PipelineError::Internal {
+            .ok_or_else(|| PipelineError::PlanMismatch {
                 op: "source-activation",
                 node: String::new(),
                 detail: "compiled body Source has no sealed activation group".to_string(),
@@ -281,7 +281,7 @@ fn source_name_for(
         .node_weights()
         .find(|node| node.id() == instance.source_node)
         .map(PlanNode::name)
-        .ok_or_else(|| PipelineError::Internal {
+        .ok_or_else(|| PipelineError::PlanMismatch {
             op: "source-activation",
             node: String::new(),
             detail: "sealed Source identity is absent from the active body DAG".to_string(),
@@ -302,7 +302,7 @@ fn source_body_for(
             } if *id == instance.source_node => Some(&payload.body),
             _ => None,
         })
-        .ok_or_else(|| PipelineError::Internal {
+        .ok_or_else(|| PipelineError::PlanMismatch {
             op: "source-activation",
             node: String::new(),
             detail: "sealed body Source has no retained reader contract".to_string(),

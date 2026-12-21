@@ -41,7 +41,7 @@ impl CompiledRoute {
         mode: clinker_plan::config::RouteMode,
     ) -> Result<Self, PipelineError> {
         if branches.len() != branch_programs.len() {
-            return Err(PipelineError::Internal {
+            return Err(PipelineError::PlanMismatch {
                 op: "route::from_node",
                 node: node_name.to_string(),
                 detail: format!(

@@ -65,13 +65,13 @@ impl OrderedWriterBoundary {
             .writer_boundaries
             .iter()
             .filter(|boundary| boundary.output_id == output_id);
-        let boundary = matches.next().ok_or_else(|| PipelineError::Internal {
+        let boundary = matches.next().ok_or_else(|| PipelineError::PlanMismatch {
             op: "writer_boundary",
             node: format!("{output_id:?}"),
             detail: "compiled Sink has no physical writer boundary".to_string(),
         })?;
         if matches.next().is_some() {
-            return Err(PipelineError::Internal {
+            return Err(PipelineError::PlanMismatch {
                 op: "writer_boundary",
                 node: boundary.output_name.clone(),
                 detail: "compiled Sink has more than one physical writer boundary template"
@@ -79,7 +79,7 @@ impl OrderedWriterBoundary {
             });
         }
         if boundary.mode != expected_mode {
-            return Err(PipelineError::Internal {
+            return Err(PipelineError::PlanMismatch {
                 op: "writer_boundary",
                 node: boundary.output_name.clone(),
                 detail: format!(
@@ -95,7 +95,7 @@ impl OrderedWriterBoundary {
                 WriterOrderDisposition::Preserve | WriterOrderDisposition::Unordered
             )
         {
-            return Err(PipelineError::Internal {
+            return Err(PipelineError::PlanMismatch {
                 op: "writer_boundary",
                 node: boundary.output_name.clone(),
                 detail:
@@ -218,7 +218,7 @@ fn validate_writer_disposition(boundary: &PhysicalWriterBoundary) -> Result<(), 
     if valid {
         Ok(())
     } else {
-        Err(PipelineError::Internal {
+        Err(PipelineError::PlanMismatch {
             op: "writer_boundary",
             node: boundary.output_name.clone(),
             detail: format!(

@@ -383,7 +383,7 @@ pub(super) fn emit_for_probe<'a>(
                         }
                         Ok(EvalResult::Skip(_)) => {}
                         Ok(EvalResult::EmitMany { .. }) => {
-                            return Err(PipelineError::Internal {
+                            return Err(PipelineError::PlanMismatch {
                                 op: "grace_hash body",
                                 node: name.to_string(),
                                 detail: "emit_each fan-out is not supported in a combine body"
@@ -412,7 +412,7 @@ pub(super) fn emit_for_probe<'a>(
                 // Body-less synthetic chain step: concatenate probe and
                 // build values onto the encoded output schema. Mirrors
                 // the executor's HashBuildProbe synthetic-step branch.
-                let target_schema = output_schema.ok_or_else(|| PipelineError::Internal {
+                let target_schema = output_schema.ok_or_else(|| PipelineError::PlanMismatch {
                     op: "combine",
                     node: name.to_string(),
                     detail: "synthetic grace hash step has no output schema".to_string(),
@@ -422,7 +422,7 @@ pub(super) fn emit_for_probe<'a>(
                     values.extend(probe_record.values().iter().cloned());
                     values.extend(m.values().iter().cloned());
                     if values.len() != target_schema.column_count() {
-                        return Err(PipelineError::Internal {
+                        return Err(PipelineError::PlanMismatch {
                             op: "combine",
                             node: name.to_string(),
                             detail: format!(
@@ -488,7 +488,7 @@ fn apply_on_miss(
         }),
         OnMiss::NullFields => {
             let resolver = CombineResolver::new(resolver_mapping, probe_record, None);
-            let evaluator = body_evaluator.ok_or_else(|| PipelineError::Internal {
+            let evaluator = body_evaluator.ok_or_else(|| PipelineError::PlanMismatch {
                 op: "combine",
                 node: name.to_string(),
                 detail: "grace hash on_miss: null_fields with no body program".to_string(),
@@ -512,7 +512,7 @@ fn apply_on_miss(
                     sink.push_row(rec, rn)
                 }
                 Ok(EvalResult::Skip(SkipReason::Filtered | SkipReason::Duplicate)) => Ok(()),
-                Ok(EvalResult::EmitMany { .. }) => Err(PipelineError::Internal {
+                Ok(EvalResult::EmitMany { .. }) => Err(PipelineError::PlanMismatch {
                     op: "grace_hash on_miss body",
                     node: name.to_string(),
                     detail: "emit_each fan-out is not supported in a combine body".into(),

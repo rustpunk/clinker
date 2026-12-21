@@ -70,11 +70,31 @@ pub enum PipelineError {
     /// Multiple errors collected from parallel writer threads.
     /// DataFusion `Collection` pattern (PR #14439).
     Multiple(Vec<PipelineError>),
-    /// Plan-time invariant violated at runtime — Clinker bug, not a data
-    /// error. ALWAYS aborts the run regardless of `ErrorStrategy::Continue`.
+    /// Runtime invariant violated — Clinker bug, not a data error. ALWAYS
+    /// aborts the run regardless of `ErrorStrategy::Continue`. Classifies as
+    /// `runtime.invariant.unknown`; use [`Self::PlanMismatch`] when compiled
+    /// plan and runtime state disagree, [`Self::DispatchMismatch`] for wrong
+    /// node kinds at a dispatcher, and [`Self::PoisonedState`] for poisoned
+    /// locks.
     /// Mirrors DataFusion's `internal_err!` macro and PR #9241 / #12086
     /// post-mortem on unreachable-arm panics in long-lived executors.
     Internal {
+        op: &'static str,
+        node: String,
+        detail: String,
+    },
+    /// Compiled plan and runtime state disagree — Clinker bug, not a data
+    /// error. ALWAYS aborts the run regardless of `ErrorStrategy::Continue`.
+    /// Classifies as `runtime.invariant.plan_mismatch`.
+    PlanMismatch {
+        op: &'static str,
+        node: String,
+        detail: String,
+    },
+    /// Shared runtime lock or state was poisoned and is unavailable. ALWAYS
+    /// aborts the run regardless of `ErrorStrategy::Continue`. Classifies as
+    /// `runtime.invariant.poisoned_state`.
+    PoisonedState {
         op: &'static str,
         node: String,
         detail: String,
@@ -424,15 +444,23 @@ impl PipelineError {
     /// Return the stable machine classification owned by this typed failure.
     ///
     /// Other variants continue through their existing edge-specific adapters;
-    /// the dispatcher mismatch is intentionally registered here so every edge
-    /// uses one code/category/retry tuple without parsing rendered prose.
+    /// the internal invariant variants are registered here so every edge uses
+    /// one code/category/retry tuple without parsing rendered prose.
     pub fn failure_classification(&self) -> Option<clinker_core_types::FailureClassification> {
-        match self {
-            Self::DispatchMismatch { .. } => clinker_core_types::FailureClassification::for_code(
-                "runtime.invariant.dispatch_mismatch",
-            ),
-            _ => None,
-        }
+        let code = match self {
+            Self::DispatchMismatch { .. } => "runtime.invariant.dispatch_mismatch",
+            Self::PlanMismatch { .. }
+            | Self::SchemaMismatch { .. }
+            | Self::CompositionBodyMissing { .. }
+            | Self::CompositionUnknownPort { .. }
+            | Self::CompositionDepthExceeded { .. } => "runtime.invariant.plan_mismatch",
+            Self::PoisonedState { .. } => "runtime.invariant.poisoned_state",
+            Self::Internal { .. } | Self::MergeSortOrderViolation { .. } => {
+                "runtime.invariant.unknown"
+            }
+            _ => return None,
+        };
+        clinker_core_types::FailureClassification::for_code(code)
     }
 
     /// Bound the sole authored value retained by a dispatch mismatch, and
@@ -550,6 +578,12 @@ impl fmt::Display for PipelineError {
             }
             Self::Internal { op, node, detail } => {
                 write!(f, "internal error in {op} '{node}': {detail}")
+            }
+            Self::PlanMismatch { op, node, detail } => {
+                write!(f, "internal plan mismatch in {op} '{node}': {detail}")
+            }
+            Self::PoisonedState { op, node, detail } => {
+                write!(f, "internal poisoned state in {op} '{node}': {detail}")
             }
             Self::DispatchMismatch {
                 dispatcher,

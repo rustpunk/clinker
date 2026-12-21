@@ -126,6 +126,17 @@ destination and does not establish rollback.
 | Continuation refused after delivery failed | `runtime.resource.delivery_poisoned` | `infrastructure` |
 | Resource finalized or ownership authority violated | `runtime.invariant.unknown` | `internal_invariant` |
 
+Internal invariant failures exit with code `1`, carry `internal_invariant`
+category and `policy_required` retry advice, and distinguish the violated
+contract rather than reporting every internal error as a plan mismatch:
+
+| Invariant condition | Failure code | Category | Retry advice |
+|---|---|---|---|
+| Compiled plan and runtime state disagree | `runtime.invariant.plan_mismatch` | `internal_invariant` | `policy_required` |
+| Runtime dispatcher received an unexpected compiled node kind | `runtime.invariant.dispatch_mismatch` | `internal_invariant` | `policy_required` |
+| Shared runtime lock or state is poisoned and unavailable | `runtime.invariant.poisoned_state` | `internal_invariant` | `policy_required` |
+| Other internal execution invariant failed | `runtime.invariant.unknown` | `internal_invariant` | `policy_required` |
+
 Explicit resource cancellation is an aborted run, reported as `cancelled` in
 machine mode with exit `130` and no failure classification. It does not depend
 on telemetry delivery or a pending shutdown signal. A genuine resource or data

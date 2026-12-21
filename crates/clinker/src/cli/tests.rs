@@ -404,6 +404,119 @@ fn classify_dispatch_mismatch() {
 }
 
 #[test]
+fn classify_internal_invariants_distinguish_plan_poison_and_unknown() {
+    use clinker_core_types::{FailureCategory, RetryAdvice};
+    use clinker_record::SchemaBuilder;
+
+    let schema = SchemaBuilder::new().with_field("id").build();
+    let cases = [
+        (
+            PipelineError::Internal {
+                op: "executor",
+                node: "stage".to_owned(),
+                detail: "worker thread panicked".to_owned(),
+            },
+            "runtime.invariant.unknown",
+            "internal execution invariant failed",
+            "internal error in executor 'stage': worker thread panicked",
+        ),
+        (
+            PipelineError::MergeSortOrderViolation {
+                message: "out of order merge key".to_owned(),
+            },
+            "runtime.invariant.unknown",
+            "internal execution invariant failed",
+            "spill-merge sort-order violation: out of order merge key",
+        ),
+        (
+            PipelineError::PlanMismatch {
+                op: "order_contract",
+                node: "src".to_owned(),
+                detail: "missing compiled source order proof".to_owned(),
+            },
+            "runtime.invariant.plan_mismatch",
+            "compiled plan and runtime state disagree",
+            "internal plan mismatch in order_contract 'src': missing compiled source order proof",
+        ),
+        (
+            PipelineError::SchemaMismatch {
+                expected: schema.clone(),
+                actual: schema,
+                operator_name: "norm".to_owned(),
+                operator_kind: "transform",
+                upstream_name: "src".to_owned(),
+            },
+            "runtime.invariant.plan_mismatch",
+            "compiled plan and runtime state disagree",
+            "E314 Schema mismatch",
+        ),
+        (
+            PipelineError::CompositionBodyMissing {
+                composition_name: "comp".to_owned(),
+            },
+            "runtime.invariant.plan_mismatch",
+            "compiled plan and runtime state disagree",
+            "body handle resolves to no entry in composition_bodies",
+        ),
+        (
+            PipelineError::CompositionUnknownPort {
+                composition_name: "comp".to_owned(),
+                port_name: "in".to_owned(),
+            },
+            "runtime.invariant.plan_mismatch",
+            "compiled plan and runtime state disagree",
+            "input port 'in' has no body-side consumer",
+        ),
+        (
+            PipelineError::CompositionDepthExceeded {
+                composition_name: "comp".to_owned(),
+                depth: 17,
+            },
+            "runtime.invariant.plan_mismatch",
+            "compiled plan and runtime state disagree",
+            "E112 runtime composition recursion depth exceeded",
+        ),
+        (
+            PipelineError::PoisonedState {
+                op: "executor",
+                node: "src".to_owned(),
+                detail: "stable source_vars RwLock poisoned".to_owned(),
+            },
+            "runtime.invariant.poisoned_state",
+            "shared runtime state is unavailable",
+            "internal poisoned state in executor 'src': stable source_vars RwLock poisoned",
+        ),
+    ];
+
+    for (error, expected_code, expected_msg, expected_display) in cases {
+        let classification = classify_pipeline_error(&error);
+        assert_eq!(
+            Some(classification.clone()),
+            error.failure_classification(),
+            "CLI and PipelineError classifications must match for {error:?}"
+        );
+        assert_eq!(classification.code(), expected_code, "{error:?}");
+        assert_eq!(classification.message(), expected_msg, "{error:?}");
+        assert_eq!(
+            classification.category(),
+            FailureCategory::InternalInvariant,
+            "{error:?}"
+        );
+        assert_eq!(
+            classification.retry_advice(),
+            RetryAdvice::PolicyRequired,
+            "{error:?}"
+        );
+        assert_eq!(pipeline_error_exit_code(&error), 1, "{error:?}");
+        assert!(
+            error.to_string().contains(expected_display),
+            "expected Display to contain {expected_display:?}, got {}",
+            error
+        );
+    }
+}
+
+#[test]
 fn runtime_failure_classification_distinguishes_policy_from_transience() {
     use clinker_core_types::RetryAdvice;
     use clinker_plan::runtime_error::{

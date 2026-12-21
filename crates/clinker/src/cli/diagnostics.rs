@@ -16,6 +16,8 @@ pub(crate) fn pipeline_error_exit_code(error: &PipelineError) -> u8 {
         | PipelineError::OverlayDiagnostics(_)
         | PipelineError::Compilation { .. }
         | PipelineError::Internal { .. }
+        | PipelineError::PlanMismatch { .. }
+        | PipelineError::PoisonedState { .. }
         | PipelineError::DispatchMismatch { .. }
         | PipelineError::SortOrderViolation { .. }
         | PipelineError::MergeSortOrderViolation { .. }
@@ -134,12 +136,15 @@ pub(crate) fn classify_pipeline_error(
         | PipelineError::PlanDiagnostics { .. }
         | PipelineError::OverlayDiagnostics(_)
         | PipelineError::Compilation { .. } => registered("admission.configuration.invalid"),
-        PipelineError::Internal { .. }
-        | PipelineError::MergeSortOrderViolation { .. }
+        PipelineError::Internal { .. } | PipelineError::MergeSortOrderViolation { .. } => {
+            registered("runtime.invariant.unknown")
+        }
+        PipelineError::PlanMismatch { .. }
         | PipelineError::CompositionDepthExceeded { .. }
         | PipelineError::CompositionBodyMissing { .. }
         | PipelineError::CompositionUnknownPort { .. }
         | PipelineError::SchemaMismatch { .. } => registered("runtime.invariant.plan_mismatch"),
+        PipelineError::PoisonedState { .. } => registered("runtime.invariant.poisoned_state"),
         PipelineError::DispatchMismatch { .. } => {
             error.failure_classification().unwrap_or_else(|| {
                 FailureClassification::unknown_internal(

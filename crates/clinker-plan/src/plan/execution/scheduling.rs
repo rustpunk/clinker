@@ -574,7 +574,7 @@ pub fn assert_order_contract(
     if promised == OutputOrderPromise::Unordered || promised == advertised {
         Ok(())
     } else {
-        Err(PipelineError::Internal {
+        Err(PipelineError::PlanMismatch {
             op: "order_contract",
             node: node.name().to_string(),
             detail: format!(
@@ -678,7 +678,7 @@ impl ExecutionPlanDag {
                 if resolved.is_none() {
                     continue;
                 }
-                return Err(PipelineError::Internal {
+                return Err(PipelineError::PlanMismatch {
                     op: "order_contract",
                     node: name.clone(),
                     detail: "compiled Source has no matching source body".to_string(),
@@ -732,7 +732,7 @@ impl ExecutionPlanDag {
                 .neighbors_directed(idx, petgraph::Direction::Incoming)
                 .collect();
             let Some(&primary_parent) = parent_indices.first() else {
-                return Err(PipelineError::Internal {
+                return Err(PipelineError::PlanMismatch {
                     op: "order_contract",
                     node: node.name().to_string(),
                     detail: "order-dependent consumer has no upstream edge".to_string(),
@@ -868,7 +868,7 @@ impl ExecutionPlanDag {
                     continue;
                 }
                 let output_idx = self.index_of_or_scan(consumer.node).ok_or_else(|| {
-                    PipelineError::Internal {
+                    PipelineError::PlanMismatch {
                         op: "writer_boundary",
                         node: format!("{:?}", consumer.node),
                         detail: "compiled writer consumer has no live DAG node".to_string(),
@@ -881,7 +881,7 @@ impl ExecutionPlanDag {
                     ..
                 } = &self.graph[output_idx]
                 else {
-                    return Err(PipelineError::Internal {
+                    return Err(PipelineError::PlanMismatch {
                         op: "writer_boundary",
                         node: self.graph[output_idx].name().to_string(),
                         detail: "consumer registry classified a non-Sink node as a physical writer boundary"
@@ -1319,7 +1319,7 @@ impl ExecutionPlanDag {
                 .node_properties
                 .get(&parent_idx)
                 .cloned()
-                .ok_or_else(|| PipelineError::Internal {
+                .ok_or_else(|| PipelineError::PlanMismatch {
                     op: "aggregation",
                     node: name.clone(),
                     detail: "parent node has no computed NodeProperties".to_string(),
@@ -1521,7 +1521,7 @@ fn compile_source_order(
             .iter()
             .enumerate()
             .find(|(_, column)| column.name == field.field)
-            .ok_or_else(|| PipelineError::Internal {
+            .ok_or_else(|| PipelineError::PlanMismatch {
                 op: "order_contract",
                 node: source_name.to_string(),
                 detail: format!(
@@ -1656,7 +1656,7 @@ fn resolve_fields_for_node(
                 .iter()
                 .find(|field| field.field == requested.field)
             else {
-                return Err(PipelineError::Internal {
+                return Err(PipelineError::PlanMismatch {
                     op: "order_contract",
                     node: node.name().to_string(),
                     detail: format!(
@@ -1679,16 +1679,17 @@ fn resolve_fields_for_node(
     let schema = node.output_schema_in(dag);
     let mut resolved = Vec::with_capacity(sort_fields.len());
     for field in sort_fields {
-        let field_index = schema
-            .index(&field.field)
-            .ok_or_else(|| PipelineError::Internal {
-                op: "order_contract",
-                node: node.name().to_string(),
-                detail: format!(
-                    "sort field '{}' is absent from the producer's compiled schema",
-                    field.field
-                ),
-            })?;
+        let field_index =
+            schema
+                .index(&field.field)
+                .ok_or_else(|| PipelineError::PlanMismatch {
+                    op: "order_contract",
+                    node: node.name().to_string(),
+                    detail: format!(
+                        "sort field '{}' is absent from the producer's compiled schema",
+                        field.field
+                    ),
+                })?;
         resolved.push(ResolvedSortField {
             field: field.field.clone(),
             field_index,

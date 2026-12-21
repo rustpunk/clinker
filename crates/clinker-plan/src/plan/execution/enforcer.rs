@@ -129,7 +129,7 @@ impl ExecutionPlanDag {
         for boundary in &mut contract.writer_boundaries {
             let producer_idx = self
                 .index_of_or_scan(boundary.producer.producer)
-                .ok_or_else(|| PipelineError::Internal {
+                .ok_or_else(|| PipelineError::PlanMismatch {
                     op: "writer_boundary_order",
                     node: boundary.output_name.clone(),
                     detail: "compiled writer producer has no live post-rewrite DAG node"
