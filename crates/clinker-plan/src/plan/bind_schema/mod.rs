@@ -408,6 +408,10 @@ pub(crate) struct BindContext<'a> {
     /// Provided-type passes discard warnings, but still check errors for
     /// E000. Their nested calls may reuse successful warning-bearing checks.
     pub warnings_discarded: bool,
+    /// True while binding a composition body's provided-type pass (PASS 2),
+    /// whose nested calls were already contract-checked in PASS 1. Skipping
+    /// nested PASS 1 avoids O(2^d) re-checking across chains of narrowed columns.
+    pub in_provided_pass: bool,
     /// The body nodes the composition being bound names as its outputs;
     /// empty at the top level.
     pub body_outputs: HashSet<String>,
@@ -494,6 +498,7 @@ pub fn bind_schema(
         resource_catalog: &resource_catalog,
         passed_contract_checks: Vec::new(),
         warnings_discarded: false,
+        in_provided_pass: false,
         body_outputs: HashSet::new(),
         body_ports: Vec::new(),
         verifying: false,

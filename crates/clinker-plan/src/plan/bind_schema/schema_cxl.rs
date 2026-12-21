@@ -1252,20 +1252,18 @@ const CONVERTIBLE_TYPES: [Type; 7] = [
     Type::DateTime,
 ];
 
-/// Whether a value of type `provided` can be converted to `needed` at all.
-/// A string may hold any value, so it may convert to every type, depending
-/// on its values; every value converts to a string; numbers convert to one
-/// another, and dates to date-times and back. A date never converts to a
-/// number or a yes/no, nor a number or a yes/no to a date, so a conversion
-/// between them fails on every row.
-fn may_convert(provided: &Type, needed: &Type) -> bool {
+/// Whether a value of type `provided` can be converted to `needed` via the
+/// strict CXL conversion methods (`crates/cxl/src/eval/builtins_impl.rs`).
+/// Every value converts to a string; strings (and untyped `any`) may convert
+/// to every target type; numeric types convert to one another; `bool` converts
+/// to `int` or `bool`; and `int` converts to `bool`. `Date` and `DateTime`
+/// have no strict conversion from themselves or each other.
+pub(super) fn may_convert(provided: &Type, needed: &Type) -> bool {
     let numeric = |ty: &Type| matches!(ty, Type::Int | Type::Float | Type::Decimal);
-    let dated = |ty: &Type| matches!(ty, Type::Date | Type::DateTime);
     match (provided.unwrap_nullable(), needed) {
-        (_, Type::String) | (Type::String | Type::Any | Type::Null, _) => true,
-        (from, to) if from == to => true,
+        (_, Type::String) | (Type::String | Type::Any, _) => true,
         (from, to) if numeric(from) && numeric(to) => true,
-        (from, to) if dated(from) && dated(to) => true,
+        (Type::Bool, Type::Int | Type::Bool) | (Type::Int, Type::Bool) => true,
         _ => false,
     }
 }

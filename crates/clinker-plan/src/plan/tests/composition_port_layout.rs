@@ -4237,3 +4237,746 @@ fn two_calls_feeding_each_other_are_refused_at_compile_time() {
         "composition node \"a\": input port \"inp\" binds to \"b\" which has no bound schema"
     );
 }
+
+// ─── Regression tests for P4A/P4B audit fixes ───────────────────────
+
+#[test]
+fn distinct_nullable_column_chain_stays_within_quadratic_bind_budget() {
+    let depth = 20usize;
+    let schema_lines: String = (1..=depth)
+        .map(|i| format!("        - {{ name: v{i}, type: int }}\n"))
+        .collect();
+    let pipeline = format!(
+        r#"
+pipeline:
+  name: distinct_nullable_chain
+nodes:
+  - type: source
+    name: src
+    config:
+      name: src
+      type: csv
+      path: in.csv
+      schema:
+{schema_lines}  - type: composition
+    name: call
+    input: src
+    use: ../compositions/l1.comp.yaml
+    inputs:
+      inp: src
+  - type: sink
+    name: out
+    input: call
+    config:
+      name: out
+      type: csv
+      path: out.csv
+"#
+    );
+    let files: Vec<(String, String)> = (1..=depth)
+        .map(|level| {
+            let file = format!("compositions/l{level}.comp.yaml");
+            let body = if level == depth {
+                format!(
+                    r#"  - type: transform
+    name: last
+    input: inp
+    config:
+      cxl: |
+        emit out_val = v{level} ?? 0
+"#
+                )
+            } else {
+                format!(
+                    r#"  - type: composition
+    name: last
+    input: inp
+    use: ./l{}.comp.yaml
+    inputs:
+      inp: inp
+"#,
+                    level + 1
+                )
+            };
+            let mut decls: Vec<String> = Vec::with_capacity(depth - level + 1);
+            decls.push(format!("{{ name: v{level}, type: {{ nullable: int }} }}"));
+            for j in (level + 1)..=depth {
+                decls.push(format!("{{ name: v{j}, type: int }}"));
+            }
+            let decl_refs: Vec<&str> = decls.iter().map(String::as_str).collect();
+            (file, comp_declaring(&decl_refs, &body))
+        })
+        .collect();
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(path, contents)| (path.as_str(), contents.as_str()))
+        .collect();
+    let binds = body_binds_in(&pipeline, &refs);
+    assert!(
+        binds <= 500,
+        "20-level chain with distinct nullable columns must stay bounded (got {binds} body_binds)"
+    );
+}
+
+#[test]
+fn nested_no_input_composition_ignores_placeholder_header_input() {
+    let pipeline = r#"
+pipeline:
+  name: nested_no_input
+nodes:
+  - type: composition
+    name: outer
+    input: none
+    use: ../compositions/outer.comp.yaml
+    inputs: {}
+    resources: { own_data: shared }
+  - type: sink
+    name: out
+    input: outer
+    config:
+      name: out
+      type: csv
+      path: out.csv
+"#;
+    let outer = r#"_compose:
+  name: outer
+  inputs: {}
+  outputs:
+    out: inner
+  config_schema: {}
+  resources_schema:
+    own_data: { kind: file, required: true }
+
+nodes:
+  - type: composition
+    name: inner
+    input: none
+    use: ./inner.comp.yaml
+    inputs: {}
+    resources: { own_data: shared }
+"#;
+    let inner = r#"_compose:
+  name: inner
+  inputs: {}
+  outputs:
+    out: last
+  config_schema: {}
+  resources_schema:
+    own_data: { kind: file, required: true }
+
+nodes:
+  - type: source
+    name: src
+    config:
+      name: src
+      type: csv
+      resource: own_data
+      schema:
+        - { name: id, type: int }
+  - type: transform
+    name: last
+    input: src
+    config:
+      cxl: |
+        emit doubled = id * 2
+"#;
+    compile_in(
+        pipeline,
+        &[
+            ("compositions/outer.comp.yaml", outer),
+            ("compositions/inner.comp.yaml", inner),
+            ("data/in.csv", "id\n1\n"),
+            (
+                "clinker.toml",
+                "[catalog.resources.shared]\nkind = \"file\"\npath = \"data/in.csv\"\naccess = \"read\"\n",
+            ),
+        ],
+    )
+    .unwrap_or_else(|diags| {
+        panic!(
+            "nested no-input composition should compile: {:#?}",
+            describe(&diags)
+        )
+    });
+}
+
+#[test]
+fn placeholder_header_input_naming_unbound_optional_port_is_ignored() {
+    let inner = r#"_compose:
+  name: inner
+  inputs:
+    inp:
+      schema:
+        - { name: v, type: int }
+    opt:
+      required: false
+      schema:
+        - { name: note, type: string }
+  outputs:
+    out: last
+  config_schema: {}
+
+nodes:
+  - type: transform
+    name: last
+    input: inp
+    config:
+      cxl: |
+        emit doubled = v * 2
+"#;
+    let outer = r#"_compose:
+  name: c
+  inputs:
+    inp:
+      schema:
+        - { name: v, type: int }
+    opt:
+      required: false
+      schema:
+        - { name: note, type: string }
+  outputs:
+    out: last
+  config_schema: {}
+
+nodes:
+  - type: composition
+    name: last
+    input: opt
+    use: ./inner.comp.yaml
+    inputs:
+      inp: inp
+"#;
+    compile_in(
+        PIPELINE,
+        &[
+            ("compositions/c.comp.yaml", outer),
+            ("compositions/inner.comp.yaml", inner),
+        ],
+    )
+    .unwrap_or_else(|diags| {
+        panic!(
+            "placeholder header.input naming an unbound optional port must be ignored: {:#?}",
+            describe(&diags)
+        )
+    });
+}
+
+#[test]
+fn e102_does_not_offer_to_int_for_date_column() {
+    let pipeline = PIPELINE.replace(
+        "        - { name: v, type: int }\n",
+        "        - { name: d, type: date }\n",
+    );
+    let composition = comp_declaring(
+        &["{ name: d, type: int }"],
+        r#"  - type: transform
+    name: last
+    input: inp
+    config:
+      cxl: |
+        emit x = d + 1
+"#,
+    );
+    let Err(diags) = compile_in(&pipeline, &[("compositions/c.comp.yaml", &composition)]) else {
+        panic!("date provided to int port must fail with E102");
+    };
+    let e102 = diags
+        .iter()
+        .find(|d| d.code == "E102")
+        .unwrap_or_else(|| panic!("expected E102, got {:#?}", describe(&diags)));
+    let help = e102.help.as_deref().unwrap_or_default();
+    assert!(
+        !help.contains("to_int()"),
+        "E102 must not offer d.to_int() for date -> int: {help}"
+    );
+}
+
+#[test]
+fn e200_does_not_offer_to_datetime_for_date_column() {
+    let pipeline = PIPELINE.replace(
+        "        - { name: v, type: int }\n",
+        "        - { name: d, type: date }\n",
+    );
+    let composition = comp_declaring(
+        &["{ name: d, type: any }"],
+        r#"  - type: transform
+    name: last
+    input: inp
+    config:
+      cxl: |
+        emit x = d == $pipeline.start_time
+"#,
+    );
+    let Err(diags) = compile_in(&pipeline, &[("compositions/c.comp.yaml", &composition)]) else {
+        panic!("date == datetime must fail with E200");
+    };
+    let e200 = diags
+        .iter()
+        .find(|d| d.code == "E200")
+        .unwrap_or_else(|| panic!("expected E200, got {:#?}", describe(&diags)));
+    let help = e200.help.as_deref().unwrap_or_default();
+    assert!(
+        !help.contains("to_datetime()"),
+        "E200 must not offer d.to_datetime() for date -> date_time: {help}"
+    );
+}
+
+#[test]
+fn w101_ignores_undeclared_column_on_unrelated_input_port() {
+    let pipeline = r#"
+pipeline:
+  name: unrelated_port_w101
+nodes:
+  - type: source
+    name: src_a
+    config:
+      name: src_a
+      type: csv
+      path: a.csv
+      schema:
+        - { name: id, type: int }
+        - { name: tag, type: string }
+  - type: source
+    name: src_b
+    config:
+      name: src_b
+      type: csv
+      path: b.csv
+      schema:
+        - { name: id, type: int }
+  - type: composition
+    name: call
+    input: src_a
+    use: ../compositions/c.comp.yaml
+    inputs:
+      a: src_a
+      b: src_b
+  - type: sink
+    name: out
+    input: call
+    config:
+      name: out
+      type: csv
+      path: out.csv
+"#;
+    let composition = r#"_compose:
+  name: c
+  inputs:
+    a:
+      schema:
+        - { name: id, type: int }
+    b:
+      schema:
+        - { name: id, type: int }
+  outputs:
+    out_a: pass_a
+    out_b: make_b
+  config_schema: {}
+
+nodes:
+  - type: transform
+    name: pass_a
+    input: a
+    config:
+      cxl: |
+        emit x = id
+  - type: transform
+    name: make_b
+    input: b
+    config:
+      cxl: |
+        emit tag = "generated"
+"#;
+    let diags = bind_in(pipeline, &[("compositions/c.comp.yaml", composition)]);
+    let w101: Vec<_> = diags.iter().filter(|d| d.code == "W101").collect();
+    assert!(
+        w101.is_empty(),
+        "unrelated port `a` carrying undeclared `tag` must not trigger W101 on `out_b`: {:#?}",
+        describe(&diags)
+    );
+}
+
+#[test]
+fn body_sink_join_values_referencing_undeclared_column_triggers_e169() {
+    let pipeline = PIPELINE.replace(
+        "        - { name: wt, type: int }\n",
+        "        - { name: wt, type: int }\n        - { name: tags, type: string, multiple: true }\n",
+    );
+    let composition = comp(
+        r#"  - type: transform
+    name: last
+    input: inp
+    config:
+      cxl: |
+        emit doubled = v * 2
+  - type: sink
+    name: side_out
+    input: last
+    config:
+      name: side_out
+      type: csv
+      path: side.csv
+      join_values:
+        - tags
+"#,
+    );
+    let Err(diags) = compile_in(&pipeline, &[("compositions/c.comp.yaml", &composition)]) else {
+        panic!("body sink join_values naming undeclared column must fail with E169");
+    };
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "E169" && d.message.contains("tags")),
+        "expected E169 naming `tags`, got {:#?}",
+        describe(&diags)
+    );
+}
+
+#[test]
+fn body_sink_schema_referencing_undeclared_column_triggers_e169() {
+    let composition = comp(
+        r#"  - type: transform
+    name: last
+    input: inp
+    config:
+      cxl: |
+        emit doubled = v * 2
+  - type: sink
+    name: side_out
+    input: last
+    config:
+      name: side_out
+      type: csv
+      path: side.csv
+      schema:
+        - { name: order_id, type: string }
+"#,
+    );
+    let Err(diags) = compile(&composition) else {
+        panic!("body sink schema naming undeclared column must fail with E169");
+    };
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "E169" && d.message.contains("order_id")),
+        "expected E169 naming `order_id`, got {:#?}",
+        describe(&diags)
+    );
+}
+
+#[test]
+fn body_combine_reading_same_undeclared_column_on_both_ports_reports_both_e169() {
+    let pipeline = r#"
+pipeline:
+  name: combine_dup_e169
+nodes:
+  - type: source
+    name: src_a
+    config:
+      name: src_a
+      type: csv
+      path: a.csv
+      schema:
+        - { name: id, type: int }
+        - { name: extra, type: string }
+  - type: source
+    name: src_b
+    config:
+      name: src_b
+      type: csv
+      path: b.csv
+      schema:
+        - { name: id, type: int }
+        - { name: extra, type: string }
+  - type: composition
+    name: call
+    input: src_a
+    use: ../compositions/c.comp.yaml
+    inputs:
+      a: src_a
+      b: src_b
+  - type: sink
+    name: out
+    input: call
+    config:
+      name: out
+      type: csv
+      path: out.csv
+"#;
+    let composition = r#"_compose:
+  name: c
+  inputs:
+    a:
+      schema:
+        - { name: id, type: int }
+    b:
+      schema:
+        - { name: id, type: int }
+  outputs:
+    out: last
+  config_schema: {}
+
+nodes:
+  - type: combine
+    name: last
+    input:
+      a: a
+      b: b
+    config:
+      where: "a.id == b.id"
+      match: first
+      on_miss: null_fields
+      propagate_ck: driver
+      cxl: |
+        emit ea = a.extra
+        emit eb = b.extra
+"#;
+    let Err(diags) = compile_in(pipeline, &[("compositions/c.comp.yaml", composition)]) else {
+        panic!("reading undeclared a.extra and b.extra must fail with two E169s");
+    };
+    let e169: Vec<_> = diags.iter().filter(|d| d.code == "E169").collect();
+    assert_eq!(
+        e169.len(),
+        2,
+        "expected E169 for both port `a` and port `b`, got {:#?}",
+        describe(&diags)
+    );
+    assert!(
+        e169.iter().any(|d| d.message.contains("input port `a`")),
+        "missing E169 for port `a`: {:#?}",
+        describe(&diags)
+    );
+    assert!(
+        e169.iter().any(|d| d.message.contains("input port `b`")),
+        "missing E169 for port `b`: {:#?}",
+        describe(&diags)
+    );
+}
+
+#[test]
+fn scope_fixes_cap_trials_at_max_and_preserve_plain_help() {
+    let count = 18usize;
+    let port_cols: String = (1..=count)
+        .map(|i| format!("        - {{ name: c{i}, type: int }}\n"))
+        .collect();
+    let pipeline = r#"
+pipeline:
+  name: scope_fix_cap
+nodes:
+  - type: source
+    name: src
+    config:
+      name: src
+      type: csv
+      path: in.csv
+      schema:
+        - { name: id, type: int }
+  - type: composition
+    name: call
+    input: src
+    use: ../compositions/c.comp.yaml
+    inputs:
+      inp: src
+  - type: sink
+    name: out
+    input: call
+    config:
+      name: out
+      type: csv
+      path: out.csv
+"#;
+    let composition = format!(
+        r#"_compose:
+  name: c
+  inputs:
+    inp:
+      schema:
+{port_cols}  outputs:
+    out: last
+  config_schema: {{}}
+
+nodes:
+  - type: transform
+    name: last
+    input: inp
+    config:
+      cxl: |
+        emit x = c1
+"#
+    );
+    let Err(diags) = compile_in(pipeline, &[("compositions/c.comp.yaml", &composition)]) else {
+        panic!("18 missing columns must fail with E102");
+    };
+    let e102: Vec<_> = diags.iter().filter(|d| d.code == "E102").collect();
+    assert_eq!(e102.len(), count, "{:#?}", describe(&diags));
+    let with_paste = e102
+        .iter()
+        .filter(|d| {
+            d.help
+                .as_deref()
+                .is_some_and(|h| h.contains(": `- { name: c"))
+        })
+        .count();
+    let plain_only = e102
+        .iter()
+        .filter(|d| {
+            d.help
+                .as_deref()
+                .is_some_and(|h| !h.is_empty() && !h.contains(": `"))
+        })
+        .count();
+    assert_eq!(
+        with_paste,
+        16,
+        "at most MAX_FIX_TRIALS (16) scope fixes should be trialed: {:#?}",
+        describe(&diags)
+    );
+    assert_eq!(
+        plain_only,
+        count - 16,
+        "remaining diagnostics must keep plain-sentence help: {:#?}",
+        describe(&diags)
+    );
+}
+
+#[test]
+fn offer_port_bindings_caps_shared_trial_budget_and_preserves_plain_help() {
+    let count = 18usize;
+    let ports_yaml: String = (1..=count)
+        .map(|i| format!("    p{i}:\n      schema:\n        - {{ name: v, type: int }}\n"))
+        .collect();
+    let nodes_yaml: String = (1..=count)
+        .map(|i| {
+            format!(
+                "  - type: transform\n    name: t{i}\n    input: p{i}\n    config:\n      cxl: |\n        emit x = v\n"
+            )
+        })
+        .collect();
+    let composition = format!(
+        r#"_compose:
+  name: c
+  inputs:
+{ports_yaml}  outputs:
+    out: t1
+  config_schema: {{}}
+
+nodes:
+{nodes_yaml}"#
+    );
+    let pipeline = r#"
+pipeline:
+  name: port_binding_cap
+nodes:
+  - type: source
+    name: src
+    config:
+      name: src
+      type: csv
+      path: in.csv
+      schema:
+        - { name: v, type: int }
+  - type: composition
+    name: call
+    input: src
+    use: ../compositions/c.comp.yaml
+    inputs: {}
+  - type: sink
+    name: out
+    input: call
+    config:
+      name: out
+      type: csv
+      path: out.csv
+"#;
+    let Err(diags) = compile_in(pipeline, &[("compositions/c.comp.yaml", &composition)]) else {
+        panic!("18 unbound ports must fail with E104");
+    };
+    let e104: Vec<_> = diags.iter().filter(|d| d.code == "E104").collect();
+    assert_eq!(e104.len(), count, "{:#?}", describe(&diags));
+    let with_paste = e104
+        .iter()
+        .filter(|d| d.help.as_deref().is_some_and(|h| h.contains(": `p")))
+        .count();
+    let plain_only = e104
+        .iter()
+        .filter(|d| {
+            d.help
+                .as_deref()
+                .is_some_and(|h| !h.is_empty() && !h.contains(": `"))
+        })
+        .count();
+    assert_eq!(
+        with_paste,
+        16,
+        "at most MAX_FIX_TRIALS (16) port binding trials should run: {:#?}",
+        describe(&diags)
+    );
+    assert_eq!(
+        plain_only,
+        count - 16,
+        "remaining E104 diagnostics must keep plain-sentence help: {:#?}",
+        describe(&diags)
+    );
+}
+
+#[test]
+fn body_fixes_cap_shared_trial_budget_and_preserve_plain_help() {
+    let count = 18usize;
+    let nodes_yaml: String = (1..=count)
+        .map(|i| {
+            format!(
+                "  - type: transform\n    name: t{i}\n    input: missing\n    config:\n      cxl: |\n        emit x = v\n"
+            )
+        })
+        .collect();
+    let composition = format!(
+        r#"_compose:
+  name: c
+  inputs:
+    inp:
+      schema:
+        - {{ name: v, type: int }}
+  outputs:
+    out: t1
+  config_schema: {{}}
+
+nodes:
+{nodes_yaml}"#
+    );
+    let Err(diags) = compile(&composition) else {
+        panic!("18 nodes reading missing input must fail with E102");
+    };
+    let faults: Vec<_> = diags
+        .iter()
+        .filter(|d| d.message.contains("missing"))
+        .collect();
+    assert_eq!(faults.len(), count, "{:#?}", describe(&diags));
+    let with_paste = faults
+        .iter()
+        .filter(|d| {
+            d.help
+                .as_deref()
+                .is_some_and(|h| h.contains(": `input: inp`"))
+        })
+        .count();
+    let plain_only = faults
+        .iter()
+        .filter(|d| {
+            d.help
+                .as_deref()
+                .is_some_and(|h| !h.is_empty() && !h.contains(": `"))
+        })
+        .count();
+    assert_eq!(
+        with_paste,
+        16,
+        "at most MAX_FIX_TRIALS (16) body input fix trials should run: {:#?}",
+        describe(&diags)
+    );
+    assert_eq!(
+        plain_only,
+        count - 16,
+        "remaining body input diagnostics must keep plain-sentence help: {:#?}",
+        describe(&diags)
+    );
+}

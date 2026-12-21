@@ -2,8 +2,8 @@
 
 use super::bind_loop::bind_schema_inner;
 use super::schema_cxl::{
-    Authored, AuthoredLine, MayBeEmpty, Rewrite, input_target, resolve_failure_diagnostic,
-    yaml_entry,
+    Authored, AuthoredLine, MayBeEmpty, Rewrite, input_target, may_convert,
+    resolve_failure_diagnostic, yaml_entry,
 };
 use super::schema_cxl::{resolve_use_path, schema_from_field_names};
 use super::validation::{
@@ -397,6 +397,7 @@ fn trial_call(
     multiple.remove(params.node_name);
     let was_verifying = std::mem::replace(&mut bind_ctx.verifying, true);
     let warnings_discarded = std::mem::replace(&mut bind_ctx.warnings_discarded, false);
+    let in_provided_pass = std::mem::replace(&mut bind_ctx.in_provided_pass, false);
     let checks = bind_ctx.passed_contract_checks.len();
     let mut tried = Vec::new();
     bind_call(
@@ -408,6 +409,7 @@ fn trial_call(
         &mut multiple,
     );
     bind_ctx.passed_contract_checks.truncate(checks);
+    bind_ctx.in_provided_pass = in_provided_pass;
     bind_ctx.warnings_discarded = warnings_discarded;
     bind_ctx.verifying = was_verifying;
     tried
@@ -562,7 +564,7 @@ fn bind_call(
             // E102 errors already pushed; each fix one prints is checked
             // by binding the calling scope with it.
             if !bind_ctx.verifying {
-                for fix in scope_fixes {
+                for fix in scope_fixes.into_iter().take(MAX_FIX_TRIALS) {
                     check_scope_fix(
                         fix,
                         &ScopeTrialAt {
@@ -1205,6 +1207,24 @@ fn bind_call(
             .get(port_name)
             .map(output_node)
             .unwrap_or_default();
+        let reaching_inputs: HashSet<&str> = {
+            let mut visited: HashSet<&str> = HashSet::new();
+            let mut queue: Vec<&str> = vec![output_node];
+            let mut inputs: HashSet<&str> = HashSet::new();
+            while let Some(name) = queue.pop() {
+                if !visited.insert(name) {
+                    continue;
+                }
+                if port_seeds.contains_key(name) {
+                    inputs.insert(name);
+                    continue;
+                }
+                if let Some(spanned) = body_file.nodes.iter().find(|n| n.value.name() == name) {
+                    queue.extend(node_input_names(&spanned.value));
+                }
+            }
+            inputs
+        };
         for (field, _) in row.fields() {
             let column = field.name.as_ref();
             if column.starts_with('$') || !matches!(row.mark_of(field), Some(ColumnMark::Own)) {
@@ -1212,6 +1232,7 @@ fn bind_call(
             }
             let Some(input) = port_seeds
                 .iter()
+                .filter(|(input, _)| reaching_inputs.contains(input.as_str()))
                 .find_map(|(input, seed)| seed.undeclared_carried(column).map(|_| input))
             else {
                 continue;
@@ -2542,6 +2563,7 @@ fn offer_port_bindings(
     let candidates = feeders.candidates(bind_ctx, rows);
     // The node each port binds to, decided by the port's first E104.
     let mut chosen: HashMap<&str, Option<String>> = HashMap::new();
+    let mut remaining_trials = MAX_FIX_TRIALS;
     for (diag, port, reader) in refused {
         let lead = match reader {
             UnboundPortReader::Node(node) => format!(
@@ -2553,25 +2575,43 @@ fn offer_port_bindings(
                  carry: add under `inputs:` of composition {call:?}"
             ),
         };
-        let offered = candidates.iter().take(MAX_FIX_TRIALS).map(|upstream| {
-            (
-                crate::plan::fix_offer::PasteFix::new(lead.clone(), format!("{port}: {upstream}")),
-                upstream.clone(),
-            )
-        });
         let Some(plain) = diags[*diag].help.clone() else {
             continue;
         };
         let help = match chosen.get(port.as_str()) {
-            Some(decided) => crate::plan::fix_offer::offer_fix(plain, "", offered, |upstream| {
-                decided.as_ref() == Some(upstream)
-            }),
+            Some(decided) => {
+                let offered = candidates.iter().map(|upstream| {
+                    (
+                        crate::plan::fix_offer::PasteFix::new(
+                            lead.clone(),
+                            format!("{port}: {upstream}"),
+                        ),
+                        upstream.clone(),
+                    )
+                });
+                crate::plan::fix_offer::offer_fix(plain, "", offered, |upstream| {
+                    decided.as_ref() == Some(upstream)
+                })
+            }
             None => {
+                if remaining_trials == 0 {
+                    continue;
+                }
+                let offered = candidates.iter().take(remaining_trials).map(|upstream| {
+                    (
+                        crate::plan::fix_offer::PasteFix::new(
+                            lead.clone(),
+                            format!("{port}: {upstream}"),
+                        ),
+                        upstream.clone(),
+                    )
+                });
                 let mut passed = None;
                 let help = crate::plan::fix_offer::offer_fix(plain, "", offered, |upstream| {
                     let Some(edited) = feeders.binding(port, upstream) else {
                         return false;
                     };
+                    remaining_trials = remaining_trials.saturating_sub(1);
                     let tried = trial_scope(
                         &ScopeTrial {
                             scope: feeders.scope,
@@ -2911,7 +2951,7 @@ fn port_type_refusal(
             )),
             None,
         ),
-        (_, Some(method)) => {
+        (_, Some(method)) if may_convert(provided, base) => {
             let plain = format!(
                 "convert `{column}` to `{declared_spelling}` in a node before the call, and feed \
                  input port `{port}` from it"
@@ -2937,7 +2977,7 @@ fn port_type_refusal(
                 None => (diag.with_help(format!("{plain}{after}")), None),
             }
         }
-        (_, None) => (
+        _ => (
             diag.with_help(format!(
                 "give `{column}` the type `{declared_spelling}` before the call{after}"
             )),
@@ -3168,18 +3208,16 @@ fn body_writer_of<'a>(
 }
 
 /// The names of the nodes `node` reads, with a port suffix stripped: its
-/// `input:` (or inputs), and for a composition call each `inputs:` port's
-/// upstream.
+/// `input:` (or inputs), and for a composition call only each `inputs:`
+/// port's upstream (ignoring the inert `header.input` placeholder).
 pub(super) fn node_input_names(node: &PipelineNode) -> Vec<&str> {
-    let mut inputs: Vec<&str> = node.direct_input_names();
-    if let PipelineNode::Composition { inputs: ports, .. } = node {
-        inputs.extend(
-            ports
-                .values()
-                .map(|upstream| upstream.split('.').next().unwrap_or(upstream)),
-        );
+    match node {
+        PipelineNode::Composition { inputs: ports, .. } => ports
+            .values()
+            .map(|upstream| upstream.split('.').next().unwrap_or(upstream))
+            .collect(),
+        _ => node.direct_input_names(),
     }
-    inputs
 }
 
 /// The order the bind walk binds `nodes` in: each node after every node of
@@ -3539,6 +3577,7 @@ pub(super) fn check_body_input_fix(
     artifacts: &CompileArtifacts,
     schema_by_name: &HashMap<String, Row>,
     declared_multiple_by_name: &HashMap<String, BTreeSet<String>>,
+    remaining_trials: &mut usize,
 ) {
     let BodyInputFix {
         diag,
@@ -3553,7 +3592,7 @@ pub(super) fn check_body_input_fix(
     };
     let offered = candidates
         .into_iter()
-        .take(MAX_FIX_TRIALS)
+        .take(*remaining_trials)
         .filter_map(|candidate| {
             let edited = with_single_input(&nodes[node], &candidate)?;
             Some((
@@ -3562,6 +3601,7 @@ pub(super) fn check_body_input_fix(
             ))
         });
     let help = crate::plan::fix_offer::offer_fix(plain, "", offered, |edited| {
+        *remaining_trials = remaining_trials.saturating_sub(1);
         let tried = trial_scope(
             &ScopeTrial {
                 scope: nodes,
@@ -3595,7 +3635,7 @@ pub(super) fn fresh_node_name(scope: &[Spanned<PipelineNode>], base: String) -> 
 }
 
 /// The most edits one help tries before it settles for its sentence.
-const MAX_FIX_TRIALS: usize = 16;
+pub(super) const MAX_FIX_TRIALS: usize = 16;
 
 /// An edit to a scope's nodes, to try in scratch state (see
 /// [`trial_scope`]).
@@ -3668,6 +3708,7 @@ fn trial_scope(
     }
     let was_verifying = std::mem::replace(&mut bind_ctx.verifying, true);
     let warnings_discarded = std::mem::replace(&mut bind_ctx.warnings_discarded, false);
+    let in_provided_pass = std::mem::replace(&mut bind_ctx.in_provided_pass, false);
     let checks = bind_ctx.passed_contract_checks.len();
     let mut tried = Vec::new();
     bind_schema_inner(
@@ -3680,6 +3721,7 @@ fn trial_scope(
         &mut multiple,
     );
     bind_ctx.passed_contract_checks.truncate(checks);
+    bind_ctx.in_provided_pass = in_provided_pass;
     bind_ctx.warnings_discarded = warnings_discarded;
     bind_ctx.verifying = was_verifying;
     tried
@@ -3928,7 +3970,7 @@ fn bind_body(
             });
         }
     };
-    if bind.contract_seeds == bind.port_seeds {
+    if bind.contract_seeds == bind.port_seeds || bind_ctx.in_provided_pass {
         let checked_from = diags.len();
         artifacts.body_binds += 1;
         bind_schema_inner(
@@ -3940,7 +3982,9 @@ fn bind_body(
             body_schema_by_name,
             body_declared_multiple_by_name,
         );
-        record_passed(bind_ctx, check, &diags[checked_from..]);
+        if !bind_ctx.in_provided_pass {
+            record_passed(bind_ctx, check, &diags[checked_from..]);
+        }
         return;
     }
     let passed_before = check.as_ref().is_some_and(|check| {
@@ -3982,6 +4026,7 @@ fn bind_body(
     let mut produced: Vec<Diagnostic> = Vec::new();
     artifacts.body_binds += 1;
     let warnings_discarded = std::mem::replace(&mut bind_ctx.warnings_discarded, true);
+    let in_provided_pass = std::mem::replace(&mut bind_ctx.in_provided_pass, true);
     bind_schema_inner(
         bind.nodes,
         bind.node_ids,
@@ -3991,6 +4036,7 @@ fn bind_body(
         body_schema_by_name,
         body_declared_multiple_by_name,
     );
+    bind_ctx.in_provided_pass = in_provided_pass;
     bind_ctx.warnings_discarded = warnings_discarded;
     if let Some(internal) =
         unchecked_instantiation_error(bind.call, contract_failed, &produced, bind.span)
@@ -4573,16 +4619,17 @@ impl BodyReads {
     /// qualifier names when the row has one, and by its bare name otherwise,
     /// which is the column the runtime reads.
     pub(super) fn refused(&self, row: &Row, node: &str, span: Span) -> Vec<Diagnostic> {
-        let mut seen: Vec<&str> = Vec::new();
+        let mut seen: Vec<(Option<&str>, &str)> = Vec::new();
         let mut out = Vec::new();
         for (qualifier, name) in &self.unresolved {
-            if seen.contains(&name.as_ref()) {
-                continue;
-            }
             let qualified_input = qualifier.as_deref().filter(|qualifier| {
                 row.field_names()
                     .any(|field| field.qualifier.as_deref() == Some(*qualifier))
             });
+            let key = (qualified_input, name.as_ref());
+            if seen.contains(&key) {
+                continue;
+            }
             let refused = match qualified_input {
                 Some(qualifier) => row
                     .undeclared_carried_qualified(qualifier, name)
@@ -4590,7 +4637,7 @@ impl BodyReads {
                 None => refuse_undeclared(row, node, name, span),
             };
             if let Some(diag) = refused {
-                seen.push(name);
+                seen.push(key);
                 out.push(diag);
             }
         }

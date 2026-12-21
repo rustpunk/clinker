@@ -2,8 +2,8 @@
 
 use super::combine::{CombineNodeBinding, bind_combine};
 use super::composition::{
-    BodyInputFix, BodyInputs, bind_order, body_input_diagnostics, check_body_input_fix,
-    node_input_names, refuse_undeclared, refuse_undeclared_names,
+    BodyInputFix, BodyInputs, MAX_FIX_TRIALS, bind_order, body_input_diagnostics,
+    check_body_input_fix, node_input_names, refuse_undeclared, refuse_undeclared_names,
 };
 use super::composition::{CompositionBindParams, bind_composition};
 use super::envelope_and_propagate::{
@@ -865,7 +865,8 @@ pub(super) fn bind_schema_inner(
                         .insert(node_id, declared_multiple);
                     let row = upstream.clone();
                     // Every column the Sink names: mapping sources, exclusions,
-                    // the split group key and the sort keys.
+                    // the split group key, the sort keys, join_values fields,
+                    // and explicit output schema column names.
                     let sink = &config.sink;
                     let mut named: Vec<String> = Vec::new();
                     if let Some(mapping) = &sink.mapping {
@@ -883,6 +884,34 @@ pub(super) fn bind_schema_inner(
                             .flatten()
                             .map(|spec| spec.clone().into_sort_field().field),
                     );
+                    let is_post_mapping_upstream = |col: &str| match &sink.mapping {
+                        Some(mapping) => {
+                            if mapping.claims_output(col) {
+                                false
+                            } else {
+                                sink.include_unmapped
+                            }
+                        }
+                        None => true,
+                    };
+                    if let Some(join_values) = &sink.join_values {
+                        named.extend(
+                            join_values
+                                .iter()
+                                .map(|entry| entry.field.as_str())
+                                .filter(|field| is_post_mapping_upstream(field))
+                                .map(str::to_string),
+                        );
+                    }
+                    if let Some(schema) = &sink.schema
+                        && let Some(cols) = schema.bound_columns()
+                    {
+                        named.extend(
+                            cols.into_iter()
+                                .map(|col| col.name)
+                                .filter(|col| is_post_mapping_upstream(col)),
+                        );
+                    }
                     if refuse_undeclared_names(
                         &row,
                         &name,
@@ -1069,7 +1098,11 @@ pub(super) fn bind_schema_inner(
     // Each fix a body input diagnostic would print is shown only once the
     // body, edited as it says, binds without the error.
     if !bind_ctx.verifying {
+        let mut remaining_trials = MAX_FIX_TRIALS;
         for fix in body_fixes {
+            if remaining_trials == 0 {
+                break;
+            }
             check_body_input_fix(
                 fix,
                 nodes,
@@ -1078,6 +1111,7 @@ pub(super) fn bind_schema_inner(
                 artifacts,
                 schema_by_name,
                 declared_multiple_by_name,
+                &mut remaining_trials,
             );
         }
     }
