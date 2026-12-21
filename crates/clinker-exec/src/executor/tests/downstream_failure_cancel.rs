@@ -164,12 +164,17 @@ impl std::io::Write for RefusingWriter {
 }
 
 fn new_arbitrator() -> Arc<MemoryArbitrator> {
-    Arc::new(MemoryArbitrator::with_policy(
+    let arb = Arc::new(MemoryArbitrator::with_policy(
         256 * 1024 * 1024,
         0.9,
         0.8,
         Box::new(NoOpPolicy),
-    ))
+    ));
+    // `run_with_readers_writers_with_arbitrator` does not apply
+    // `params.memory_test` to an externally constructed arbitrator, so disable
+    // process-RSS checks directly to avoid parallel test-binary RSS flakiness.
+    arb.read_no_process_memory();
+    arb
 }
 
 fn run_with_arb(
