@@ -312,6 +312,8 @@ struct DagExecResources {
     /// `Arc<Path>` operators spill into is derived from this guard's `path()`
     /// inside the walk, so the path handle and the liveness guard never diverge.
     spill_root: Arc<crate::executor::spill_purge::SpillDir>,
+    /// Run-scoped stop flag tripped on downstream step failure.
+    failure_stop: crate::pipeline::shutdown::FailureStop,
     /// Per-source / per-file event-time watermarks, carried through and
     /// returned in the [`DispatchOutcome`] for report roll-up.
     watermarks: crate::executor::watermark::PerSourceWatermarks,
@@ -996,6 +998,7 @@ impl PipelineExecutor {
         // the Source threads, because an order barrier sorts on it from the
         // first staged row; the walk shares the same `Arc`.
         let kernel_pool = build_kernel_pool(run_policy)?;
+        let failure_stop = crate::pipeline::shutdown::FailureStop::new();
 
         // Pipeline-scoped MemoryArbitrator. One declared `memory.limit`
         // envelopes every node-rooted arena finalize — including the
@@ -1218,6 +1221,7 @@ impl PipelineExecutor {
                 // within the documented shutdown bound; the file arm ignores
                 // it (dropped-receiver stop suffices).
                 let ingest_shutdown = params.shutdown_token.clone();
+                let ingest_failure_stop = failure_stop.clone();
                 let lifecycle_telemetry = params.telemetry_producer.clone();
                 let ingest_progress = params.progress.clone();
                 let ingest_source_runtime = source_runtime.clone();
@@ -1244,6 +1248,7 @@ impl PipelineExecutor {
                                         source_input,
                                         stream,
                                         ingest_shutdown,
+                                        ingest_failure_stop,
                                         ingest_progress,
                                         ingest_source_runtime,
                                     ),
@@ -1293,6 +1298,7 @@ impl PipelineExecutor {
                 source_consumers,
                 writers,
                 spill_root,
+                failure_stop,
                 watermarks,
                 memory_budget: memory_budget.clone(),
                 kernel_pool,
@@ -1561,6 +1567,7 @@ impl PipelineExecutor {
             source_consumers,
             mut writers,
             spill_root,
+            failure_stop,
             watermarks,
             memory_budget,
             kernel_pool,
@@ -1897,6 +1904,7 @@ impl PipelineExecutor {
                 writer_resources: writer_resources.clone(),
                 allocation_resources: allocation_resources.clone(),
                 truncation_ledger: truncation_ledger.clone(),
+                failure_stop: failure_stop.clone(),
             };
             let writer_node = output_name.clone();
             let writer_end_name = output_name.clone();
@@ -2059,6 +2067,7 @@ impl PipelineExecutor {
             streaming_charge_consumers,
             kernel_pool,
             shutdown_token: params.shutdown_token.clone(),
+            failure_stop,
             interrupted: false,
             batch_size,
             spill_compress: params.spill_compress,
@@ -2176,6 +2185,9 @@ impl PipelineExecutor {
             // ran) belong to this turn, ahead of how the turn itself ended.
             failures.extend(turn, &node, std::mem::take(&mut ctx.output_errors));
             if let Some(end) = settle_turn(&mut ctx, &mut failures, turn, node_idx, &node, result) {
+                if end == WalkEnd::Failed {
+                    ctx.failure_stop.trip();
+                }
                 walk_end = end;
                 break;
             }
@@ -2604,7 +2616,7 @@ fn settle_turn(
     // streaming Sink's channel: end the Sink's input. A failed or interrupted
     // turn drops the end unsent, and the Sink finishes nothing.
     if let Some(held) = ctx.streaming_sink_ends.remove(&node_idx) {
-        if result.is_ok() {
+        if result.is_ok() && !ctx.failure_stop.is_stopped() {
             held.end.end();
         } else {
             drop(held);
@@ -2627,12 +2639,14 @@ fn settle_turn(
 ///
 /// The Sink's own failure was met on a row `node` emitted before any failure
 /// `node` reports, so it enters the record first and `settle_hop` logs the
-/// producer's later failure. A Sink failure stops the walk only when its
-/// producer's turn stopped it too: a Sink that failed beside a producer that
-/// finished leaves the walk running, as a Sink's failure always has, so the
-/// other Sinks still report theirs. A Sink stopped only by the cancellation
-/// takes its producer's result, and a Sink whose input closed without End
-/// beside a producer that finished is an engine defect.
+/// producer's later failure. A Sink failure stops the walk when its
+/// producer's turn stopped it too, or when the Sink tripped `failure_stop`
+/// (aborting its producer early on a fatal `on_record`): a Sink that failed
+/// only at close beside a producer that finished leaves the walk running, as
+/// a Sink's failure always has, so the other Sinks still report theirs. A Sink
+/// stopped only by the cancellation takes its producer's result, and a Sink
+/// whose input closed without End beside a producer that finished is an
+/// engine defect.
 fn settle_streaming_sink(
     ctx: &mut dispatch::ExecutorContext<'_>,
     failures: &mut WalkFailures,
@@ -2663,6 +2677,7 @@ fn settle_streaming_sink(
     match (own_failure, input_end) {
         (Some(at), _) => {
             let stops_walk = match &result {
+                Ok(()) if ctx.failure_stop.is_stopped() => Some(WalkEnd::Failed),
                 Ok(()) => None,
                 Err(error) if preparation::is_explicit_cancellation(error) => {
                     Some(WalkEnd::Cancelled)
@@ -3453,6 +3468,7 @@ nodes:
     mod composition_port_admission_overshoot;
     mod deferred_dispatch;
     mod diamond_node_buffer_overshoot;
+    mod downstream_failure_cancel;
     mod foreign_allocation_source;
     mod iejoin_pre_output_budget;
     mod multi_output;

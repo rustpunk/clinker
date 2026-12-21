@@ -12,15 +12,20 @@
 //! production SIGINT handling intact while eliminating the global mutable
 //! state that previously caused tests to race against each other.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// A handle to a per-execution shutdown flag. Cheap to clone — clones share
-/// the same underlying `AtomicBool`. The token is checked at chunk boundaries
+/// the same underlying atomic state. The token is checked at chunk boundaries
 /// and inside `Arena::build`.
 #[derive(Clone, Debug)]
 pub struct ShutdownToken {
     state: Arc<AtomicU8>,
+    /// Optional secondary stop flag linked ONLY on reader-facing clones
+    /// (handed to `RecordSource::set_shutdown_token`) so a downstream failure
+    /// can wake network readers between pages without mutating `state` on the
+    /// caller's token.
+    secondary_stop: Option<Arc<AtomicBool>>,
 }
 
 const ACTIVE: u8 = 0;
@@ -40,7 +45,10 @@ impl ShutdownToken {
     pub fn new() -> Self {
         let state = Arc::new(AtomicU8::new(ACTIVE));
         register(&state);
-        Self { state }
+        Self {
+            state,
+            secondary_stop: None,
+        }
     }
 
     /// Create a token that is NOT registered with the signal handler. Useful
@@ -48,6 +56,17 @@ impl ShutdownToken {
     pub fn detached() -> Self {
         Self {
             state: Arc::new(AtomicU8::new(ACTIVE)),
+            secondary_stop: None,
+        }
+    }
+
+    /// Return a clone sharing the same caller cancellation `state` while also
+    /// reporting requested when `stop` is tripped. The receiver (`self`) and
+    /// all prior clones are unaffected by `stop`.
+    pub(crate) fn with_secondary_stop(&self, stop: Arc<AtomicBool>) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+            secondary_stop: Some(stop),
         }
     }
 
@@ -69,6 +88,10 @@ impl ShutdownToken {
     /// one long operation polls nothing and is still alive.
     pub fn is_requested(&self) -> bool {
         self.state.load(Ordering::SeqCst) == CANCELLED
+            || self
+                .secondary_stop
+                .as_ref()
+                .is_some_and(|stop| stop.load(Ordering::Acquire))
     }
 
     /// Atomically cross the point of no return immediately before publication.
@@ -84,6 +107,35 @@ impl ShutdownToken {
             Err(PUBLISHING) => true,
             Err(_) => false,
         }
+    }
+}
+
+/// Per-run cooperative stop flag tripped on downstream step failure so
+/// upstream readers and producers stop reading promptly without mutating the
+/// caller's [`ShutdownToken`] (which would turn errors into
+/// `PipelineError::Interrupted`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FailureStop(Arc<AtomicBool>);
+
+impl FailureStop {
+    /// Create a fresh, un-tripped failure stop flag for one run.
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Signal upstream readers and producers to stop promptly. Idempotent.
+    pub(crate) fn trip(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Return whether a downstream step has tripped this run's failure stop.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Clone the underlying atomic for a reader-facing [`ShutdownToken`].
+    pub(crate) fn handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.0)
     }
 }
 
@@ -269,6 +321,33 @@ mod tests {
         assert_eq!(first, Err("original installation failure".to_owned()));
         assert_eq!(second, first);
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn failure_stop_wakes_only_linked_reader_token() {
+        let caller = ShutdownToken::detached();
+        let stop = FailureStop::new();
+        let reader = caller.with_secondary_stop(stop.handle());
+        assert!(!caller.is_requested());
+        assert!(!reader.is_requested());
+        assert!(!stop.is_stopped());
+
+        stop.trip();
+        assert!(stop.is_stopped());
+        assert!(reader.is_requested());
+        assert!(!caller.is_requested(), "caller token must stay untouched");
+        assert!(
+            caller.try_begin_publication(),
+            "secondary stop must not alter caller publication CAS"
+        );
+
+        let caller2 = ShutdownToken::detached();
+        let stop2 = FailureStop::new();
+        let reader2 = caller2.with_secondary_stop(stop2.handle());
+        caller2.request();
+        assert!(caller2.is_requested());
+        assert!(reader2.is_requested());
+        assert!(!stop2.is_stopped());
     }
 
     #[test]

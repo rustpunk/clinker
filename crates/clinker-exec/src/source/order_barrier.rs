@@ -1754,6 +1754,7 @@ mod tests {
                     }
                     SourceStreamEvent::Ended
                     | SourceStreamEvent::Interrupted
+                    | SourceStreamEvent::Abandoned
                     | SourceStreamEvent::Failed(_) => {
                         panic!("the barrier sends no terminal event")
                     }

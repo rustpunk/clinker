@@ -81,6 +81,7 @@ impl SourceActivationController {
         logical_prefix: &str,
         memory: &Arc<MemoryArbitrator>,
         shutdown: Option<crate::pipeline::shutdown::ShutdownToken>,
+        failure_stop: crate::pipeline::shutdown::FailureStop,
         telemetry: Option<&TelemetryProducer>,
         allocation: &crate::executor::preparation::AllocationAttribution,
     ) -> Result<Option<ActivatedSourceGroup>, PipelineError> {
@@ -160,6 +161,7 @@ impl SourceActivationController {
                 .consumers
                 .push((source_name.clone(), (consumer_id, handle)));
             let worker_shutdown = shutdown.clone();
+            let worker_failure_stop = failure_stop.clone();
             let lifecycle_telemetry = telemetry.cloned();
             let source_runtime = self.source_runtime.clone();
             let stream_end = stream.end(&logical_source_name);
@@ -183,6 +185,7 @@ impl SourceActivationController {
                                         input,
                                         stream,
                                         worker_shutdown,
+                                        worker_failure_stop,
                                         None,
                                         source_runtime,
                                     ),

@@ -566,14 +566,14 @@ fn assert_the_aggregate_failed_first(ends: &[crate::executor::StreamingEnd]) {
 }
 
 /// The Aggregate fails on its first row; the reader feeding its producer
-/// fails later, past the producer's first batch. The run reports the
+/// fails later within the producer's first batch. The run reports the
 /// Aggregate's failure, and the reader's, which came later in data order, is
 /// logged once on the walk's thread naming the Aggregate.
 #[test]
 fn a_streaming_aggregates_earlier_failure_beats_a_later_reader_failure() {
     let scripted = run_scripted(
         &fused_chain_into_aggregate(SUM_OF_IDS),
-        ScriptedRows::new(6000).bad_id_at(1).fail_after(3000),
+        ScriptedRows::new(6000).bad_id_at(1).fail_after(1500),
         &["agg_out"],
         None,
     );
@@ -593,13 +593,13 @@ fn a_streaming_aggregates_earlier_failure_beats_a_later_reader_failure() {
 }
 
 /// The Aggregate fails on its first row; the Transform feeding it fails on
-/// row 5,001. The run reports the Aggregate's failure and logs the
-/// Transform's.
+/// row 1,500 within its first batch. The run reports the Aggregate's failure
+/// and logs the Transform's.
 #[test]
 fn a_streaming_aggregates_earlier_failure_beats_its_producers_later_failure() {
     let scripted = run_scripted(
         &fused_chain_into_aggregate(SUM_OF_IDS),
-        ScriptedRows::new(6000).bad_id_at(1).bad_v_at(5001),
+        ScriptedRows::new(6000).bad_id_at(1).bad_v_at(1500),
         &["agg_out"],
         None,
     );
@@ -634,15 +634,16 @@ fn a_streaming_aggregate_failing_on_the_row_before_its_producer_fails_reports_it
     assert_the_aggregate_failed_first(&scripted.ends);
 }
 
-/// The Aggregate fails on its first row; the run is cancelled at row 3,000.
-/// The Aggregate's failure stands: the run fails rather than stopping as
-/// cancelled, and the cancellation is not logged as a failure.
+/// The Aggregate fails on its first row; the run is cancelled at row 1,500
+/// within the first batch. The Aggregate's failure stands: the run fails
+/// rather than stopping as cancelled, and the cancellation is not logged as a
+/// failure.
 #[test]
 fn a_streaming_aggregates_failure_stands_when_the_run_is_cancelled_after_it() {
     let token = crate::pipeline::shutdown::ShutdownToken::detached();
     let scripted = run_scripted(
         &fused_chain_into_aggregate(SUM_OF_IDS),
-        ScriptedRows::new(6000).bad_id_at(1).cancel_at(3000, &token),
+        ScriptedRows::new(6000).bad_id_at(1).cancel_at(1500, &token),
         &["agg_out"],
         Some(&token),
     );
@@ -893,13 +894,13 @@ fn lines_naming_joined(warnings: &[String]) -> Vec<&String> {
 }
 
 /// The Combine's probe fails on its first driver row; the reader feeding
-/// the driver fails later, past the driver's first batch. The run reports
+/// the driver fails later within the driver's first batch. The run reports
 /// the probe's failure and logs the reader's once, naming the Combine.
 #[test]
 fn a_streaming_probes_earlier_failure_beats_a_later_reader_failure() {
     let scripted = run_combine(
         CONVERTING_BODY,
-        ScriptedRows::new(6000).bad_id_at(1).fail_after(3000),
+        ScriptedRows::new(6000).bad_id_at(1).fail_after(1500),
         None,
     );
     assert_the_probes_failure(&scripted);
@@ -917,13 +918,13 @@ fn a_streaming_probes_earlier_failure_beats_a_later_reader_failure() {
 }
 
 /// The Combine's probe fails on its first driver row; the Transform driving
-/// it fails on row 5,001. The run reports the probe's failure and logs the
-/// Transform's.
+/// it fails on row 1,500 within its first batch. The run reports the probe's
+/// failure and logs the Transform's.
 #[test]
 fn a_streaming_probes_earlier_failure_beats_its_producers_later_failure() {
     let scripted = run_combine(
         CONVERTING_BODY,
-        ScriptedRows::new(6000).bad_id_at(1).bad_v_at(5001),
+        ScriptedRows::new(6000).bad_id_at(1).bad_v_at(1500),
         None,
     );
     assert_the_probes_failure(&scripted);
@@ -941,14 +942,14 @@ fn a_streaming_probes_earlier_failure_beats_its_producers_later_failure() {
 }
 
 /// The Combine's probe fails on its first driver row; the run is cancelled
-/// at row 3,000. The probe's failure stands, and the cancellation is not
-/// logged as a failure.
+/// at row 1,500 within the first batch. The probe's failure stands, and the
+/// cancellation is not logged as a failure.
 #[test]
 fn a_streaming_probes_failure_stands_when_the_run_is_cancelled_after_it() {
     let token = crate::pipeline::shutdown::ShutdownToken::detached();
     let scripted = run_combine(
         CONVERTING_BODY,
-        ScriptedRows::new(6000).bad_id_at(1).cancel_at(3000, &token),
+        ScriptedRows::new(6000).bad_id_at(1).cancel_at(1500, &token),
         Some(&token),
     );
     assert!(

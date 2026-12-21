@@ -542,6 +542,11 @@ pub(crate) enum ConsumedSourceEvent {
     /// nothing more. Only a complete read ends this way; an interrupted or
     /// failed read is the walk's error instead.
     Ended,
+    /// The Source's reader stopped short because a downstream step already
+    /// failed and tripped `ctx.failure_stop`. Distinct from `Ended` (never
+    /// finalize on a prefix) and from `Interrupted` (never replace the
+    /// downstream error with `PipelineError::Interrupted`).
+    Abandoned,
 }
 
 /// Rows staged before the shared write path publishes them itself.
@@ -687,6 +692,17 @@ pub(crate) fn consume_source_event(
         crate::executor::source_stream::SourceStreamEvent::Interrupted => {
             ctx.interrupted = true;
             Err(PipelineError::Interrupted)
+        }
+        crate::executor::source_stream::SourceStreamEvent::Abandoned => {
+            if !ctx.failure_stop.is_stopped() {
+                return Err(PipelineError::Internal {
+                    op: "source-read",
+                    node: expected_source.to_string(),
+                    detail: "the Source's reader abandoned its stream without a downstream failure"
+                        .to_string(),
+                });
+            }
+            Ok(ConsumedSourceEvent::Abandoned)
         }
         crate::executor::source_stream::SourceStreamEvent::Failed(failure) => {
             Err(failure.take().unwrap_or_else(|| PipelineError::Internal {

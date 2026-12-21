@@ -39,8 +39,9 @@ impl SourceRuntimePolicy {
     pub(super) fn acquire(
         &self,
         shutdown: Option<&crate::pipeline::shutdown::ShutdownToken>,
+        failure_stop: Option<&crate::pipeline::shutdown::FailureStop>,
     ) -> Option<SourceWorkPermit> {
-        self.work.acquire(shutdown)
+        self.work.acquire(shutdown, failure_stop)
     }
 }
 
@@ -75,6 +76,7 @@ impl SourceWorkCapacity {
     pub(super) fn acquire(
         &self,
         shutdown: Option<&crate::pipeline::shutdown::ShutdownToken>,
+        failure_stop: Option<&crate::pipeline::shutdown::FailureStop>,
     ) -> Option<SourceWorkPermit> {
         let mut available = self
             .state
@@ -82,7 +84,9 @@ impl SourceWorkCapacity {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
-            if shutdown.is_some_and(crate::pipeline::shutdown::ShutdownToken::is_requested) {
+            if shutdown.is_some_and(crate::pipeline::shutdown::ShutdownToken::is_requested)
+                || failure_stop.is_some_and(crate::pipeline::shutdown::FailureStop::is_stopped)
+            {
                 return None;
             }
             if *available > 0 {
@@ -285,14 +289,14 @@ mod tests {
     #[test]
     fn source_work_capacity_one_blocks_a_second_and_two_admits_it() {
         let capacity = SourceWorkCapacity::new(NonZeroUsize::MIN);
-        let first = capacity.acquire(None).expect("first permit");
+        let first = capacity.acquire(None, None).expect("first permit");
 
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
         let contender = capacity.clone();
         let worker = std::thread::spawn(move || {
             started_tx.send(()).expect("announce acquire");
-            let permit = contender.acquire(None).expect("third permit");
+            let permit = contender.acquire(None, None).expect("third permit");
             acquired_tx.send(()).expect("announce permit");
             permit
         });
@@ -309,8 +313,8 @@ mod tests {
         drop(worker.join().expect("join contender"));
 
         let capacity = SourceWorkCapacity::new(NonZeroUsize::new(2).unwrap());
-        let first = capacity.acquire(None).expect("first of two permits");
-        let second = capacity.acquire(None).expect("second of two permits");
+        let first = capacity.acquire(None, None).expect("first of two permits");
+        let second = capacity.acquire(None, None).expect("second of two permits");
         drop((first, second));
     }
 

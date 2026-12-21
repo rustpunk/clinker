@@ -60,11 +60,11 @@ pub(crate) struct AttemptPopulationDelta {
 /// built.
 ///
 /// A stream ends with exactly one terminal event, [`Self::Ended`],
-/// [`Self::Interrupted`] or [`Self::Failed`], sent after the reader has
-/// returned and released what it held, and nothing follows it. A channel
-/// that disconnects without one ended on a failure the reader could not
-/// report (a panic): the walk treats it as a failure, never as the end of the
-/// input.
+/// [`Self::Interrupted`], [`Self::Abandoned`] or [`Self::Failed`], sent after
+/// the reader has returned and released what it held, and nothing follows it.
+/// A channel that disconnects without one ended on a failure the reader could
+/// not report (a panic): the walk treats it as a failure, never as the end of
+/// the input.
 ///
 /// Not `Clone`: an attempt carries its own charge on the Source's handle,
 /// which exactly one event may release.
@@ -87,10 +87,14 @@ pub(crate) enum SourceStreamEvent {
     /// cancelled: a shutdown signal, a required report that could not be
     /// written, or the reader's own transport reporting the cancellation. The
     /// events before this one are a prefix of the input, not the input: no
-    /// step may finish on them, and the walk stops as an interrupted run. A
-    /// reader whose walk stopped listening ends this way too, into a channel
-    /// no one reads: it stopped short as well, and never claims [`Self::Ended`].
+    /// step may finish on them, and the walk stops as an interrupted run.
     Interrupted,
+    /// The reader stopped short of the end of its input because a downstream
+    /// step already failed and tripped [`FailureStop`](crate::pipeline::shutdown::FailureStop),
+    /// or the walk dropped this Source's receiver without a caller
+    /// cancellation. Distinct from [`Self::Interrupted`] so a downstream
+    /// failure never turns into `PipelineError::Interrupted`.
+    Abandoned,
     /// The reader stopped on an error. The events before this one are a
     /// prefix of the input, not the input: no step may finish on them.
     Failed(SourceReadFailure),
@@ -165,11 +169,14 @@ impl SourceStreamEnd {
     ) -> Result<super::ingest::IngestTaskOutcome, SourceReadFailure> {
         match result {
             Ok(outcome) => {
-                let _ = self.tx.send(if outcome.stopped_short() {
+                let event = if outcome.interrupted {
                     SourceStreamEvent::Interrupted
+                } else if outcome.abandoned {
+                    SourceStreamEvent::Abandoned
                 } else {
                     SourceStreamEvent::Ended
-                });
+                };
+                let _ = self.tx.send(event);
                 Ok(outcome)
             }
             Err(error) => {

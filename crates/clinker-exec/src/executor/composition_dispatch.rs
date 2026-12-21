@@ -516,6 +516,7 @@ fn execute_composition_body(
                 if matches!(inner, PipelineError::Interrupted) {
                     return Err(inner);
                 }
+                ctx.failure_stop.trip();
                 return Err(PipelineError::compose_body_error(
                     composition_name.to_string(),
                     Box::new(inner),

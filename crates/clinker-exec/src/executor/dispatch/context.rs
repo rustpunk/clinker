@@ -833,6 +833,11 @@ pub(crate) struct ExecutorContext<'a> {
     /// [`Self::check_shutdown`]; `None` disables shutdown signaling.
     pub(crate) shutdown_token: Option<crate::pipeline::shutdown::ShutdownToken>,
 
+    /// Per-run stop flag tripped on downstream step failure so upstream
+    /// readers and producers stop reading promptly without mutating
+    /// [`Self::shutdown_token`].
+    pub(crate) failure_stop: crate::pipeline::shutdown::FailureStop,
+
     /// Set when a chunk-boundary shutdown poll tripped and the run
     /// unwound early. Surfaced through the report so the CLI can return
     /// the interrupted exit code.
@@ -1155,6 +1160,7 @@ impl<'a> ExecutorContext<'a> {
             self.spill_compress,
             self.batch_size,
             self.allocation_resources.clone(),
+            self.failure_stop.clone(),
         ))
     }
 

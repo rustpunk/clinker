@@ -45,11 +45,15 @@ impl WriteAttempts {
 struct RefusingWriter {
     sink: String,
     attempts: WriteAttempts,
+    cancel_on_write: Option<crate::pipeline::shutdown::ShutdownToken>,
 }
 
 impl std::io::Write for RefusingWriter {
     fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
         self.attempts.record(&self.sink);
+        if let Some(token) = &self.cancel_on_write {
+            token.request();
+        }
         Err(std::io::Error::other(format!(
             "{SINK_WRITE_FAILURE} ({})",
             self.sink
@@ -63,21 +67,29 @@ impl std::io::Write for RefusingWriter {
 /// What one Sink writes to.
 enum SinkWriter {
     /// Every write fails, and is recorded.
-    Refusing(WriteAttempts),
+    Refusing(
+        WriteAttempts,
+        Option<crate::pipeline::shutdown::ShutdownToken>,
+    ),
     /// The bytes land in this buffer; clones share it.
     Buffer(SharedBuffer),
 }
 
 impl SinkWriter {
     fn refusing() -> Self {
-        Self::Refusing(WriteAttempts::default())
+        Self::Refusing(WriteAttempts::default(), None)
+    }
+
+    fn refusing_and_cancelling(token: &crate::pipeline::shutdown::ShutdownToken) -> Self {
+        Self::Refusing(WriteAttempts::default(), Some(token.clone()))
     }
 
     fn boxed(&self, sink: &str) -> Box<dyn std::io::Write + Send> {
         match self {
-            Self::Refusing(attempts) => Box::new(RefusingWriter {
+            Self::Refusing(attempts, cancel_on_write) => Box::new(RefusingWriter {
                 sink: sink.to_string(),
                 attempts: attempts.clone(),
+                cancel_on_write: cancel_on_write.clone(),
             }),
             Self::Buffer(buffer) => Box::new(buffer.clone()),
         }
@@ -155,7 +167,6 @@ struct ScriptedRows {
     rows: usize,
     sent: usize,
     bad_v_at: Option<usize>,
-    cancel_at: Option<(usize, crate::pipeline::shutdown::ShutdownToken)>,
 }
 
 impl ScriptedRows {
@@ -169,19 +180,12 @@ impl ScriptedRows {
             rows,
             sent: 0,
             bad_v_at: None,
-            cancel_at: None,
         }
     }
 
     /// The Transform cannot convert row `row`'s `v`.
     fn bad_v_at(mut self, row: usize) -> Self {
         self.bad_v_at = Some(row);
-        self
-    }
-
-    /// The reader requests `token` as it yields row `row`.
-    fn cancel_at(mut self, row: usize, token: &crate::pipeline::shutdown::ShutdownToken) -> Self {
-        self.cancel_at = Some((row, token.clone()));
         self
     }
 
@@ -211,11 +215,6 @@ impl crate::source::RecordSource for ScriptedRows {
         }
         self.sent += 1;
         let row = self.sent;
-        if let Some((at, token)) = &self.cancel_at
-            && *at == row
-        {
-            token.request();
-        }
         let v = if self.bad_v_at == Some(row) {
             TRANSFORM_BAD_V
         } else {
@@ -319,15 +318,15 @@ fn assert_the_sink_failed_first(ends: &[crate::executor::StreamingEnd]) {
 }
 
 /// The Sink's writer refuses its first bytes, a few hundred rows in; the
-/// Transform feeding it fails on row 5,001. The run reports the Sink's
-/// failure, and the Transform's, later in data order, is logged once on the
-/// walk's thread naming the Transform.
+/// Transform feeding it fails on row 1,500 within its first batch. The run
+/// reports the Sink's failure, and the Transform's, later in data order, is
+/// logged once on the walk's thread naming the Transform.
 #[test]
 fn a_streaming_sinks_failure_beats_its_producers_later_failure() {
     let refusing = SinkWriter::refusing();
     let run = run(
         CONVERTING_CHAIN,
-        ScriptedRows::new(6000).bad_v_at(5001).readers(),
+        ScriptedRows::new(6000).bad_v_at(1500).readers(),
         &[("rows_out", &refusing)],
         None,
         None,
@@ -347,25 +346,23 @@ fn a_streaming_sinks_failure_beats_its_producers_later_failure() {
     );
 }
 
-/// The Sink's writer refuses its first bytes; the run is cancelled at row
-/// 40,000. The Sink's failure stands: the run fails rather than stopping as
+/// The Sink's writer refuses its first bytes and requests cancellation as it
+/// fails. The Sink's failure stands: the run fails rather than stopping as
 /// cancelled.
 #[test]
 fn a_streaming_sinks_failure_stands_when_the_run_is_cancelled_after_it() {
-    let refusing = SinkWriter::refusing();
     let token = crate::pipeline::shutdown::ShutdownToken::detached();
+    let refusing = SinkWriter::refusing_and_cancelling(&token);
     let run = run(
         CONVERTING_CHAIN,
-        ScriptedRows::new(50_000)
-            .cancel_at(40_000, &token)
-            .readers(),
+        ScriptedRows::new(6000).readers(),
         &[("rows_out", &refusing)],
         Some(&token),
         None,
     );
     assert!(
         token.is_requested(),
-        "the reader requested the cancellation"
+        "the cancellation was requested after the Sink failed"
     );
     assert_the_sinks_failure(&run.result);
     assert_the_sink_failed_first(&run.ends);
@@ -373,15 +370,16 @@ fn a_streaming_sinks_failure_stands_when_the_run_is_cancelled_after_it() {
 
 /// A preview runs the Transform apart from its Source and still streams its
 /// rows into the Sink. The Sink fails on its first bytes and the Transform
-/// on row 5,001: the preview reports the Sink's failure, as the full run of
-/// the same pipeline does, and both log the Transform's.
+/// on row 1,500 within its first batch: the preview reports the Sink's
+/// failure, as the full run of the same pipeline does, and both log the
+/// Transform's.
 #[test]
 fn a_preview_and_a_full_run_report_a_streaming_sinks_earlier_failure() {
     let refusing = SinkWriter::refusing();
     for preview in [Some(6000), None] {
         let run = run(
             CONVERTING_CHAIN,
-            csv_rows(6000, 5001),
+            csv_rows(6000, 1500),
             &[("rows_out", &refusing)],
             None,
             preview,
@@ -569,7 +567,7 @@ fn converting_chain_nodes() -> &'static str {
 #[test]
 fn a_sinks_failure_in_an_earlier_turn_beats_a_later_steps_failure() {
     let attempts = WriteAttempts::default();
-    let refusing = SinkWriter::Refusing(attempts.clone());
+    let refusing = SinkWriter::Refusing(attempts.clone(), None);
     let rows_out = SinkWriter::Buffer(SharedBuffer::new());
     let mut readers = csv_rows(6000, 5001);
     readers.extend([branch_rows("a")]);
@@ -618,7 +616,7 @@ fn a_sinks_failure_in_an_earlier_turn_beats_a_later_steps_failure() {
 #[test]
 fn sink_only_failures_still_report_every_sink() {
     let attempts = WriteAttempts::default();
-    let refusing = SinkWriter::Refusing(attempts.clone());
+    let refusing = SinkWriter::Refusing(attempts.clone(), None);
     let run = run(
         &buffered_branches("two_sinks", "", &["a", "b"]),
         HashMap::from([branch_rows("a"), branch_rows("b")]),

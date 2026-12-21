@@ -126,6 +126,7 @@ where
             &logical_prefix,
             &ctx.memory_budget,
             ctx.shutdown_token.clone(),
+            ctx.failure_stop.clone(),
             ctx.telemetry_producer.as_ref(),
             &ctx.allocation_attribution,
         );
@@ -324,7 +325,12 @@ where
         // controller never pauses the producer feeding the `recv()` below.
         // `release_source_consumer` at drain end clears the flag and resumes.
         ctx.activate_source_for_drain(name.as_str());
+        let mut abandoned = false;
         loop {
+            if ctx.failure_stop.is_stopped() {
+                abandoned = true;
+                break;
+            }
             // About to wait on an empty channel: publish the staged tail
             // first. A source that trickles never reaches the 1024-record
             // boundary below, and a count frozen at zero while the run is
@@ -391,7 +397,16 @@ where
                 }
                 crate::executor::dispatch::ConsumedSourceEvent::Population => {}
                 crate::executor::dispatch::ConsumedSourceEvent::Ended => break,
+                crate::executor::dispatch::ConsumedSourceEvent::Abandoned => {
+                    abandoned = true;
+                    break;
+                }
             }
+        }
+        if abandoned {
+            drop(rx);
+            ctx.release_source_consumer(name.as_str());
+            return Ok(());
         }
         ctx.finalize_source_count(&source_name_arc, count);
         ctx.release_source_consumer(name.as_str());

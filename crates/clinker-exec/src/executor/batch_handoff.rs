@@ -290,11 +290,16 @@ pub(crate) struct StreamingChargeHandle {
     /// Run-wide batch size, the `auto` heuristic's rows-per-batch projection.
     batch_size: usize,
     allocation_resources: AllocationResources,
+    failure_stop: crate::pipeline::shutdown::FailureStop,
 }
 
 impl StreamingChargeHandle {
     pub(crate) fn allocation_resources(&self) -> &AllocationResources {
         &self.allocation_resources
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.failure_stop.is_stopped()
     }
     /// Attach retained producer storage to this slot's single counter. Atomic
     /// deltas preserve concurrent Sink subtraction; drop releases only this
@@ -372,6 +377,7 @@ impl StreamingChargeHandle {
         spill_compress: clinker_plan::config::CompressMode,
         batch_size: usize,
         allocation_resources: AllocationResources,
+        failure_stop: crate::pipeline::shutdown::FailureStop,
     ) -> Self {
         Self {
             handle,
@@ -382,6 +388,7 @@ impl StreamingChargeHandle {
             spill_compress,
             batch_size,
             allocation_resources,
+            failure_stop,
         }
     }
 
@@ -408,6 +415,9 @@ impl StreamingChargeHandle {
         batch: EventBatch,
         send: impl FnMut(StreamEvent) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
+        if self.failure_stop.is_stopped() {
+            return Ok(());
+        }
         let bytes = batch.unaccounted_estimated_bytes(&self.allocation_resources);
         let reservation = self.retain_bytes(bytes);
         self.route_charged_batch(self.own_charged_batch(batch, reservation)?, send)
@@ -419,6 +429,9 @@ impl StreamingChargeHandle {
         reservation: &mut StreamingReservation,
         mut send: impl FnMut(StreamEvent) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
+        if self.failure_stop.is_stopped() {
+            return Ok(());
+        }
         if self.spill_allowed && self.arbitrator.should_spill_self() {
             // Spill record *runs* in place rather than partitioning the
             // batch into all-records-then-all-punctuations: a punctuation
@@ -428,6 +441,9 @@ impl StreamingChargeHandle {
             // moving the open after the records it frames.
             let mut run: Vec<(clinker_record::Record, SourceRowId)> = Vec::new();
             for event in batch.into_events() {
+                if self.failure_stop.is_stopped() {
+                    return Ok(());
+                }
                 match event {
                     StreamEvent::Record(record, rn) => run.push((record, rn)),
                     StreamEvent::Punctuation(p) => {
@@ -445,6 +461,9 @@ impl StreamingChargeHandle {
         }
 
         for event in batch.into_events() {
+            if self.failure_stop.is_stopped() {
+                return Ok(());
+            }
             self.publish(event, reservation, &mut send)?;
         }
         Ok(())
@@ -466,6 +485,9 @@ impl StreamingChargeHandle {
         reservation: &mut StreamingReservation,
         send: &mut impl FnMut(StreamEvent) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
+        if self.failure_stop.is_stopped() {
+            return Ok(());
+        }
         let bytes = match &event {
             StreamEvent::Record(record, _) => {
                 crate::executor::node_buffer::unaccounted_record_byte_cost(
@@ -499,6 +521,9 @@ impl StreamingChargeHandle {
         reservation: &mut StreamingReservation,
         send: &mut impl FnMut(StreamEvent) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
+        if self.failure_stop.is_stopped() {
+            return Ok(());
+        }
         // Resolve the compression mode against this run's schema width and the
         // run-wide batch size, so the streaming spill file matches what
         // `--explain` projects for the slot.
@@ -553,6 +578,9 @@ impl StreamingChargeHandle {
         #[cfg(test)]
         observe_spill_transition(SpillTransition::BeforeRead, reservation, Some(file.path()));
         for item in file.reader()? {
+            if self.failure_stop.is_stopped() {
+                return Ok(());
+            }
             let (record, rn) = item?;
             let bytes = crate::executor::node_buffer::unaccounted_record_byte_cost(
                 &record,
@@ -709,6 +737,7 @@ mod tests {
                 },
                 8,
                 provider.allocation(),
+                crate::pipeline::shutdown::FailureStop::default(),
             );
             Self {
                 charge,
@@ -1166,6 +1195,7 @@ mod tests {
             clinker_plan::config::CompressMode::Off,
             2,
             legacy_test_resources(),
+            crate::pipeline::shutdown::FailureStop::default(),
         )
     }
 
@@ -1454,6 +1484,7 @@ mod tests {
             clinker_plan::config::CompressMode::On,
             2,
             legacy_test_resources(),
+            crate::pipeline::shutdown::FailureStop::default(),
         );
 
         // One document: open, three records, close — at this batch size
@@ -1559,6 +1590,7 @@ mod tests {
             clinker_plan::config::CompressMode::On,
             2,
             legacy_test_resources(),
+            crate::pipeline::shutdown::FailureStop::default(),
         );
 
         // [Open(A), r0, r1, Close(A), Open(B), r2, Close(B)] — two record
@@ -1654,6 +1686,7 @@ mod tests {
             clinker_plan::config::CompressMode::On,
             2,
             legacy_test_resources(),
+            crate::pipeline::shutdown::FailureStop::default(),
         );
 
         // A records-only batch spills as a single run; that run's file

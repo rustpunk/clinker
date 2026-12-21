@@ -1685,6 +1685,7 @@ fn run_streaming_aggregate_ingest(
         charge_consumer_id,
     } = ctx.install_streaming_ingest_channel(producer_idx, &upstream_name, name)?;
     let hop_ends = ctx.hop_ends.clone();
+    let failure_stop = ctx.failure_stop.clone();
 
     // Copy the stable-context reference out of `ctx` *before* the scope so
     // the scoped thread borrows `&'a StableEvalContext` directly (shared,
@@ -1867,12 +1868,12 @@ fn run_streaming_aggregate_ingest(
                 clinker_plan::runtime_error::MemorySurface::GroupState,
             );
             if result.is_err() {
-                // Drain to disconnect before surfacing the error so neither a
-                // producer blocked on the bounded `send` nor the End can
-                // deadlock the join. The streaming-ingest arm aborts on any
-                // ingest error (schema mismatch, FailFast `add_record`,
-                // finalize failure) with no DLQ fallback, matching the prior
-                // single-stream behavior.
+                // Trip run-wide failure stop BEFORE draining so upstream
+                // readers and producers stop promptly instead of reading to
+                // EOF. Keep draining to disconnect so neither a producer
+                // blocked on the bounded `send` nor the End can deadlock the
+                // join.
+                failure_stop.trip();
                 crate::executor::stream_hop::discard_until_closed(
                     &rx,
                     &charge_handle,
@@ -1895,10 +1896,11 @@ fn run_streaming_aggregate_ingest(
         // `ctx`; remove it so only the hop's end still holds the channel.
         ctx.streaming_output_senders.remove(&producer_idx);
         // The producer's whole output is on the channel only when it returned
-        // `Ok`. Otherwise the end is dropped unsent, and the channel closes
-        // without End once the last sender is gone, so the join below cannot
-        // wait on a channel that stays open.
-        if producer_result.is_ok() {
+        // `Ok` and no downstream failure tripped `failure_stop`. Otherwise the
+        // end is dropped unsent, and the channel closes without End once the
+        // last sender is gone, so the join below cannot wait on a channel that
+        // stays open.
+        if producer_result.is_ok() && !ctx.failure_stop.is_stopped() {
             hop_end.end();
         } else {
             drop(hop_end);

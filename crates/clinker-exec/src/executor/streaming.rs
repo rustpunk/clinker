@@ -399,6 +399,7 @@ pub(super) fn drain_streaming_channel<C: StreamingConsumer>(
     charge_handle: &Arc<crate::pipeline::memory::ConsumerHandle>,
     consumer: &mut C,
     resources: &clinker_record::owned_storage::AllocationResources,
+    failure_stop: &crate::pipeline::shutdown::FailureStop,
 ) -> Option<super::stream_hop::HopVerdict> {
     let verdict = loop {
         let event = match super::stream_hop::next_event(rx) {
@@ -426,12 +427,13 @@ pub(super) fn drain_streaming_channel<C: StreamingConsumer>(
             &record, resources,
         ));
         if consumer.on_record(record, rn).is_break() {
-            // Drain the rest of the channel so the producer's bounded
-            // `send` doesn't deadlock — the skeleton must keep consuming
-            // until every sender drops even when the consumer is dead,
-            // otherwise the producer blocks forever on a full bounded
-            // channel. The consumer is not finalized: a fatal `on_record`
+            // Trip run-wide failure stop BEFORE draining so upstream readers
+            // and producers stop promptly instead of reading to EOF. Keep
+            // draining the rest of the channel so the producer's bounded
+            // `send` cannot deadlock and every queued charge nets back to
+            // zero. The consumer is not finalized: a fatal `on_record`
             // already abandoned its work.
+            failure_stop.trip();
             super::stream_hop::discard_until_closed(rx, charge_handle, resources);
             return None;
         }
@@ -707,6 +709,7 @@ pub(super) struct StreamingSinkResources {
     pub(super) writer_resources: clinker_format::preparation::WriterResources,
     pub(super) allocation_resources: clinker_record::owned_storage::AllocationResources,
     pub(super) truncation_ledger: super::truncation_report::TruncationLedger,
+    pub(super) failure_stop: crate::pipeline::shutdown::FailureStop,
 }
 
 /// Streaming-output writer thread body — the `Sink` instantiation of the
@@ -728,6 +731,7 @@ pub(super) fn streaming_sink(
         writer_resources,
         allocation_resources,
         truncation_ledger,
+        failure_stop,
     } = resources;
     let truncation_key = spec.out_cfg.name.clone();
     let truncations_before = truncation_ledger.truncated_cells(&truncation_key);
@@ -743,8 +747,13 @@ pub(super) fn streaming_sink(
         writer_resources,
         truncation_ledger.clone(),
     );
-    let input_end =
-        drain_streaming_channel(&rx, &charge_handle, &mut consumer, &allocation_resources);
+    let input_end = drain_streaming_channel(
+        &rx,
+        &charge_handle,
+        &mut consumer,
+        &allocation_resources,
+        &failure_stop,
+    );
     let closed = input_end == Some(super::stream_hop::HopVerdict::Ended);
     consumer.out.input_end = input_end;
     // The writer is finished: flushed on the producer's End, or abandoned
@@ -976,7 +985,13 @@ mod tests {
                 fail,
                 closed: false,
             };
-            drain_streaming_channel(&rx, &charge, &mut consumer, &resources);
+            drain_streaming_channel(
+                &rx,
+                &charge,
+                &mut consumer,
+                &resources,
+                &crate::pipeline::shutdown::FailureStop::default(),
+            );
             assert_eq!(
                 charge.bytes(),
                 baseline,
@@ -1022,6 +1037,7 @@ mod tests {
             )
             .resources()
             .allocation(),
+            &crate::pipeline::shutdown::FailureStop::default(),
         );
 
         assert_eq!(consumer.records, vec![0, 1, 2, 3], "records seen in order");
@@ -1053,6 +1069,7 @@ mod tests {
             )
             .resources()
             .allocation(),
+            &crate::pipeline::shutdown::FailureStop::default(),
         );
 
         assert_eq!(
@@ -1096,6 +1113,7 @@ mod tests {
             )
             .resources()
             .allocation(),
+            &crate::pipeline::shutdown::FailureStop::default(),
         );
 
         assert_eq!(
@@ -1132,6 +1150,7 @@ mod tests {
             )
             .resources()
             .allocation(),
+            &crate::pipeline::shutdown::FailureStop::default(),
         );
 
         assert!(consumer.records.is_empty(), "no records on an empty stream");
@@ -1171,6 +1190,7 @@ mod tests {
             )
             .resources()
             .allocation(),
+            &crate::pipeline::shutdown::FailureStop::default(),
         );
 
         assert_eq!(consumer.records, vec![0, 1, 2], "every row sent is seen");

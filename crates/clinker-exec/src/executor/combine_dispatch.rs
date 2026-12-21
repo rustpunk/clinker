@@ -78,6 +78,7 @@ mod output_ownership_tests {
             clinker_plan::config::CompressMode::Off,
             8,
             resources.resources().allocation().clone(),
+            crate::pipeline::shutdown::FailureStop::default(),
         );
         let (tx, rx) = crossbeam_channel::unbounded::<HopMessage>();
         let rows = super::OutputDrainRows::Scripted(
@@ -1638,6 +1639,7 @@ fn run_streaming_combine_probe(
     // disconnect on every error exit so neither a driver `send` nor the End
     // can block on a dead consumer.
     let hop_ends = ctx.hop_ends.clone();
+    let failure_stop = ctx.failure_stop.clone();
     let probe_result: Result<(), PipelineError> = std::thread::scope(|scope| {
         let handle = scope.spawn(|| {
             // The thread owns the receiver, so a panic on it drops the
@@ -1688,14 +1690,6 @@ fn run_streaming_combine_probe(
                         "combine",
                         &upstream_name,
                     ) {
-                        // A schema mismatch is a fatal E314 in both paths; drain
-                        // to disconnect first so the driver `send` cannot
-                        // deadlock, then surface.
-                        crate::executor::stream_hop::discard_until_closed(
-                            &rx,
-                            &charge_handle,
-                            &allocation_resources,
-                        );
                         return Err(err);
                     }
 
@@ -1729,7 +1723,7 @@ fn run_streaming_combine_probe(
                     };
 
                     let before = output_records.len();
-                    match kernel.probe_row(
+                    kernel.probe_row(
                         &eval_ctx,
                         &record,
                         rn,
@@ -1739,25 +1733,11 @@ fn run_streaming_combine_probe(
                             failures: &mut effects.failures,
                             counters: &mut counters,
                         },
-                    ) {
-                        Ok(()) => {}
-                        Err(e) => {
-                            // Fatal (FailFast surfacing, on_miss::error,
-                            // planner-invariant) — drain to disconnect, then
-                            // surface.
-                            crate::executor::stream_hop::discard_until_closed(
-                                &rx,
-                                &charge_handle,
-                                &allocation_resources,
-                            );
-                            return Err(e);
-                        }
-                    };
+                    )?;
 
                     // The opt-in `max_output_rows` cap (E325) is enforced per-row inside
                     // `kernel.probe_row`; when it trips, `probe_row` returns `Err`, which
-                    // the match above already surfaces after draining the channel — so
-                    // the streaming path is covered without a separate check here.
+                    // funnels through the unified drain-then-return site below.
 
                     // Charge the failures this driver added before the budget
                     // check, so the check sees them. They are held until the
@@ -1777,11 +1757,6 @@ fn run_streaming_combine_probe(
                             0,
                         )
                     {
-                        crate::executor::stream_hop::discard_until_closed(
-                            &rx,
-                            &charge_handle,
-                            &allocation_resources,
-                        );
                         return Err(PipelineError::MemoryBudgetExceeded { report });
                     }
                     if budget_cadence >= 10_000 {
@@ -1800,6 +1775,18 @@ fn run_streaming_combine_probe(
                 name,
                 clinker_plan::runtime_error::MemorySurface::JoinState,
             );
+            if result.is_err() {
+                // Trip run-wide failure stop BEFORE draining so upstream
+                // readers and producers stop promptly instead of reading to
+                // EOF. Keep draining to disconnect so neither a driver blocked
+                // on the bounded `send` nor the End can deadlock the join.
+                failure_stop.trip();
+                crate::executor::stream_hop::discard_until_closed(
+                    &rx,
+                    &charge_handle,
+                    &allocation_resources,
+                );
+            }
             hop_ends.record(name, result.as_ref().ok().copied(), completed);
             result
         });
@@ -1817,10 +1804,11 @@ fn run_streaming_combine_probe(
         // `ctx`; remove it so only the hop's end still holds the channel.
         ctx.streaming_output_senders.remove(&producer_idx);
         // The driver's whole output is on the channel only when it returned
-        // `Ok`. Otherwise the end is dropped unsent, and the channel closes
-        // without End once the last sender is gone, so the join below cannot
-        // wait on a channel that stays open.
-        if producer_result.is_ok() {
+        // `Ok` and no downstream failure tripped `failure_stop`. Otherwise the
+        // end is dropped unsent, and the channel closes without End once the
+        // last sender is gone, so the join below cannot wait on a channel that
+        // stays open.
+        if producer_result.is_ok() && !ctx.failure_stop.is_stopped() {
             hop_end.end();
         } else {
             drop(hop_end);
@@ -2775,6 +2763,9 @@ fn stream_block_band_rows(
     };
     let mut count: u64 = 0;
     while let Some(item) = rows.rows.next() {
+        if charge.is_stopped() {
+            return Ok(count);
+        }
         let (record, rn) = match item {
             Ok(row) => row,
             Err(read_error) => {
@@ -2815,6 +2806,9 @@ fn stream_block_band_rows(
     }
     drop(rows);
     for punct in puncts {
+        if charge.is_stopped() {
+            return Ok(count);
+        }
         batch.batch.push_punctuation(punct);
         batch
             .container
@@ -2823,6 +2817,9 @@ fn stream_block_band_rows(
             route(batch)?;
             batch = RetainedOutputBatch::new(batch_size, charge);
         }
+    }
+    if charge.is_stopped() {
+        return Ok(count);
     }
     route(batch)?;
     Ok(count)

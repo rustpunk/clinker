@@ -98,10 +98,19 @@ pub(crate) fn stream_linear_producer_emit(
         },
     );
     for (record, rn) in rows {
+        if charge.is_stopped() {
+            return Ok(());
+        }
         batcher.push_record(record, rn)?;
     }
     for punct in puncts {
+        if charge.is_stopped() {
+            return Ok(());
+        }
         batcher.push_punctuation(punct)?;
+    }
+    if charge.is_stopped() {
+        return Ok(());
     }
     batcher.finish()
 }
@@ -640,6 +649,7 @@ pub(crate) fn merge_fused_interleave(
     }
     let n = receivers.len();
     let mut streamed_records: u64 = 0;
+    let mut abandoned = false;
     let loop_result: Result<(), PipelineError> = (|| {
         loop {
             // Honor cooperative shutdown at the chunk boundary before blocking on
@@ -648,6 +658,10 @@ pub(crate) fn merge_fused_interleave(
             // and runs to natural EOF, blowing the shutdown-latency bound that the
             // non-fused operator loops already respect.
             ctx.check_shutdown()?;
+            if ctx.failure_stop.is_stopped() {
+                abandoned = true;
+                break;
+            }
             let start = {
                 let s = if n == 0 { 0 } else { cursor % n };
                 cursor = cursor.wrapping_add(1);
@@ -717,6 +731,10 @@ pub(crate) fn merge_fused_interleave(
                 }
                 ConsumedSourceEvent::Population => continue,
                 ConsumedSourceEvent::Ended => None,
+                ConsumedSourceEvent::Abandoned => {
+                    abandoned = true;
+                    break;
+                }
             };
             match item {
                 Some((record, rn)) => {
@@ -814,6 +832,19 @@ pub(crate) fn merge_fused_interleave(
         return Err(loop_error);
     }
 
+    if abandoned {
+        drop(stream_batch);
+        drop(receivers);
+        for state in &states {
+            ctx.release_source_consumer(&state.source_name_string);
+        }
+        return Ok(FusedMergeOutput {
+            records: Vec::new(),
+            puncts: Vec::new(),
+            records_emitted: 0,
+        });
+    }
+
     // Flush the trailing partial record batch (streaming mode only) before
     // the boundary punctuations, so the reconciled closes trail every record.
     if let Some(batch) = stream_batch.take()
@@ -839,6 +870,13 @@ pub(crate) fn merge_fused_interleave(
         // batch.
         let mut batch = crate::executor::batch_handoff::EventBatch::with_capacity(batch_size);
         for p in deduped_puncts {
+            if streaming.as_ref().is_some_and(|s| s.charge.is_stopped()) {
+                return Ok(FusedMergeOutput {
+                    records: Vec::new(),
+                    puncts: Vec::new(),
+                    records_emitted: 0,
+                });
+            }
             batch.push_punctuation(p);
             if batch.len() >= batch_size {
                 flush_stream_batch(std::mem::replace(
@@ -1111,8 +1149,13 @@ pub(crate) fn transform_fused_consume(
             Ok(())
         },
     );
+    let mut abandoned = false;
     let loop_result: Result<(), PipelineError> = (|| {
         loop {
+            if ctx.failure_stop.is_stopped() {
+                abandoned = true;
+                break;
+            }
             let item: Option<crate::executor::source_stream::SourceStreamEvent> = match timeout {
                 Some(t) => match rx.recv_timeout(t) {
                     Ok(item) => Some(item),
@@ -1160,6 +1203,10 @@ pub(crate) fn transform_fused_consume(
                 }
                 ConsumedSourceEvent::Population => continue,
                 ConsumedSourceEvent::Ended => break,
+                ConsumedSourceEvent::Abandoned => {
+                    abandoned = true;
+                    break;
+                }
             };
             last_file = source_file_arc_of(&record);
             let mut rec = canonicalize(&record);
@@ -1306,6 +1353,12 @@ pub(crate) fn transform_fused_consume(
             );
         }
         return Err(loop_error);
+    }
+    if abandoned {
+        drop(event_batcher);
+        drop(rx);
+        ctx.release_source_consumer(source_name_owned.as_str());
+        return Ok(());
     }
     event_batcher.finish()?;
     ctx.finalize_source_count(&source_name_arc, count);

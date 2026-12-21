@@ -819,6 +819,7 @@ pub(super) fn ingest_source_body(
     input: crate::source::SourceInput,
     stream: crate::executor::source_stream::SourceIngestChannel,
     shutdown_token: Option<crate::pipeline::shutdown::ShutdownToken>,
+    failure_stop: crate::pipeline::shutdown::FailureStop,
     progress: Option<crate::progress::RunProgress>,
     source_runtime: SourceRuntimePolicy,
 ) -> Result<IngestTaskOutcome, PipelineError> {
@@ -826,35 +827,55 @@ pub(super) fn ingest_source_body(
     // explicit cancellation changes the terminal outcome; a concurrently
     // requested shutdown never erases a genuine reader or storage failure.
     let mut outcome = IngestTaskOutcome::new(body.source.name.clone());
+    let caller_shutdown = shutdown_token.clone();
     match ingest_source_body_inner(
         body,
         input,
         stream,
         shutdown_token,
+        failure_stop.clone(),
         progress,
         source_runtime,
         &mut outcome,
     ) {
         Ok(()) => {}
-        Err(PipelineError::Interrupted) => outcome.interrupted = true,
-        Err(PipelineError::Format(clinker_format::FormatError::Interrupted)) => {
-            outcome.interrupted = true;
+        Err(PipelineError::Interrupted)
+        | Err(PipelineError::Format(clinker_format::FormatError::Interrupted)) => {
+            if failure_stop.is_stopped()
+                && !caller_shutdown
+                    .as_ref()
+                    .is_some_and(crate::pipeline::shutdown::ShutdownToken::is_requested)
+            {
+                outcome.abandoned = true;
+            } else {
+                outcome.interrupted = true;
+            }
         }
         Err(PipelineError::Format(clinker_format::FormatError::Resource(resource)))
             if resource.kind == clinker_record::owned_storage::ResourceErrorKind::Cancelled =>
         {
-            outcome.interrupted = true;
+            if failure_stop.is_stopped()
+                && !caller_shutdown
+                    .as_ref()
+                    .is_some_and(crate::pipeline::shutdown::ShutdownToken::is_requested)
+            {
+                outcome.abandoned = true;
+            } else {
+                outcome.interrupted = true;
+            }
         }
         Err(error) => return Err(error),
     }
     Ok(outcome)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ingest_source_body_inner(
     body: clinker_plan::config::pipeline_node::SourceBody,
     input: crate::source::SourceInput,
     stream: crate::executor::source_stream::SourceIngestChannel,
     shutdown_token: Option<crate::pipeline::shutdown::ShutdownToken>,
+    failure_stop: crate::pipeline::shutdown::FailureStop,
     progress: Option<crate::progress::RunProgress>,
     source_runtime: SourceRuntimePolicy,
     outcome: &mut IngestTaskOutcome,
@@ -907,6 +928,7 @@ fn ingest_source_body_inner(
                 Box::new(src_reader),
                 stream,
                 shutdown_token,
+                failure_stop,
                 source_runtime,
                 outcome,
             )
@@ -919,6 +941,7 @@ fn ingest_source_body_inner(
             src_reader,
             stream,
             shutdown_token,
+            failure_stop,
             source_runtime,
             outcome,
         ),
@@ -937,31 +960,38 @@ fn ingest_source_body_inner(
 /// [`SourceStreamEnd`](crate::executor::source_stream::SourceStreamEnd) only
 /// after this returns, so a walk that takes it sees the Source's charge
 /// settled.
+#[allow(clippy::too_many_arguments)]
 fn drive_record_source(
     src_cfg: clinker_plan::config::SourceConfig,
     physical_columns: &[Column],
     src_reader: Box<dyn crate::source::RecordSource>,
     mut stream: crate::executor::source_stream::SourceIngestChannel,
     shutdown_token: Option<crate::pipeline::shutdown::ShutdownToken>,
+    failure_stop: crate::pipeline::shutdown::FailureStop,
     source_runtime: SourceRuntimePolicy,
     outcome: &mut IngestTaskOutcome,
 ) -> Result<(), PipelineError> {
     {
         let mut src_reader = src_reader;
         let shutdown_for_poll = shutdown_token.clone();
-        // Hand the reader its cancellation handle before any read so a
-        // network reader can poll `is_requested()` at page/batch
-        // boundaries and stop within the shutdown bound. The file arm's
-        // default impl ignores it (the dropped-receiver stop suffices).
-        if let Some(token) = shutdown_token {
-            src_reader.set_shutdown_token(token);
-        }
+        // Hand the reader a linked token carrying `failure_stop` as a
+        // secondary stop flag so a network reader (e.g. `RestSource`) wakes
+        // between HTTP pages on downstream failure without mutating the
+        // caller's `ShutdownToken`. `shutdown_for_poll` keeps only the
+        // caller's token so failure stops are recorded as `abandoned`, never
+        // `interrupted`.
+        let reader_token = match shutdown_token {
+            Some(token) => token.with_secondary_stop(failure_stop.handle()),
+            None => crate::pipeline::shutdown::ShutdownToken::detached()
+                .with_secondary_stop(failure_stop.handle()),
+        };
+        src_reader.set_shutdown_token(reader_token);
         // Schema work shares the run capacity, but an already-requested
         // shutdown is handled by the established graceful-stop check at the
         // top of the record loop. Turning it into a schema error here would
         // change a clean interruption into a failed run.
         let schema_permit = source_runtime
-            .acquire(None)
+            .acquire(None, None)
             .ok_or(PipelineError::Interrupted)?;
         let reader_schema = src_reader.schema()?;
         drop(schema_permit);
@@ -1093,6 +1123,10 @@ fn drive_record_source(
                 outcome.interrupted = true;
                 break;
             }
+            if failure_stop.is_stopped() {
+                outcome.abandoned = true;
+                break;
+            }
             if source_runtime
                 .preview()
                 .records_per_source()
@@ -1100,8 +1134,17 @@ fn drive_record_source(
             {
                 break;
             }
-            let Some(read_permit) = source_runtime.acquire(shutdown_for_poll.as_ref()) else {
-                outcome.interrupted = true;
+            let Some(read_permit) =
+                source_runtime.acquire(shutdown_for_poll.as_ref(), Some(&failure_stop))
+            else {
+                if shutdown_for_poll
+                    .as_ref()
+                    .is_some_and(crate::pipeline::shutdown::ShutdownToken::is_requested)
+                {
+                    outcome.interrupted = true;
+                } else {
+                    outcome.abandoned = true;
+                }
                 break;
             };
             read_attempts = read_attempts.saturating_add(1);
@@ -1227,6 +1270,10 @@ fn drive_record_source(
                         outcome.interrupted = true;
                         break;
                     }
+                    if failure_stop.is_stopped() {
+                        outcome.abandoned = true;
+                        break;
+                    }
                     // End of input. The reader may still hold trailing
                     // envelope events — a header-only interchange (envelope
                     // structure, zero body records), or an inner envelope
@@ -1262,6 +1309,14 @@ fn drive_record_source(
                     break;
                 }
                 Err(clinker_format::FormatError::Interrupted) => {
+                    if failure_stop.is_stopped()
+                        && !shutdown_for_poll
+                            .as_ref()
+                            .is_some_and(crate::pipeline::shutdown::ShutdownToken::is_requested)
+                    {
+                        outcome.abandoned = true;
+                        break;
+                    }
                     return Err(PipelineError::Interrupted);
                 }
                 Err(clinker_format::FormatError::DeclaredType(failure)) => {
@@ -3049,6 +3104,7 @@ nodes:
             })),
             stream,
             Some(shutdown.clone()),
+            crate::pipeline::shutdown::FailureStop::default(),
             None,
             SourceRuntimePolicy::new(crate::executor::RunPolicy::new(
                 std::num::NonZeroUsize::MIN,
@@ -3192,6 +3248,7 @@ nodes:
             })),
             stream,
             None,
+            crate::pipeline::shutdown::FailureStop::default(),
             None,
             SourceRuntimePolicy::new(crate::executor::RunPolicy::new(
                 std::num::NonZeroUsize::MIN,
@@ -3315,6 +3372,7 @@ nodes:
             })),
             stream,
             Some(shutdown.clone()),
+            crate::pipeline::shutdown::FailureStop::default(),
             None,
             SourceRuntimePolicy::new(crate::executor::RunPolicy::new(
                 std::num::NonZeroUsize::MIN,
@@ -3454,6 +3512,7 @@ nodes:
                 crate::source::SourceInput::Records(Box::new(reader)),
                 stream,
                 None,
+                crate::pipeline::shutdown::FailureStop::default(),
                 None,
                 SourceRuntimePolicy::new(crate::executor::RunPolicy::new(
                     std::num::NonZeroUsize::MIN,
@@ -3584,6 +3643,7 @@ nodes:
                         crate::source::SourceInput::Records(Box::new(reader)),
                         stream,
                         None,
+                        crate::pipeline::shutdown::FailureStop::default(),
                         None,
                         runtime,
                     )
@@ -3713,6 +3773,7 @@ nodes:
             reader,
             stream,
             None,
+            crate::pipeline::shutdown::FailureStop::default(),
             SourceRuntimePolicy::new(crate::executor::RunPolicy::new(
                 std::num::NonZeroUsize::MIN,
                 crate::executor::PreviewPolicy::Disabled,
@@ -3739,6 +3800,7 @@ nodes:
                 }
                 crate::executor::source_stream::SourceStreamEvent::Ended
                 | crate::executor::source_stream::SourceStreamEvent::Interrupted
+                | crate::executor::source_stream::SourceStreamEvent::Abandoned
                 | crate::executor::source_stream::SourceStreamEvent::Failed(_) => {
                     panic!("the driver sends no terminal event; its caller ends the stream")
                 }
@@ -3814,6 +3876,7 @@ nodes:
             reader,
             stream,
             None,
+            crate::pipeline::shutdown::FailureStop::default(),
             SourceRuntimePolicy::new(crate::executor::RunPolicy::new(
                 std::num::NonZeroUsize::MIN,
                 crate::executor::PreviewPolicy::RecordsPerSource(
