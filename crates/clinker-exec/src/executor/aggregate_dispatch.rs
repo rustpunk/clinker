@@ -142,6 +142,18 @@ where
     };
     #[cfg(not(feature = "test-utils"))]
     let AggregateDispatchContext::Live(ctx) = ctx.into();
+    // Whether this aggregate participates in retraction-mode
+    // commit is fully determined by the planner-set
+    // retraction-strategy flags on `compiled`: `requires_lineage`
+    // for all-Reversible bindings, `requires_buffer_mode` for
+    // any BufferRequired binding. Strict aggregates have both
+    // flags `false` and bypass the retain-finalize-into-state
+    // path entirely. Time-windowed aggregates always take the
+    // strict path — relaxed-CK retraction over multi-window
+    // emissions is not supported (see `apply_retraction_flags`).
+    let is_time_windowed = config.time_window.is_some();
+    let is_relaxed =
+        !is_time_windowed && (compiled.requires_lineage || compiled.requires_buffer_mode);
     let op_signal = ctx.start_operator_signal(crate::telemetry::OperatorKind::Aggregate, name);
     let result: Result<u64, PipelineError> = (|| {
         let spec = AggregateSpec {
@@ -152,18 +164,6 @@ where
             strategy: agg_strategy,
             has_distinct,
         };
-        // Whether this aggregate participates in retraction-mode
-        // commit is fully determined by the planner-set
-        // retraction-strategy flags on `compiled`: `requires_lineage`
-        // for all-Reversible bindings, `requires_buffer_mode` for
-        // any BufferRequired binding. Strict aggregates have both
-        // flags `false` and bypass the retain-finalize-into-state
-        // path entirely. Time-windowed aggregates always take the
-        // strict path — relaxed-CK retraction over multi-window
-        // emissions is not supported (see `apply_retraction_flags`).
-        let is_time_windowed = config.time_window.is_some();
-        let is_relaxed =
-            !is_time_windowed && (compiled.requires_lineage || compiled.requires_buffer_mode);
         // Hash-aggregation dispatch arm.
         //
         // DataFusion PR #9241 / #12086 lesson: any
@@ -446,7 +446,15 @@ where
             },
         )
     })();
-    ctx.finish_operator_signal(op_signal, &result);
+    match (&result, is_relaxed) {
+        (Ok(records_out), true) => {
+            if let Some(signal) = op_signal {
+                ctx.operator_signal_carry
+                    .park(signal.into_carry(*records_out));
+            }
+        }
+        _ => ctx.finish_operator_signal(op_signal, &result),
+    }
     result.map(|_| ())
 }
 

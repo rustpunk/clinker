@@ -461,7 +461,6 @@ fn run_cull_grouped(
     // the rows are routed.
     drop(groups);
 
-    let records_out = (kept.len() + removed.len()) as u64;
     emit_ports(
         ctx,
         current_dag,
@@ -471,8 +470,7 @@ fn run_cull_grouped(
         kept,
         removed,
         input_puncts,
-    )?;
-    Ok(records_out)
+    )
 }
 
 /// Fold every input record through an in-memory aggregate over the OR of all
@@ -649,7 +647,7 @@ fn emit_ports(
     kept: Vec<(Record, crate::executor::stream_event::SourceRowId)>,
     removed: Vec<(Record, crate::executor::stream_event::SourceRowId)>,
     input_puncts: Vec<crate::executor::stream_event::Punctuation>,
-) -> Result<(), PipelineError> {
+) -> Result<u64, PipelineError> {
     // The edge's `producer_port` tag selects the record set: `Some(removed_to)`
     // → removed rows, anything else (the untagged main reference, or an
     // explicit `main`) → kept rows.
@@ -676,11 +674,15 @@ fn emit_ports(
         })
         .collect();
 
+    let mut kept_connected = false;
+    let mut removed_connected = false;
     for (succ, port, edge_id) in outgoing {
         let records: &Vec<(Record, crate::executor::stream_event::SourceRowId)> =
             if is_removed_port(port.as_deref()) {
+                removed_connected = true;
                 &removed
             } else {
+                kept_connected = true;
                 &kept
             };
         // Cross-region tee: a successor inside a deferred region this Cull is
@@ -710,6 +712,8 @@ fn emit_ports(
             )?;
         }
     }
+    let emitted = (if kept_connected { kept.len() } else { 0 }
+        + if removed_connected { removed.len() } else { 0 }) as u64;
     let spill_allowed = node_buffer_spill_allowed(current_dag, node_idx);
     for port in pred_ports {
         let records = if is_removed_port(port.as_deref()) {
@@ -728,7 +732,7 @@ fn emit_ports(
             spill_allowed,
         )?;
     }
-    Ok(())
+    Ok(emitted)
 }
 
 /// Whether `node` must address each incoming predecessor slot directly rather

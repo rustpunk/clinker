@@ -852,10 +852,12 @@ impl OperatorSignalCarry {
 }
 
 /// Parked operator lifecycles waiting for the deferred-region converge loop to
-/// stop. Mirrors [`crate::log_dispatch::ParkedTransformSignals`]:
-/// `close_converged` emits each operator's converged counts and `Ok` span, and
-/// `Drop` emits `Interrupted` / `SpanStatus::Unset` for any entry left behind
-/// by an early error or unwind.
+/// stop. `close_converged` emits each operator's converged counts and `Ok`
+/// span, `close_interrupted` handles explicit cancellation (`Unset` span),
+/// `close_failed` and `close_failed_one` emit `Failed` / `SpanStatus::Error`,
+/// and `Drop` emits `Failed` / `SpanStatus::Error` for any entry left behind
+/// by a non-cancellation error or unwind (matching [`OperatorSignal::drop`],
+/// [`SinkSignal::drop`], and [`DeadLetterSignal::drop`]).
 pub(crate) struct ParkedOperatorSignals {
     producer: Option<TelemetryProducer>,
     parked: std::collections::HashMap<(OperatorKind, Box<str>), OperatorSignalCarry>,
@@ -882,6 +884,25 @@ impl ParkedOperatorSignals {
         self.parked.insert(key, carry);
     }
 
+    /// Replace the parked record count for `(kind, logical_node)` when present.
+    pub(crate) fn update_records(&mut self, kind: OperatorKind, logical_node: &str, records: u64) {
+        if let Some(carry) = self.parked.get_mut(&(kind, Box::from(logical_node))) {
+            carry.records = records;
+        }
+    }
+
+    /// Remove and close a single parked operator as failed (`SpanStatus::Error`).
+    pub(crate) fn close_failed_one(&mut self, kind: OperatorKind, logical_node: &str) {
+        let Some(carry) = self.parked.remove(&(kind, Box::from(logical_node))) else {
+            return;
+        };
+        let Some(producer) = self.producer.clone() else {
+            return;
+        };
+        let terminal = carry.kind.failed_key();
+        carry.close_with(&producer, SpanStatus::Error, terminal);
+    }
+
     pub(crate) fn close_converged(&mut self) {
         let Some(producer) = self.producer.clone() else {
             self.parked.clear();
@@ -892,6 +913,30 @@ impl ParkedOperatorSignals {
             carry.close_with(&producer, SpanStatus::Ok, terminal);
         }
     }
+
+    /// Close all parked operators as interrupted by explicit cancellation.
+    pub(crate) fn close_interrupted(&mut self) {
+        let Some(producer) = self.producer.clone() else {
+            self.parked.clear();
+            return;
+        };
+        for (_, carry) in self.parked.drain() {
+            let terminal = carry.kind.interrupted_key();
+            carry.close_with(&producer, SpanStatus::Unset, terminal);
+        }
+    }
+
+    /// Close all parked operators as failed (`SpanStatus::Error`).
+    pub(crate) fn close_failed(&mut self) {
+        let Some(producer) = self.producer.clone() else {
+            self.parked.clear();
+            return;
+        };
+        for (_, carry) in self.parked.drain() {
+            let terminal = carry.kind.failed_key();
+            carry.close_with(&producer, SpanStatus::Error, terminal);
+        }
+    }
 }
 
 impl Drop for ParkedOperatorSignals {
@@ -900,8 +945,8 @@ impl Drop for ParkedOperatorSignals {
             return;
         };
         for (_, carry) in self.parked.drain() {
-            let terminal = carry.kind.interrupted_key();
-            carry.close_with(&producer, SpanStatus::Unset, terminal);
+            let terminal = carry.kind.failed_key();
+            carry.close_with(&producer, SpanStatus::Error, terminal);
         }
     }
 }
@@ -2831,7 +2876,7 @@ mod tests {
     }
 
     #[test]
-    fn parked_operator_signals_drop_emits_interrupted_unset_span() {
+    fn parked_operator_signals_drop_emits_failed_error_span() {
         let (producer, receiver) = arena("256B");
         let mut parked = ParkedOperatorSignals::new(Some(producer.clone()));
         let sig = OperatorSignal::deferred(producer.clone(), OperatorKind::Route, "r", None);
@@ -2839,17 +2884,101 @@ mod tests {
         drop(parked);
         drop(producer);
 
-        let batch = receiver
-            .try_recv_batch()
-            .expect("expected interrupted batch");
+        let batch = receiver.try_recv_batch().expect("expected failed batch");
         assert_eq!(batch.metric(MetricKey::RouteStarted), 1);
         assert_eq!(batch.metric(MetricKey::RouteCompleted), 0);
-        assert_eq!(batch.metric(MetricKey::RouteFailed), 0);
-        assert_eq!(batch.metric(MetricKey::RouteInterrupted), 1);
+        assert_eq!(batch.metric(MetricKey::RouteFailed), 1);
+        assert_eq!(batch.metric(MetricKey::RouteInterrupted), 0);
         assert_eq!(batch.metric(MetricKey::RouteRecords), 4);
         assert_eq!(batch.traces().len(), 1);
         assert_eq!(batch.traces()[0].name, SpanName::Route);
+        assert_eq!(batch.traces()[0].status, SpanStatus::Error);
+    }
+
+    #[test]
+    fn parked_operator_signals_close_interrupted_and_close_failed() {
+        let (producer, receiver) = arena("256B");
+        let mut parked = ParkedOperatorSignals::new(Some(producer.clone()));
+        let sig = OperatorSignal::deferred(producer.clone(), OperatorKind::Merge, "m", None);
+        parked.park(sig.into_carry(2));
+        parked.close_interrupted();
+        drop(parked);
+        drop(producer);
+
+        let batch = receiver
+            .try_recv_batch()
+            .expect("expected interrupted batch");
+        assert_eq!(batch.metric(MetricKey::MergeStarted), 1);
+        assert_eq!(batch.metric(MetricKey::MergeCompleted), 0);
+        assert_eq!(batch.metric(MetricKey::MergeFailed), 0);
+        assert_eq!(batch.metric(MetricKey::MergeInterrupted), 1);
+        assert_eq!(batch.metric(MetricKey::MergeRecords), 2);
+        assert_eq!(batch.traces().len(), 1);
+        assert_eq!(batch.traces()[0].name, SpanName::Merge);
         assert_eq!(batch.traces()[0].status, SpanStatus::Unset);
+
+        let (producer, receiver) = arena("256B");
+        let mut parked = ParkedOperatorSignals::new(Some(producer.clone()));
+        let sig = OperatorSignal::deferred(producer.clone(), OperatorKind::Reshape, "sh", None);
+        parked.park(sig.into_carry(6));
+        parked.close_failed();
+        drop(parked);
+        drop(producer);
+
+        let batch = receiver.try_recv_batch().expect("expected failed batch");
+        assert_eq!(batch.metric(MetricKey::ReshapeStarted), 1);
+        assert_eq!(batch.metric(MetricKey::ReshapeCompleted), 0);
+        assert_eq!(batch.metric(MetricKey::ReshapeFailed), 1);
+        assert_eq!(batch.metric(MetricKey::ReshapeInterrupted), 0);
+        assert_eq!(batch.metric(MetricKey::ReshapeRecords), 6);
+        assert_eq!(batch.traces().len(), 1);
+        assert_eq!(batch.traces()[0].name, SpanName::Reshape);
+        assert_eq!(batch.traces()[0].status, SpanStatus::Error);
+    }
+
+    #[test]
+    fn parked_operator_signals_update_records_and_close_failed_one() {
+        let (producer, receiver) = arena("512B");
+        let mut parked = ParkedOperatorSignals::new(Some(producer.clone()));
+
+        let ok_sig =
+            OperatorSignal::deferred(producer.clone(), OperatorKind::Aggregate, "agg_ok", None);
+        parked.park(ok_sig.into_carry(9));
+        parked.update_records(OperatorKind::Aggregate, "agg_ok", 3);
+
+        let zero_sig =
+            OperatorSignal::deferred(producer.clone(), OperatorKind::Aggregate, "agg_zero", None);
+        parked.park(zero_sig.into_carry(5));
+        parked.update_records(OperatorKind::Aggregate, "agg_zero", 0);
+
+        let bad_sig =
+            OperatorSignal::deferred(producer.clone(), OperatorKind::Aggregate, "agg_bad", None);
+        parked.park(bad_sig.into_carry(4));
+        parked.close_failed_one(OperatorKind::Aggregate, "agg_bad");
+        // Calling again for a missing entry is a no-op.
+        parked.close_failed_one(OperatorKind::Aggregate, "agg_bad");
+
+        parked.close_converged();
+        drop(parked);
+        drop(producer);
+
+        let batch = receiver.try_recv_batch().expect("expected batch");
+        assert_eq!(batch.metric(MetricKey::AggregateStarted), 3);
+        assert_eq!(batch.metric(MetricKey::AggregateCompleted), 2);
+        assert_eq!(batch.metric(MetricKey::AggregateFailed), 1);
+        assert_eq!(batch.metric(MetricKey::AggregateInterrupted), 0);
+        assert_eq!(batch.metric(MetricKey::AggregateRecords), 7);
+        assert_eq!(batch.traces().len(), 3);
+        let status_for = |node: &str| {
+            batch
+                .traces()
+                .iter()
+                .find(|s| s.logical_node.as_str() == node)
+                .map(|s| s.status)
+        };
+        assert_eq!(status_for("agg_ok"), Some(SpanStatus::Ok));
+        assert_eq!(status_for("agg_zero"), Some(SpanStatus::Ok));
+        assert_eq!(status_for("agg_bad"), Some(SpanStatus::Error));
     }
 
     #[test]

@@ -643,6 +643,22 @@ previous export, not a running total, and carries the `startTimeUnixNano` and
 reading any single point as an absolute value will understate the run, often by
 a large factor on a long one.
 
+The eight intermediate operators emit one closed span each —
+`clinker.aggregate`, `clinker.combine`, `clinker.reshape`, `clinker.cull`,
+`clinker.sort`, `clinker.route`, `clinker.merge`, and `clinker.envelope` — and
+five monotonic delta-temporality sum metrics per operator (`<span_name>.started`,
+`<span_name>.completed`, `<span_name>.failed`, `<span_name>.interrupted`, and
+`<span_name>.records`). Each execution records `started` on entry and exactly
+one terminal counter on exit: `completed` (span `OK`), `interrupted` (span
+`UNSET`, explicit cancellation), or `failed` (span `ERROR`, non-cancellation
+error, degraded relaxed aggregate, or unfinished unwind/drop). `records` is
+emitted when non-zero and counts records emitted to connected downstream edges
+(for `cull`, rows routed to an unconnected `removed_to` port are excluded).
+Inside a relaxed correlation-key deferred region (and for relaxed-CK aggregates
+awaiting commit convergence), the operator's lifecycle is parked across
+retraction iterations so convergence reports one `started`/terminal pair, one
+closed span spanning the loop, and the converged pass's record count.
+
 Each real Sink writer work unit likewise emits one `clinker.sink.started` and
 exactly one of `clinker.sink.completed`, `clinker.sink.failed`, or
 `clinker.sink.interrupted`. `clinker.sink.records`, `clinker.sink.errors`, and
