@@ -222,11 +222,18 @@ fn extract_marked(page: &str, md: &str) -> (Vec<MarkedBlock>, Vec<String>) {
 }
 
 /// Whether a file stem names a diagnostic page (`E349`, `W101`, `E150b`,
-/// `E15Y`, …): an `E`/`W` followed by a digit. Filters out meta files such as
-/// `README.md` while still discovering every code page dynamically.
+/// `E15Y`, `E-SEC-001`, …): an `E`/`W` followed by a digit, or `E-SEC-`
+/// followed by ASCII digits. Filters out meta files such as `README.md` while
+/// still discovering every code page dynamically.
 fn is_code_page(stem: &str) -> bool {
     let mut chars = stem.chars();
-    matches!(chars.next(), Some('E' | 'W')) && matches!(chars.next(), Some(c) if c.is_ascii_digit())
+    if matches!(chars.next(), Some('E' | 'W'))
+        && matches!(chars.next(), Some(c) if c.is_ascii_digit())
+    {
+        return true;
+    }
+    stem.strip_prefix("E-SEC-")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// Does the block already declare a top-level `pipeline:` key? A key at column

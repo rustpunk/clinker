@@ -1,0 +1,4 @@
+use bad_late
+let = "unclosed
+emit { a: 1 + * / => @@@ }
+fn broken(a, b { return

@@ -1,0 +1,45 @@
+[package]
+name = "clinker-cargo-fuzz"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone workspace root so libfuzzer-sys and its C++ runtime never enter
+# either the main Clinker workspace or the offline `fuzz/` smoke-test lockfile.
+[workspace]
+
+[dependencies]
+clinker-fuzz = { path = ".." }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "yaml_config"
+path = "fuzz_targets/yaml_config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cxl_pipeline"
+path = "fuzz_targets/cxl_pipeline.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "edi_readers"
+path = "fuzz_targets/edi_readers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tabular_readers"
+path = "fuzz_targets/tabular_readers.rs"
+test = false
+doc = false
+bench = false

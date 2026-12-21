@@ -879,6 +879,7 @@ fn authored_surfaces_contain_only_explicit_retired_terminal_examples() {
         ("docs/ai/20_CRATE_MAP.md".to_owned(), 1),
         ("docs/ai/70_GLOSSARY.md".to_owned(), 1),
         ("docs/engine/src/architecture.md".to_owned(), 1),
+        ("docs/explain/E376.md".to_owned(), 8),
         ("docs/user/src/nodes/sink.md".to_owned(), 1),
         ("docs/user/src/ops/explain.md".to_owned(), 1),
     ]);

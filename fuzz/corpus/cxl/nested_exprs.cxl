@@ -1,0 +1,4 @@
+let x = ((((((((((1 + 2) * (3 + 4)) - 5) / 1) + id))))))
+let y = [item + 1 for item in items if item > 0]
+emit x = x
+emit y = y
