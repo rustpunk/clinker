@@ -1360,7 +1360,6 @@ nodes:
         out: "flag",
         body: r#"  - type: composition
     name: cr
-    input: inp
     use: ./reader.comp.yaml
     inputs: {}
     resources: { orders: shared_orders }

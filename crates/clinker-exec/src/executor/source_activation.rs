@@ -454,7 +454,6 @@ nodes:
       schema: [{ name: seed, type: string }]
   - type: composition
     name: call
-    input: driver
     use: ../compositions/memory_reader.comp.yaml
     inputs: {}
     resources: { input: shared_input }
@@ -793,7 +792,6 @@ nodes:
       schema: [{ name: seed, type: string }]
   - type: composition
     name: call
-    input: driver
     use: ../compositions/memory_reader.comp.yaml
     inputs: {}
     resources: { input: shared_input }
@@ -957,7 +955,6 @@ nodes:
       schema: [{ name: seed, type: string }]
   - type: composition
     name: call
-    input: driver
     use: ../compositions/memory_reader.comp.yaml
     inputs: {}
     resources: { input: shared_input, other_input: shared_input }

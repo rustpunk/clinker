@@ -1627,7 +1627,6 @@ fn a_nested_call_with_no_input_ports_returns_the_outer_body_s_own_columns() {
         "after",
         r#"  - type: composition
     name: ic
-    input: inp
     use: ./inner.comp.yaml
     inputs: {}
     resources: { own_data: shared }
@@ -4190,11 +4189,11 @@ fn a_port_reading_the_calls_own_sink_is_refused_at_compile_time() {
     let pipeline = PIPELINE.replace("      inp: src\n", "      inp: out\n");
     let diags = refused_cycle(&pipeline);
     assert_eq!(diags.len(), 1, "{:#?}", describe(&diags));
-    assert_eq!(diags[0].code, "E102");
-    assert_eq!(
-        diags[0].message,
-        "composition node \"call\": input port \"inp\" binds to \"out\" which has no bound \
-         schema"
+    assert_eq!(diags[0].code, "E003");
+    assert!(
+        diags[0].message.contains("cycle detected"),
+        "unexpected E003 message: {}",
+        diags[0].message
     );
 }
 
@@ -4207,11 +4206,11 @@ fn a_port_reading_a_transform_downstream_of_the_call_is_refused_at_compile_time(
     );
     let diags = refused_cycle(&pipeline);
     assert_eq!(diags.len(), 1, "{:#?}", describe(&diags));
-    assert_eq!(diags[0].code, "E102");
-    assert_eq!(
-        diags[0].message,
-        "composition node \"call\": input port \"inp\" binds to \"down\" which has no bound \
-         schema"
+    assert_eq!(diags[0].code, "E003");
+    assert!(
+        diags[0].message.contains("cycle detected"),
+        "unexpected E003 message: {}",
+        diags[0].message
     );
 }
 
@@ -4228,13 +4227,14 @@ fn two_calls_feeding_each_other_are_refused_at_compile_time() {
         .replace("    input: call\n", "    input: b\n");
     let diags = refused_cycle(&pipeline);
     assert!(
-        !diags.is_empty() && diags.iter().all(|d| d.code == "E102"),
+        !diags.is_empty() && diags.iter().all(|d| d.code == "E003"),
         "{:#?}",
         describe(&diags)
     );
-    assert_eq!(
-        diags[0].message,
-        "composition node \"a\": input port \"inp\" binds to \"b\" which has no bound schema"
+    assert!(
+        diags[0].message.contains("cycle detected"),
+        "unexpected E003 message: {}",
+        diags[0].message
     );
 }
 
@@ -4319,14 +4319,102 @@ nodes:
 }
 
 #[test]
-fn nested_no_input_composition_ignores_placeholder_header_input() {
+fn nested_no_input_composition_with_omitted_header_input_compiles() {
     let pipeline = r#"
 pipeline:
   name: nested_no_input
 nodes:
   - type: composition
     name: outer
-    input: none
+    use: ../compositions/outer.comp.yaml
+    inputs: {}
+    resources: { own_data: shared }
+  - type: sink
+    name: out
+    input: outer
+    config:
+      name: out
+      type: csv
+      path: out.csv
+"#;
+    let outer = r#"_compose:
+  name: outer
+  inputs: {}
+  outputs:
+    out: inner
+  config_schema: {}
+  resources_schema:
+    own_data: { kind: file, required: true }
+
+nodes:
+  - type: composition
+    name: inner
+    use: ./inner.comp.yaml
+    inputs: {}
+    resources: { own_data: shared }
+"#;
+    let inner = r#"_compose:
+  name: inner
+  inputs: {}
+  outputs:
+    out: last
+  config_schema: {}
+  resources_schema:
+    own_data: { kind: file, required: true }
+
+nodes:
+  - type: source
+    name: src
+    config:
+      name: src
+      type: csv
+      resource: own_data
+      schema:
+        - { name: id, type: int }
+  - type: transform
+    name: last
+    input: src
+    config:
+      cxl: |
+        emit doubled = id * 2
+"#;
+    compile_in(
+        pipeline,
+        &[
+            ("compositions/outer.comp.yaml", outer),
+            ("compositions/inner.comp.yaml", inner),
+            ("data/in.csv", "id\n1\n"),
+            (
+                "clinker.toml",
+                "[catalog.resources.shared]\nkind = \"file\"\npath = \"data/in.csv\"\naccess = \"read\"\n",
+            ),
+        ],
+    )
+    .unwrap_or_else(|diags| {
+        panic!(
+            "nested no-input composition without header input should compile: {:#?}",
+            describe(&diags)
+        )
+    });
+}
+
+#[test]
+fn unused_header_input_on_zero_input_composition_is_rejected_with_e103() {
+    let pipeline = r#"
+pipeline:
+  name: zero_input_unused_header
+nodes:
+  - type: source
+    name: driver
+    config:
+      name: driver
+      type: csv
+      path: data/in.csv
+      schema:
+        - { name: id, type: int }
+  - type: composition
+    name: outer
+    input: driver
     use: ../compositions/outer.comp.yaml
     inputs: {}
     resources: { own_data: shared }
@@ -4380,7 +4468,8 @@ nodes:
       cxl: |
         emit doubled = id * 2
 "#;
-    compile_in(
+    // Top-level unused `input: driver`.
+    let Err(diags) = compile_in(
         pipeline,
         &[
             ("compositions/outer.comp.yaml", outer),
@@ -4391,13 +4480,66 @@ nodes:
                 "[catalog.resources.shared]\nkind = \"file\"\npath = \"data/in.csv\"\naccess = \"read\"\n",
             ),
         ],
-    )
-    .unwrap_or_else(|diags| {
-        panic!(
-            "nested no-input composition should compile: {:#?}",
-            describe(&diags)
-        )
-    });
+    ) else {
+        panic!("unused `input: driver` on zero-input composition must fail with E103");
+    };
+    let e103 = diags
+        .iter()
+        .find(|d| d.code == "E103")
+        .unwrap_or_else(|| panic!("expected E103, got: {:#?}", describe(&diags)));
+    assert!(
+        e103.message.contains("outer") && e103.message.contains("input: driver"),
+        "unexpected E103 message: {}",
+        e103.message
+    );
+    assert_eq!(
+        e103.primary.span.synthetic_line_number(),
+        Some(15),
+        "E103 should anchor to the authored `input: driver` line, got {:?}",
+        e103.primary
+    );
+    let help = e103.help.as_deref().unwrap_or("");
+    assert!(
+        help.contains("remove") && help.contains("input: driver"),
+        "expected removal help, got: {help}"
+    );
+
+    // Nested unused `input: none` (top-level call omits `input:`).
+    let clean_top = pipeline.replace("    input: driver\n", "");
+    let Err(nested_diags) = compile_in(
+        &clean_top,
+        &[
+            ("compositions/outer.comp.yaml", outer),
+            ("compositions/inner.comp.yaml", inner),
+            ("data/in.csv", "id\n1\n"),
+            (
+                "clinker.toml",
+                "[catalog.resources.shared]\nkind = \"file\"\npath = \"data/in.csv\"\naccess = \"read\"\n",
+            ),
+        ],
+    ) else {
+        panic!("nested unused `input: none` on zero-input composition must fail with E103");
+    };
+    let nested_e103 = nested_diags
+        .iter()
+        .find(|d| d.code == "E103")
+        .unwrap_or_else(|| panic!("expected nested E103, got: {:#?}", describe(&nested_diags)));
+    assert!(
+        nested_e103.message.contains("inner") && nested_e103.message.contains("input: none"),
+        "unexpected nested E103 message: {}",
+        nested_e103.message
+    );
+    assert_eq!(
+        nested_e103.primary.span.synthetic_line_number(),
+        Some(13),
+        "nested E103 should anchor to the authored `input: none` line, got {:?}",
+        nested_e103.primary
+    );
+    let nested_help = nested_e103.help.as_deref().unwrap_or("");
+    assert!(
+        nested_help.contains("remove") && nested_help.contains("input: none"),
+        "expected nested removal help, got: {nested_help}"
+    );
 }
 
 #[test]

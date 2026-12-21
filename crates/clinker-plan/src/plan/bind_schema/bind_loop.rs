@@ -1058,6 +1058,7 @@ pub(super) fn bind_schema_inner(
                     .insert(node_id, declared_multiple);
             }
             PipelineNode::Composition {
+                header,
                 r#use,
                 inputs,
                 config,
@@ -1069,6 +1070,7 @@ pub(super) fn bind_schema_inner(
                         node_name: &name,
                         node_id,
                         use_path: r#use,
+                        header_input: header.input.as_ref(),
                         call_inputs: inputs,
                         call_config: config,
                         call_resources: resources,

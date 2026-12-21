@@ -49,7 +49,7 @@ use crate::config::composition::{
     LayerKind, ResourceBinding, SchemaLayer, SchemaProvRecorder, SchemaProvenanceDb,
     is_reserved_credential_selector,
 };
-use crate::config::node_header::{NodeHeader, NodeInput};
+use crate::config::node_header::{CompositionHeader, NodeInput};
 use crate::config::patch::apply_schema_ops;
 use crate::config::{PipelineNode, SchemaColumnOp};
 use crate::yaml::{CxlSource, Spanned};
@@ -955,20 +955,22 @@ fn build_composition_node(
 ) -> PipelineNode {
     // A composition consumes through its named-port `inputs:` map — the
     // authoritative call-site binding the top-level edge wiring reads to feed
-    // it. `header.input` is the YAML-shape obligation the shared `NodeHeader`
-    // carries and drives consumer rewiring, but it produces no incoming edge on
-    // its own. Binding the sole input port to the splice anchor here is what
-    // makes the injected node wire up like a hand-authored call site instead of
-    // sitting dead with no producer.
-    let mut inputs = IndexMap::new();
-    if let Some(port) = input_port {
-        inputs.insert(port, node_input_ref(&input));
-    }
+    // it. Only set `header.input` when the sole declared input port is bound,
+    // so zero-input compositions (and unresolved-port calls) don't carry an
+    // inert `input:` that `validate_inputs` rejects with E103.
+    let (inputs, header_input) = match input_port {
+        Some(port) => {
+            let mut map = IndexMap::new();
+            map.insert(port, node_input_ref(&input));
+            (map, Some(Spanned::new(input, loc, loc)))
+        }
+        None => (IndexMap::new(), None),
+    };
     PipelineNode::Composition {
-        header: NodeHeader {
+        header: CompositionHeader {
             name: alias.clone(),
             description: None,
-            input: Spanned::new(input, loc, loc),
+            input: header_input,
             notes: None,
         },
         r#use: use_path,
@@ -1332,8 +1334,12 @@ fn reroute_single_ref(node: &mut PipelineNode, from: &str, to: &str) {
         | PipelineNode::Route { header, .. }
         | PipelineNode::Sink { header, .. }
         | PipelineNode::Reshape { header, .. }
-        | PipelineNode::Cull { header, .. }
-        | PipelineNode::Composition { header, .. } => repoint(&mut header.input.value, from, to),
+        | PipelineNode::Cull { header, .. } => repoint(&mut header.input.value, from, to),
+        PipelineNode::Composition { header, .. } => {
+            if let Some(input) = header.input.as_mut() {
+                repoint(&mut input.value, from, to);
+            }
+        }
         PipelineNode::Merge { header, .. } => {
             for input in &mut header.inputs {
                 repoint(&mut input.value, from, to);
@@ -1628,7 +1634,7 @@ config:
                 ..
             } => {
                 assert_eq!(header.name, "fraud_check");
-                assert_eq!(header.input.value, NodeInput::Single("normalize".into()));
+                assert!(header.input.is_none());
                 assert_eq!(
                     r#use,
                     &PathBuf::from("../composition/fraud_check.comp.yaml")
@@ -1675,11 +1681,12 @@ nodes:
     fn composition_wiring(
         nodes: &[Spanned<PipelineNode>],
         name: &str,
-    ) -> (NodeInput, IndexMap<String, String>) {
+    ) -> (Option<NodeInput>, IndexMap<String, String>) {
         match &nodes.iter().find(|n| n.value.name() == name).unwrap().value {
-            PipelineNode::Composition { header, inputs, .. } => {
-                (header.input.value.clone(), inputs.clone())
-            }
+            PipelineNode::Composition { header, inputs, .. } => (
+                header.input.as_ref().map(|i| i.value.clone()),
+                inputs.clone(),
+            ),
             other => panic!("expected composition {name:?}, got {}", other.type_tag()),
         }
     }
@@ -1708,7 +1715,7 @@ after: normalize
         // The injected composition's sole input port is bound to the splice
         // anchor, so the top-level edge wiring feeds it (defect 1).
         let (screen_header, screen_inputs) = composition_wiring(&out, "screen");
-        assert_eq!(screen_header, NodeInput::Single("normalize".into()));
+        assert_eq!(screen_header, Some(NodeInput::Single("normalize".into())));
         assert_eq!(
             screen_inputs.get("inp").map(String::as_str),
             Some("normalize")
@@ -1718,7 +1725,7 @@ after: normalize
         // The downstream composition consumer's named-port `inputs:` map follows
         // the rewire onto the injected node — not just its header input (defect 2).
         let (scorer_header, scorer_inputs) = composition_wiring(&out, "scorer");
-        assert_eq!(scorer_header, NodeInput::Single("screen".into()));
+        assert_eq!(scorer_header, Some(NodeInput::Single("screen".into())));
         assert_eq!(scorer_inputs.get("inp").map(String::as_str), Some("screen"));
     }
 
@@ -1737,7 +1744,8 @@ after: normalize
 "#,
         );
         let out = apply_overlay_ops(base, one(op)).expect("apply");
-        let (_, screen_inputs) = composition_wiring(&out, "screen");
+        let (screen_header, screen_inputs) = composition_wiring(&out, "screen");
+        assert!(screen_header.is_none());
         assert!(screen_inputs.is_empty());
     }
 
@@ -1768,7 +1776,7 @@ before: scorer
 
         // The injected node takes over the anchor's former upstream (`normalize`).
         let (screen_header, screen_inputs) = composition_wiring(&out, "screen");
-        assert_eq!(screen_header, NodeInput::Single("normalize".into()));
+        assert_eq!(screen_header, Some(NodeInput::Single("normalize".into())));
         assert_eq!(
             screen_inputs.get("inp").map(String::as_str),
             Some("normalize")
@@ -1777,7 +1785,7 @@ before: scorer
         // The anchor now reads the injected node through both its header input
         // and its `inputs:` map — the map is what actually feeds it.
         let (scorer_header, scorer_inputs) = composition_wiring(&out, "scorer");
-        assert_eq!(scorer_header, NodeInput::Single("screen".into()));
+        assert_eq!(scorer_header, Some(NodeInput::Single("screen".into())));
         assert_eq!(scorer_inputs.get("inp").map(String::as_str), Some("screen"));
     }
 

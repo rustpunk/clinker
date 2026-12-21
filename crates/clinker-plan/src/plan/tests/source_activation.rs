@@ -68,13 +68,11 @@ nodes:
       schema: [{ name: id, type: string }]
   - type: composition
     name: first
-    input: driver
     use: ../compositions/catalog_reader.comp.yaml
     inputs: {}
     resources: { orders: shared_orders }
   - type: composition
     name: second
-    input: driver
     use: ../compositions/catalog_reader.comp.yaml
     inputs: {}
     resources: { orders: shared_orders }
@@ -419,7 +417,6 @@ nodes:
       schema: [{{ name: id, type: string }}]
   - type: composition
     name: call
-    input: driver
     use: ../compositions/{body}.comp.yaml
 {call_fields}"#
     )

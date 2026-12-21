@@ -101,13 +101,11 @@ nodes:
       schema: [{ name: seed, type: string }]
   - type: composition
     name: first
-    input: driver
     use: ../compositions/fixed_reader.comp.yaml
     inputs: {}
     resources: { input: shared_input }
   - type: composition
     name: second
-    input: driver
     use: ../compositions/fixed_reader.comp.yaml
     inputs: {}
     resources: { input: shared_input }

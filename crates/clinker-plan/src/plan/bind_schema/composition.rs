@@ -15,6 +15,7 @@ use crate::config::composition::{
     CompositionFile, CompositionSignature, LayerKind, OutputAlias, PortDecl, ProvenanceDb,
     ResolvedValue, ResourceBinding,
 };
+use crate::config::node_header::NodeInput;
 use crate::config::pipeline_node::PipelineNode;
 use crate::plan::PlanNodeId;
 use crate::plan::composition_body::{BoundBody, CompositionBodyId};
@@ -100,6 +101,7 @@ pub(super) struct CompositionBindParams<'a> {
     /// (or sharing a name with a top-level node) get distinct entries.
     pub(super) node_id: PlanNodeId,
     pub(super) use_path: &'a Path,
+    pub(super) header_input: Option<&'a Spanned<NodeInput>>,
     pub(super) call_inputs: &'a IndexMap<String, String>,
     pub(super) call_config: &'a IndexMap<String, serde_json::Value>,
     pub(super) call_resources: &'a IndexMap<String, ResourceBinding>,
@@ -429,6 +431,7 @@ fn bind_call(
         node_name,
         node_id,
         use_path,
+        header_input,
         call_inputs,
         call_config,
         call_resources,
@@ -491,7 +494,7 @@ fn bind_call(
 
     // 3. Validate call-site inputs against signature.
     let mut has_errors = false;
-    if !validate_inputs(call_inputs, signature, node_name, span, diags) {
+    if !validate_inputs(call_inputs, header_input, signature, node_name, span, diags) {
         has_errors = true;
     }
 
@@ -1566,8 +1569,8 @@ fn bind_call(
         let n_name = n.name().to_string();
         let inputs: Vec<String> = match n {
             PipelineNode::Source { .. } => Vec::new(),
-            PipelineNode::Composition { header, .. }
-            | PipelineNode::Transform { header, .. }
+            PipelineNode::Composition { inputs, .. } => inputs.values().cloned().collect(),
+            PipelineNode::Transform { header, .. }
             | PipelineNode::Aggregate { header, .. }
             | PipelineNode::Route { header, .. }
             | PipelineNode::Reshape { header, .. }
@@ -1851,16 +1854,48 @@ fn compile_body_source_requirements(
     valid.then_some(requirements)
 }
 
-/// Validate call-site `inputs:` against the signature's declared input ports.
-/// Returns `true` if validation passes (no errors emitted).
+/// Validate call-site `inputs:` (and optional header `input:`) against the
+/// signature's declared input ports. Returns `true` if validation passes
+/// (no errors emitted).
 fn validate_inputs(
     call_site: &IndexMap<String, String>,
+    header_input: Option<&Spanned<NodeInput>>,
     signature: &CompositionSignature,
     node_name: &str,
     span: Span,
     diags: &mut Vec<Diagnostic>,
 ) -> bool {
     let mut ok = true;
+
+    // Reject an authored `input:` header on a zero-input composition.
+    if signature.inputs.is_empty()
+        && let Some(unused) = header_input
+    {
+        let unused_name = match &unused.value {
+            NodeInput::Single(s) => s.clone(),
+            NodeInput::Port { node, port } => format!("{node}.{port}"),
+        };
+        let comp_name = &signature.name;
+        diags.push(
+            Diagnostic::error(
+                "E103",
+                format!(
+                    "composition node {node_name:?}: `input: {unused_name}` is unused \
+                     because composition {comp_name:?} declares no input ports"
+                ),
+                LabeledSpan::primary(
+                    authored_value_span(unused, span),
+                    format!("remove `input: {unused_name}`"),
+                ),
+            )
+            .with_help(format!(
+                "composition {comp_name:?} declares `inputs: {{}}`, so `input: {unused_name}` \
+                 is not wired to any port; remove the line `input: {unused_name}` from \
+                 composition node {node_name:?}"
+            )),
+        );
+        ok = false;
+    }
 
     // Check for missing required ports.
     for (port_name, port_decl) in &signature.inputs {
@@ -2139,9 +2174,10 @@ impl PortAdmission<'_> {
         let mut edited = call_with_inputs(self.scope, self.call, bindings)?;
         if let (Some(from), Some((_, to))) = (from, bindings.first())
             && let PipelineNode::Composition { header, .. } = &mut edited.value
-            && input_target(&header.input.value) == from
+            && let Some(existing) = header.input.as_mut()
+            && input_target(&existing.value) == from
         {
-            header.input.value = crate::config::node_header::NodeInput::Single(to.to_string());
+            existing.value = crate::config::node_header::NodeInput::Single(to.to_string());
         }
         Some(edited)
     }

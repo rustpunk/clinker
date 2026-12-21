@@ -123,6 +123,48 @@ pub struct SourceHeader {
     pub notes: Option<serde_json::Value>,
 }
 
+/// Header for composition call-site nodes — `input:` is optional.
+///
+/// A composition consumes through its named-port `inputs:` map; `input:` is
+/// optional and is omitted on zero-input compositions (passing `input:` to a
+/// composition with `inputs: {}` is rejected with `E103`). The `Serialize`
+/// impl is hand-rolled to drop the span and omit `input` when `None`,
+/// mirroring [`EnvelopeHeader`].
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompositionHeader {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub input: Option<Spanned<NodeInput>>,
+    #[serde(default, rename = "_notes")]
+    pub notes: Option<serde_json::Value>,
+}
+
+impl Serialize for CompositionHeader {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut state = s.serialize_struct("CompositionHeader", 4)?;
+        state.serialize_field("name", &self.name)?;
+        if self.description.is_some() {
+            state.serialize_field("description", &self.description)?;
+        } else {
+            state.skip_field("description")?;
+        }
+        match &self.input {
+            Some(inp) => state.serialize_field("input", &inp.value)?,
+            None => state.skip_field("input")?,
+        }
+        if self.notes.is_some() {
+            state.serialize_field("_notes", &self.notes)?;
+        } else {
+            state.skip_field("_notes")?;
+        }
+        state.end()
+    }
+}
+
 /// Header for merge nodes — takes a list of `inputs:` instead of a single `input:`.
 ///
 /// Each input reference carries a [`Spanned`] wrapper so diagnostics
@@ -402,5 +444,32 @@ inputs:
             &hdr.inputs[1].value,
             NodeInput::Port { node, port } if node == "intl" && port == "priority"
         ));
+    }
+
+    #[test]
+    fn test_composition_header_optional_input_round_trips() {
+        let yaml_omitted = r#"
+name: reader
+"#;
+        let hdr: CompositionHeader = crate::yaml::from_str(yaml_omitted).expect("parse omitted");
+        assert_eq!(hdr.name, "reader");
+        assert!(hdr.input.is_none());
+        let serialized = serde_json::to_value(&hdr).expect("serialize omitted");
+        assert!(serialized.get("input").is_none());
+
+        let yaml_present = r#"
+name: enrich
+input: orders
+"#;
+        let hdr: CompositionHeader = crate::yaml::from_str(yaml_present).expect("parse present");
+        assert!(matches!(
+            hdr.input.as_ref().map(|i| &i.value),
+            Some(NodeInput::Single(s)) if s == "orders"
+        ));
+        let serialized = serde_json::to_value(&hdr).expect("serialize present");
+        assert_eq!(
+            serialized.get("input").and_then(|v| v.as_str()),
+            Some("orders")
+        );
     }
 }

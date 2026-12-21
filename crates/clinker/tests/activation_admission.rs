@@ -156,7 +156,6 @@ nodes:
       schema: [{ name: seed, type: string }]
   - type: composition
     name: read_orders
-    input: driver
     use: compositions/reader.comp.yaml
     inputs: {}
     resources: { input: orders }

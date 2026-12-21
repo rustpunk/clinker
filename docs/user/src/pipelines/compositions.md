@@ -18,10 +18,10 @@ A composition node in your pipeline references an external `.comp.yaml` file:
 ```
 
 The `use:` field points to the composition definition file. The `inputs:` map
-binds each declared composition input port to an upstream node. The top-level
-`input:` is also required by the current node shape, but `inputs:` is the
-authoritative port wiring. The `config:` block passes parameters that customize
-this invocation.
+binds each declared composition input port to an upstream node and is the
+authoritative port wiring. The top-level `input:` field is optional (and is
+rejected with `E103` when written on a composition that declares `inputs: {}`).
+The `config:` block passes parameters that customize this invocation.
 
 ### Resolving the `use:` path
 
@@ -291,7 +291,8 @@ For compositions with multiple input ports, bind every declared port by name:
     products: product_catalog
 ```
 
-The primary `input:` must be present for the current YAML node shape. The
+The top-level `input:` field is optional (omit it on zero-input compositions;
+passing `input:` when `_compose.inputs` is empty fails with `E103`). The
 planner builds composition edges from the named `inputs:` map, so that map must
 contain every required port declared by `_compose.inputs`, and every port
 declared `required: false` that a node of the composition reads or an output
@@ -395,7 +396,7 @@ caller-visible namespace. `add.alias` remains valid only inside an overlay
 
 | Field | Required | Description |
 |-------|----------|-------------|
-| `input` | Yes | Primary upstream required by the current node shape |
+| `input` | No | Optional primary upstream reference; rejected with `E103` on zero-input compositions (`inputs: {}`) |
 | `use` | Yes | Path to the `.comp.yaml` definition |
 | `inputs` | Yes for declared ports | Map of composition input ports to upstream node references |
 | `config` | No | Parameter overrides (key-value pairs) |

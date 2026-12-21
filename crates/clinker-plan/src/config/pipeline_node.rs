@@ -43,7 +43,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::config::composition::ResourceBinding;
 use crate::config::node_header::{
-    CombineHeader, EnvelopeHeader, MergeHeader, NodeHeader, SourceHeader,
+    CombineHeader, CompositionHeader, EnvelopeHeader, MergeHeader, NodeHeader, SourceHeader,
 };
 use crate::plan::index::AnalyticWindowSpec;
 use crate::yaml::CxlSource;
@@ -171,7 +171,7 @@ pub enum PipelineNode {
     /// keyed by the `body` handle.
     Composition {
         #[serde(flatten)]
-        header: NodeHeader,
+        header: CompositionHeader,
         /// Path to the `.comp.yaml` file defining the composition.
         #[serde(rename = "use")]
         r#use: PathBuf,
@@ -790,7 +790,8 @@ struct CompositionPayload {
     name: String,
     #[serde(default)]
     description: Option<String>,
-    input: crate::yaml::Spanned<crate::config::node_header::NodeInput>,
+    #[serde(default)]
+    input: Option<crate::yaml::Spanned<crate::config::node_header::NodeInput>>,
     #[serde(default, rename = "_notes")]
     notes: Option<serde_json::Value>,
     #[serde(rename = "use")]
@@ -826,7 +827,7 @@ impl CompositionPayload {
             ));
         }
         Ok(PipelineNode::Composition {
-            header: NodeHeader {
+            header: CompositionHeader {
                 name: self.name,
                 description: self.description,
                 input: self.input,
@@ -1028,8 +1029,8 @@ impl PipelineNode {
             | PipelineNode::Route { header, .. }
             | PipelineNode::Sink { header, .. }
             | PipelineNode::Reshape { header, .. }
-            | PipelineNode::Cull { header, .. }
-            | PipelineNode::Composition { header, .. } => &header.name,
+            | PipelineNode::Cull { header, .. } => &header.name,
+            PipelineNode::Composition { header, .. } => &header.name,
             PipelineNode::Merge { header, .. } => &header.name,
             PipelineNode::Combine { header, .. } => &header.name,
             PipelineNode::Envelope { header, .. } => &header.name,
@@ -1039,7 +1040,7 @@ impl PipelineNode {
     /// Name of the upstream consumer-side input, when the variant has
     /// exactly one. Returns `None` for `Source` (no input), `Merge`
     /// and `Combine` (multiple inputs — caller must walk them
-    /// individually).
+    /// individually), and `Composition` when `input:` is omitted.
     pub fn input_node_name(&self) -> Option<&str> {
         match self {
             PipelineNode::Transform { header, .. }
@@ -1047,8 +1048,10 @@ impl PipelineNode {
             | PipelineNode::Route { header, .. }
             | PipelineNode::Sink { header, .. }
             | PipelineNode::Reshape { header, .. }
-            | PipelineNode::Cull { header, .. }
-            | PipelineNode::Composition { header, .. } => Some(header.input.value.name()),
+            | PipelineNode::Cull { header, .. } => Some(header.input.value.name()),
+            PipelineNode::Composition { header, .. } => {
+                header.input.as_ref().map(|i| i.value.name())
+            }
             PipelineNode::Source { .. }
             | PipelineNode::Merge { .. }
             | PipelineNode::Combine { .. }
@@ -1063,7 +1066,9 @@ impl PipelineNode {
     ///
     /// `Source` has no inputs and yields an empty vector. The
     /// single-input consumer variants (`Transform`, `Aggregate`,
-    /// `Route`, `Sink`, `Composition`) yield their one `input:`. The
+    /// `Route`, `Sink`, `Reshape`, `Cull`) yield their one `input:`.
+    /// `Composition` yields its named `inputs:` values (stripped of any
+    /// `.port` suffix), ignoring the optional `header.input`. The
     /// multi-input variants yield each entry of their input collection:
     /// `Merge` walks its ordered `inputs:` list, `Combine` walks its
     /// named `input:` map in insertion order.
@@ -1080,8 +1085,11 @@ impl PipelineNode {
             | PipelineNode::Route { header, .. }
             | PipelineNode::Sink { header, .. }
             | PipelineNode::Reshape { header, .. }
-            | PipelineNode::Cull { header, .. }
-            | PipelineNode::Composition { header, .. } => vec![header.input.value.name()],
+            | PipelineNode::Cull { header, .. } => vec![header.input.value.name()],
+            PipelineNode::Composition { inputs, .. } => inputs
+                .values()
+                .map(|upstream| upstream.split('.').next().unwrap_or(upstream))
+                .collect(),
             PipelineNode::Merge { header, .. } => {
                 header.inputs.iter().map(|i| i.value.name()).collect()
             }
@@ -1137,7 +1145,8 @@ impl PipelineNode {
 
     /// The single upstream input reference for the single-input consumer
     /// variants (`Transform`, `Aggregate`, `Route`, `Sink`, `Reshape`,
-    /// `Cull`, `Composition`). Returns `None` for `Source` (no input) and for
+    /// `Cull`, and `Composition` when `input:` is set). Returns `None` for
+    /// `Source` (no input), `Composition` with omitted `input:`, and for
     /// the multi-input / multi-port variants (`Merge`, `Combine`, `Envelope`),
     /// whose wiring the caller must walk explicitly through their own input
     /// collections.
@@ -1152,8 +1161,8 @@ impl PipelineNode {
             | PipelineNode::Route { header, .. }
             | PipelineNode::Sink { header, .. }
             | PipelineNode::Reshape { header, .. }
-            | PipelineNode::Cull { header, .. }
-            | PipelineNode::Composition { header, .. } => Some(&header.input.value),
+            | PipelineNode::Cull { header, .. } => Some(&header.input.value),
+            PipelineNode::Composition { header, .. } => header.input.as_ref().map(|i| &i.value),
             PipelineNode::Source { .. }
             | PipelineNode::Merge { .. }
             | PipelineNode::Combine { .. }
@@ -1164,9 +1173,9 @@ impl PipelineNode {
     /// Repoint the single upstream input of a single-input consumer variant,
     /// preserving the field's existing span. Returns `true` when the input was
     /// set; returns `false` (leaving the node unchanged) for variants without
-    /// exactly one primary input — `Source`, `Merge`, `Combine`, and
-    /// `Envelope` — whose wiring must be edited through their own multi-input
-    /// collections instead.
+    /// exactly one primary input — `Source`, `Merge`, `Combine`, `Envelope`,
+    /// and `Composition` with omitted `input:` — whose wiring must be edited
+    /// through their own multi-input collections instead.
     pub fn set_primary_input(&mut self, input: crate::config::node_header::NodeInput) -> bool {
         match self {
             PipelineNode::Transform { header, .. }
@@ -1174,10 +1183,17 @@ impl PipelineNode {
             | PipelineNode::Route { header, .. }
             | PipelineNode::Sink { header, .. }
             | PipelineNode::Reshape { header, .. }
-            | PipelineNode::Cull { header, .. }
-            | PipelineNode::Composition { header, .. } => {
+            | PipelineNode::Cull { header, .. } => {
                 header.input.value = input;
                 true
+            }
+            PipelineNode::Composition { header, .. } => {
+                if let Some(existing) = header.input.as_mut() {
+                    existing.value = input;
+                    true
+                } else {
+                    false
+                }
             }
             PipelineNode::Source { .. }
             | PipelineNode::Merge { .. }
@@ -2240,17 +2256,21 @@ nodes:
         );
 
         // 3. NEW (pre-C.1): field-level Spanned on Composition's header
-        // input carries a real location (Composition uses NodeHeader).
+        // input carries a real location when authored (CompositionHeader).
         if let PipelineNode::Composition { header, .. } = &doc.nodes[0].value {
+            let input = header
+                .input
+                .as_ref()
+                .expect("composition with authored input: must populate header.input");
             assert_ne!(
-                header.input.referenced,
+                input.referenced,
                 Location::UNKNOWN,
-                "NodeHeader.input: Spanned<NodeInput> must carry a real location (pre-C.1)"
+                "CompositionHeader.input: Option<Spanned<NodeInput>> must carry a real location (pre-C.1)"
             );
             assert!(
-                header.input.referenced.line() >= 1,
-                "NodeHeader.input line must be >= 1, got {}",
-                header.input.referenced.line()
+                input.referenced.line() >= 1,
+                "CompositionHeader.input line must be >= 1, got {}",
+                input.referenced.line()
             );
         } else {
             panic!("expected composition variant");

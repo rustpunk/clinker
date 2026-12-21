@@ -866,16 +866,14 @@ fn source_data_reachability(nodes: &[Spanned<PipelineNode>]) -> HashMap<String, 
             let name = spanned.value.name().to_string();
             let sources: BTreeSet<String> = match &spanned.value {
                 PipelineNode::Source { .. } => std::iter::once(name.clone()).collect(),
-                PipelineNode::Composition { inputs, header, .. } => {
+                PipelineNode::Composition { inputs, .. } => {
                     // `inputs:` values are `<node>` or `<node>.<port>`; the
-                    // producing node is the part before the dot. The primary
-                    // `input:` is carried too, since a single-port call
-                    // declares it there rather than in `inputs:`.
-                    let mut producers: Vec<&str> = inputs
+                    // producing node is the part before the dot. Inert
+                    // `header.input` is intentionally excluded.
+                    let producers: Vec<&str> = inputs
                         .values()
                         .map(|upstream| upstream.split('.').next().unwrap_or(upstream))
                         .collect();
-                    producers.push(header.input.value.name());
                     union_reach(&producers, &reach)
                 }
                 other => union_reach(&other.direct_input_names(), &reach),

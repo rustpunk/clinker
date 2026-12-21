@@ -117,9 +117,11 @@ impl PipelineConfig {
             PipelineNode::Transform { header, .. }
             | PipelineNode::Aggregate { header, .. }
             | PipelineNode::Route { header, .. }
-            | PipelineNode::Composition { header, .. }
                 if header.name == stage_name =>
             {
+                header.notes.as_ref()
+            }
+            PipelineNode::Composition { header, .. } if header.name == stage_name => {
                 header.notes.as_ref()
             }
             PipelineNode::Merge { header, .. } if header.name == stage_name => {
@@ -145,9 +147,12 @@ impl PipelineConfig {
                 PipelineNode::Transform { header, .. }
                 | PipelineNode::Aggregate { header, .. }
                 | PipelineNode::Route { header, .. }
-                | PipelineNode::Composition { header, .. }
                     if header.name == stage_name =>
                 {
+                    header.notes = notes;
+                    return;
+                }
+                PipelineNode::Composition { header, .. } if header.name == stage_name => {
                     header.notes = notes;
                     return;
                 }
