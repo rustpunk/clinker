@@ -142,14 +142,6 @@ where
     };
     #[cfg(not(feature = "test-utils"))]
     let AggregateDispatchContext::Live(ctx) = ctx.into();
-    let spec = AggregateSpec {
-        name: name.as_str(),
-        typed,
-        compiled,
-        output_schema,
-        strategy: agg_strategy,
-        has_distinct,
-    };
     // Whether this aggregate participates in retraction-mode
     // commit is fully determined by the planner-set
     // retraction-strategy flags on `compiled`: `requires_lineage`
@@ -162,278 +154,308 @@ where
     let is_time_windowed = config.time_window.is_some();
     let is_relaxed =
         !is_time_windowed && (compiled.requires_lineage || compiled.requires_buffer_mode);
-    // Hash-aggregation dispatch arm.
-    //
-    // DataFusion PR #9241 / #12086 lesson: any
-    // `PipelineError::Internal` raised here (e.g. via
-    // `single_predecessor`, or via the wrapper enum's
-    // Streaming-not-yet-implemented arm) MUST hard-abort
-    // regardless of `error_strategy`. We achieve this
-    // structurally by propagating those errors via `?`
-    // before reaching the per-record FailFast/Continue
-    // match — internal invariants always abort.
-    use crate::aggregation::{HashAggError, SortRow as AggSortRow};
-
-    let pred = clinker_plan::plan::execution::single_predecessor(
-        current_dag,
-        node_idx,
-        "aggregation",
-        name,
-    )?;
-
-    // Streaming-ingest fast path (issue #299): when `pred` is the certified
-    // streaming producer for this Aggregate (top-level plan only — a
-    // composition body shares the `NodeIndex` space but installs no ingest
-    // edges), drive `add_record` off a bounded channel the producer fills
-    // rather than pre-draining its whole output from a charged
-    // `node_buffers` slot. Strict aggregates only: relaxed-CK and
-    // time-windowed shapes were excluded by `certify_streaming_edge`, so
-    // this never collides with the retain / multi-window branches below.
-    let streaming_ingest_producer: Option<NodeIndex> = if ctx.current_body_node_input_refs.is_none()
-        && !is_relaxed
-        && !is_time_windowed
-        && ctx
-            .streaming_aggregate_ingest_edges
-            .get(&pred)
-            .is_some_and(|&agg| agg == node_idx)
-    {
-        Some(pred)
-    } else {
-        None
-    };
-
-    let agg_timer = stage_metrics::StageTimer::new(stage_metrics::StageName::Sort);
-
-    if let Some(producer_idx) = streaming_ingest_producer {
-        let ingest =
-            run_streaming_aggregate_ingest(ctx, current_dag, node_idx, producer_idx, &spec)?;
-        return finalize_aggregate_emit(ctx, current_dag, node_idx, name, agg_timer, ingest);
-    }
-
-    let producer_port = current_dag
-        .graph
-        .find_edge(pred, node_idx)
-        .and_then(|edge| current_dag.graph.edge_weight(edge))
-        .and_then(|edge| edge.producer_port.as_deref());
-    let input_buffer = require_single_input_node_buffer_slot(
-        ctx,
-        node_idx,
-        pred,
-        name,
-        current_dag.graph[pred].name(),
-        producer_port,
-    )?;
-    let (input_buffer, _input_reservation) =
-        input_buffer.into_materialized_parts(&ctx.memory_budget, name)?;
-    // The caller-explicit materialization reservation above covers the full
-    // collected vector, including spill-backed reloads.
-    let (input, input_puncts): (
-        Vec<(Record, crate::executor::stream_event::SourceRowId)>,
-        Vec<crate::executor::stream_event::Punctuation>,
-    ) = input_buffer.drain_split()?;
-
-    if let Some(expected) = current_dag.graph[node_idx]
-        .expected_input_schema_in(current_dag)
-        .cloned()
-    {
-        let upstream_name = current_dag.graph[pred].name().to_string();
-        for (record, _) in &input {
-            check_input_schema(
-                &expected,
-                record.schema(),
-                name,
-                "aggregation",
-                &upstream_name,
-            )?;
-        }
-    }
-
-    let input_count = input.len() as u64;
-
-    let out_rows: Vec<AggSortRow> = if is_time_windowed {
-        // Time-windowed path: per-(window) AggregateStream instances
-        // dispatched in `run_time_windowed_aggregate`, each building its own
-        // evaluator from the node's typed program (the heavy `TypedProgram`
-        // lives behind an Arc, so a per-window evaluator clone is cheap). The
-        // strict path below never reaches here, so the spill schema is built
-        // only on this windowed branch — never built-then-dropped.
-        let spill_schema = aggregate_spill_schema(compiled);
-        let mem_limit = operator_memory_limit(&ctx.memory_budget);
-        let win_ctx = WindowedAggContext {
-            name,
+    let op_signal = ctx.start_operator_signal(crate::telemetry::OperatorKind::Aggregate, name);
+    let result: Result<u64, PipelineError> = (|| {
+        let spec = AggregateSpec {
+            name: name.as_str(),
+            typed,
             compiled,
+            output_schema,
             strategy: agg_strategy,
-            output_schema: output_schema.clone(),
-            spill_schema,
-            mem_limit,
-            typed: Arc::clone(typed),
             has_distinct,
         };
-        run_time_windowed_aggregate(
+        // Hash-aggregation dispatch arm.
+        //
+        // DataFusion PR #9241 / #12086 lesson: any
+        // `PipelineError::Internal` raised here (e.g. via
+        // `single_predecessor`, or via the wrapper enum's
+        // Streaming-not-yet-implemented arm) MUST hard-abort
+        // regardless of `error_strategy`. We achieve this
+        // structurally by propagating those errors via `?`
+        // before reaching the per-record FailFast/Continue
+        // match — internal invariants always abort.
+        use crate::aggregation::{HashAggError, SortRow as AggSortRow};
+
+        let pred = clinker_plan::plan::execution::single_predecessor(
+            current_dag,
+            node_idx,
+            "aggregation",
+            name,
+        )?;
+
+        // Streaming-ingest fast path (issue #299): when `pred` is the certified
+        // streaming producer for this Aggregate (top-level plan only — a
+        // composition body shares the `NodeIndex` space but installs no ingest
+        // edges), drive `add_record` off a bounded channel the producer fills
+        // rather than pre-draining its whole output from a charged
+        // `node_buffers` slot. Strict aggregates only: relaxed-CK and
+        // time-windowed shapes were excluded by `certify_streaming_edge`, so
+        // this never collides with the retain / multi-window branches below.
+        let streaming_ingest_producer: Option<NodeIndex> =
+            if ctx.current_body_node_input_refs.is_none()
+                && !is_relaxed
+                && !is_time_windowed
+                && ctx
+                    .streaming_aggregate_ingest_edges
+                    .get(&pred)
+                    .is_some_and(|&agg| agg == node_idx)
+            {
+                Some(pred)
+            } else {
+                None
+            };
+
+        let agg_timer = stage_metrics::StageTimer::new(stage_metrics::StageName::Sort);
+
+        if let Some(producer_idx) = streaming_ingest_producer {
+            let ingest =
+                run_streaming_aggregate_ingest(ctx, current_dag, node_idx, producer_idx, &spec)?;
+            return finalize_aggregate_emit(ctx, current_dag, node_idx, name, agg_timer, ingest);
+        }
+
+        let producer_port = current_dag
+            .graph
+            .find_edge(pred, node_idx)
+            .and_then(|edge| current_dag.graph.edge_weight(edge))
+            .and_then(|edge| edge.producer_port.as_deref());
+        let input_buffer = require_single_input_node_buffer_slot(
+            ctx,
+            node_idx,
+            pred,
+            name,
+            current_dag.graph[pred].name(),
+            producer_port,
+        )?;
+        let (input_buffer, _input_reservation) =
+            input_buffer.into_materialized_parts(&ctx.memory_budget, name)?;
+        // The caller-explicit materialization reservation above covers the full
+        // collected vector, including spill-backed reloads.
+        let (input, input_puncts): (
+            Vec<(Record, crate::executor::stream_event::SourceRowId)>,
+            Vec<crate::executor::stream_event::Punctuation>,
+        ) = input_buffer.drain_split()?;
+
+        if let Some(expected) = current_dag.graph[node_idx]
+            .expected_input_schema_in(current_dag)
+            .cloned()
+        {
+            let upstream_name = current_dag.graph[pred].name().to_string();
+            for (record, _) in &input {
+                check_input_schema(
+                    &expected,
+                    record.schema(),
+                    name,
+                    "aggregation",
+                    &upstream_name,
+                )?;
+            }
+        }
+
+        let input_count = input.len() as u64;
+
+        let out_rows: Vec<AggSortRow> = if is_time_windowed {
+            // Time-windowed path: per-(window) AggregateStream instances
+            // dispatched in `run_time_windowed_aggregate`, each building its own
+            // evaluator from the node's typed program (the heavy `TypedProgram`
+            // lives behind an Arc, so a per-window evaluator clone is cheap). The
+            // strict path below never reaches here, so the spill schema is built
+            // only on this windowed branch — never built-then-dropped.
+            let spill_schema = aggregate_spill_schema(compiled);
+            let mem_limit = operator_memory_limit(&ctx.memory_budget);
+            let win_ctx = WindowedAggContext {
+                name,
+                compiled,
+                strategy: agg_strategy,
+                output_schema: output_schema.clone(),
+                spill_schema,
+                mem_limit,
+                typed: Arc::clone(typed),
+                has_distinct,
+            };
+            run_time_windowed_aggregate(
+                ctx,
+                current_dag,
+                node_idx,
+                &win_ctx,
+                &input,
+                config
+                    .time_window
+                    .as_ref()
+                    .expect("guarded by is_time_windowed"),
+                config.allowed_lateness,
+            )?
+        } else if is_relaxed {
+            // Relaxed-CK retraction path: one retained `HashAggregator`
+            // spanning the whole input, parked on
+            // `relaxed_aggregator_states` so the correlation-commit
+            // orchestrator can `retract_row` + `finalize_in_place` against
+            // the same instance that produced these rows. The commit model
+            // requires every group live across the retract iterations, so
+            // per-document flush does not apply here — a document-aware
+            // relaxed-CK aggregate keeps its single cross-document table.
+            //
+            // No reclaim pass or soft-threshold poll may spill that table, while
+            // it ingests or while the commit keeps it: the in-place finalize and
+            // the commit's retract read only resident groups, so its spill would
+            // end the run or lose its groups rather than free memory (#1288). It
+            // is built kept for retraction, which makes it rank by 0, and it is
+            // not registered in the walk reclaim set.
+            //
+            // The table is built and its `AggregateConsumer` registered through
+            // the per-document factory the untimed arms use: the same evaluator,
+            // spill schema, memory limit, spill directory and compression mode,
+            // with the consumer registered only once the table exists. (The
+            // time-windowed arm still builds its tables inline and registers
+            // each consumer before its table exists; see #1403.) Its
+            // `ConsumerId` is captured so the wrapper is unregistered the moment
+            // the aggregator's state stops being live. Parking transfers
+            // ownership of the unregister to `RetainedAggregatorState`, which
+            // fires it when the aggregator drops.
+            let factory = DocAggregatorFactory::from_ctx(ctx, &spec)?;
+            let (mut stream, agg_consumer_id) = factory.make_for_retraction()?;
+
+            // Per-record accumulator updates + spill I/O. The loop
+            // threads `&mut ctx` (cursor advance, DLQ routing) per
+            // record, so it stays on the dispatch thread rather than
+            // crossing into the Rayon pool.
+            let mut emitted_rows: Vec<AggSortRow> = Vec::with_capacity(64);
+            (|| -> Result<(), PipelineError> {
+                for (record, row_num) in &input {
+                    let source_file_arc = source_file_arc_of(record);
+                    let source_name_arc = source_name_arc_of(record);
+                    let eval_ctx = ctx.eval_ctx_for_record(
+                        &source_file_arc,
+                        &source_name_arc,
+                        *row_num,
+                        record.doc_ctx(),
+                    );
+                    let add_result =
+                        stream.add_record(record, *row_num, &eval_ctx, &mut emitted_rows);
+                    if add_result.is_ok() {
+                        advance_cursor(ctx, &source_name_arc, *row_num);
+                    }
+                    if let Err(e) = add_result {
+                        handle_aggregate_add_error(ctx, name, record, *row_num, e)?;
+                    }
+                }
+                Ok(())
+            })()?;
+
+            // Finalize into the retained boxed aggregator (rather than
+            // consuming it) so the commit phase can drive the same
+            // instance. Accumulator finalize errors route to the DLQ under
+            // `Continue`; all other engine errors propagate.
+            let finalize_ctx = ctx.merged_eval_ctx();
+            let mut hash_box = match stream.into_retained_hash() {
+                Some(b) => b,
+                None => {
+                    // Streaming + retraction-mode is rejected at
+                    // compile time (E15Y); reaching this branch is
+                    // a planner-pass bug.
+                    return Err(PipelineError::Internal {
+                        op: "aggregation",
+                        node: name.clone(),
+                        detail: "retraction-mode aggregate produced a non-Hash \
+                             stream — E15Y should have rejected this at compile time"
+                            .to_string(),
+                    });
+                }
+            };
+            let emits_synthetic = hash_box.emits_synthetic_ck();
+            let pre_finalize_len = emitted_rows.len();
+            let agg_out = match hash_box.finalize_in_place(&finalize_ctx, &mut emitted_rows) {
+                Ok(()) => {
+                    if emits_synthetic {
+                        ctx.counters.retraction.synthetic_ck_columns_emitted_total +=
+                            (emitted_rows.len() - pre_finalize_len) as u64;
+                    }
+                    ctx.relaxed_aggregator_states.insert(
+                        node_idx,
+                        RetainedAggregatorState {
+                            aggregator: hash_box,
+                            consumer_id: agg_consumer_id,
+                        },
+                    );
+                    emitted_rows
+                }
+                Err(HashAggError::Accumulator {
+                    transform,
+                    binding,
+                    source,
+                }) => match ctx.config.error_handling.strategy {
+                    ErrorStrategy::FailFast => {
+                        return Err(PipelineError::Accumulator {
+                            transform,
+                            binding,
+                            source,
+                        });
+                    }
+                    ErrorStrategy::Continue => {
+                        emit_aggregate_finalize_dlq(
+                            ctx,
+                            name,
+                            &input,
+                            output_schema,
+                            &transform,
+                            &binding,
+                            &source,
+                        )?;
+                        Vec::new()
+                    }
+                },
+                Err(other) => return Err(other.into()),
+            };
+            // A relaxed aggregate that finalized successfully parked its
+            // boxed aggregator on `relaxed_aggregator_states` (the key is
+            // present): that state stays live across the commit phase's
+            // retract + re-finalize iterations, so its wrapper must stay
+            // registered — `RetainedAggregatorState` owns the unregister and
+            // fires it when the aggregator drops. A finalize that failed and
+            // routed to the DLQ dropped its aggregator without parking it, so
+            // the key is absent and the wrapper is unregistered here.
+            if !ctx.relaxed_aggregator_states.contains_key(&node_idx) {
+                ctx.memory_budget.unregister_consumer(agg_consumer_id);
+            }
+            agg_out
+        } else {
+            // Strict path with per-document group flush — the dominant arm.
+            // Builds nothing in the prelude: each document's table derives its
+            // own evaluator + spill schema through the `ctx`-free factory, so a
+            // strict run allocates no throwaway evaluator or spill schema here.
+            let factory = DocAggregatorFactory::from_ctx(ctx, &spec)?;
+            run_strict_aggregate_per_document(
+                ctx,
+                factory,
+                name,
+                output_schema,
+                &input,
+                &input_puncts,
+            )?
+        };
+
+        finalize_aggregate_emit(
             ctx,
             current_dag,
             node_idx,
-            &win_ctx,
-            &input,
-            config
-                .time_window
-                .as_ref()
-                .expect("guarded by is_time_windowed"),
-            config.allowed_lateness,
-        )?
-    } else if is_relaxed {
-        // Relaxed-CK retraction path: one retained `HashAggregator`
-        // spanning the whole input, parked on
-        // `relaxed_aggregator_states` so the correlation-commit
-        // orchestrator can `retract_row` + `finalize_in_place` against
-        // the same instance that produced these rows. The commit model
-        // requires every group live across the retract iterations, so
-        // per-document flush does not apply here — a document-aware
-        // relaxed-CK aggregate keeps its single cross-document table.
-        //
-        // No reclaim pass or soft-threshold poll may spill that table, while
-        // it ingests or while the commit keeps it: the in-place finalize and
-        // the commit's retract read only resident groups, so its spill would
-        // end the run or lose its groups rather than free memory (#1288). It
-        // is built kept for retraction, which makes it rank by 0, and it is
-        // not registered in the walk reclaim set.
-        //
-        // The table is built and its `AggregateConsumer` registered through
-        // the per-document factory the untimed arms use: the same evaluator,
-        // spill schema, memory limit, spill directory and compression mode,
-        // with the consumer registered only once the table exists. (The
-        // time-windowed arm still builds its tables inline and registers
-        // each consumer before its table exists; see #1403.) Its
-        // `ConsumerId` is captured so the wrapper is unregistered the moment
-        // the aggregator's state stops being live. Parking transfers
-        // ownership of the unregister to `RetainedAggregatorState`, which
-        // fires it when the aggregator drops.
-        let factory = DocAggregatorFactory::from_ctx(ctx, &spec)?;
-        let (mut stream, agg_consumer_id) = factory.make_for_retraction()?;
-
-        // Per-record accumulator updates + spill I/O. The loop
-        // threads `&mut ctx` (cursor advance, DLQ routing) per
-        // record, so it stays on the dispatch thread rather than
-        // crossing into the Rayon pool.
-        let mut emitted_rows: Vec<AggSortRow> = Vec::with_capacity(64);
-        (|| -> Result<(), PipelineError> {
-            for (record, row_num) in &input {
-                let source_file_arc = source_file_arc_of(record);
-                let source_name_arc = source_name_arc_of(record);
-                let eval_ctx = ctx.eval_ctx_for_record(
-                    &source_file_arc,
-                    &source_name_arc,
-                    *row_num,
-                    record.doc_ctx(),
-                );
-                let add_result = stream.add_record(record, *row_num, &eval_ctx, &mut emitted_rows);
-                if add_result.is_ok() {
-                    advance_cursor(ctx, &source_name_arc, *row_num);
-                }
-                if let Err(e) = add_result {
-                    handle_aggregate_add_error(ctx, name, record, *row_num, e)?;
-                }
-            }
-            Ok(())
-        })()?;
-
-        // Finalize into the retained boxed aggregator (rather than
-        // consuming it) so the commit phase can drive the same
-        // instance. Accumulator finalize errors route to the DLQ under
-        // `Continue`; all other engine errors propagate.
-        let finalize_ctx = ctx.merged_eval_ctx();
-        let mut hash_box = match stream.into_retained_hash() {
-            Some(b) => b,
-            None => {
-                // Streaming + retraction-mode is rejected at
-                // compile time (E15Y); reaching this branch is
-                // a planner-pass bug.
-                return Err(PipelineError::Internal {
-                    op: "aggregation",
-                    node: name.clone(),
-                    detail: "retraction-mode aggregate produced a non-Hash \
-                             stream — E15Y should have rejected this at compile time"
-                        .to_string(),
-                });
-            }
-        };
-        let emits_synthetic = hash_box.emits_synthetic_ck();
-        let pre_finalize_len = emitted_rows.len();
-        let agg_out = match hash_box.finalize_in_place(&finalize_ctx, &mut emitted_rows) {
-            Ok(()) => {
-                if emits_synthetic {
-                    ctx.counters.retraction.synthetic_ck_columns_emitted_total +=
-                        (emitted_rows.len() - pre_finalize_len) as u64;
-                }
-                ctx.relaxed_aggregator_states.insert(
-                    node_idx,
-                    RetainedAggregatorState {
-                        aggregator: hash_box,
-                        consumer_id: agg_consumer_id,
-                    },
-                );
-                emitted_rows
-            }
-            Err(HashAggError::Accumulator {
-                transform,
-                binding,
-                source,
-            }) => match ctx.config.error_handling.strategy {
-                ErrorStrategy::FailFast => {
-                    return Err(PipelineError::Accumulator {
-                        transform,
-                        binding,
-                        source,
-                    });
-                }
-                ErrorStrategy::Continue => {
-                    emit_aggregate_finalize_dlq(
-                        ctx,
-                        name,
-                        &input,
-                        output_schema,
-                        &transform,
-                        &binding,
-                        &source,
-                    )?;
-                    Vec::new()
-                }
+            name,
+            agg_timer,
+            AggregateEmit {
+                input_count,
+                out_rows,
+                input_puncts,
             },
-            Err(other) => return Err(other.into()),
-        };
-        // A relaxed aggregate that finalized successfully parked its
-        // boxed aggregator on `relaxed_aggregator_states` (the key is
-        // present): that state stays live across the commit phase's
-        // retract + re-finalize iterations, so its wrapper must stay
-        // registered — `RetainedAggregatorState` owns the unregister and
-        // fires it when the aggregator drops. A finalize that failed and
-        // routed to the DLQ dropped its aggregator without parking it, so
-        // the key is absent and the wrapper is unregistered here.
-        if !ctx.relaxed_aggregator_states.contains_key(&node_idx) {
-            ctx.memory_budget.unregister_consumer(agg_consumer_id);
+        )
+    })();
+    match (&result, is_relaxed) {
+        (Ok(records_out), true) => {
+            if let Some(signal) = op_signal {
+                ctx.operator_signal_carry
+                    .park(signal.into_carry(*records_out));
+            }
         }
-        agg_out
-    } else {
-        // Strict path with per-document group flush — the dominant arm.
-        // Builds nothing in the prelude: each document's table derives its
-        // own evaluator + spill schema through the `ctx`-free factory, so a
-        // strict run allocates no throwaway evaluator or spill schema here.
-        let factory = DocAggregatorFactory::from_ctx(ctx, &spec)?;
-        run_strict_aggregate_per_document(ctx, factory, name, output_schema, &input, &input_puncts)?
-    };
-
-    finalize_aggregate_emit(
-        ctx,
-        current_dag,
-        node_idx,
-        name,
-        agg_timer,
-        AggregateEmit {
-            input_count,
-            out_rows,
-            input_puncts,
-        },
-    )
+        _ => ctx.finish_operator_signal(op_signal, &result),
+    }
+    result.map(|_| ())
 }
 
 /// Emit a strict aggregate's finalized rows: record the stage timer, then
@@ -449,14 +471,15 @@ fn finalize_aggregate_emit(
     name: &str,
     agg_timer: stage_metrics::StageTimer,
     emit: AggregateEmit,
-) -> Result<(), PipelineError> {
+) -> Result<u64, PipelineError> {
     let AggregateEmit {
         input_count,
         out_rows,
         input_puncts,
     } = emit;
+    let records_out = out_rows.len() as u64;
     ctx.collector
-        .record(agg_timer.finish(input_count, out_rows.len() as u64));
+        .record(agg_timer.finish(input_count, records_out));
     if let Some(region) = current_dag.deferred_region_at_producer(node_idx) {
         // Deferred-region producer. Project emits to the region's
         // buffer schema (the planner already pruned this to the
@@ -520,7 +543,7 @@ fn finalize_aggregate_emit(
                 input_puncts,
                 &charge,
             )?;
-            return Ok(());
+            return Ok(records_out);
         }
 
         // Materialize node-rooted window runtimes for any IndexSpec
@@ -543,7 +566,7 @@ fn finalize_aggregate_emit(
         )?;
     }
 
-    Ok(())
+    Ok(records_out)
 }
 
 /// `ctx`-free factory for one document's [`crate::aggregation::AggregateStream`].

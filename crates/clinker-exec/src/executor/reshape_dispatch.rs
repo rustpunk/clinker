@@ -265,74 +265,78 @@ where
     };
     #[cfg(not(feature = "test-utils"))]
     let ReshapeDispatchContext::Live(ctx) = ctx.into();
+    let op_signal = ctx.start_operator_signal(crate::telemetry::OperatorKind::Reshape, name);
+    let result: Result<u64, PipelineError> = (|| {
+        let pred = single_predecessor(current_dag, node_idx, "reshape", name)?;
+        let producer_port = current_dag
+            .graph
+            .find_edge(pred, node_idx)
+            .and_then(|edge| current_dag.graph.edge_weight(edge))
+            .and_then(|edge| edge.producer_port.as_deref());
+        let input_buffer = require_single_input_node_buffer_slot(
+            ctx,
+            node_idx,
+            pred,
+            name,
+            current_dag.graph[pred].name(),
+            producer_port,
+        )?;
+        let (input_buffer, _input_reservation) =
+            input_buffer.into_materialized_parts(&ctx.memory_budget, name)?;
+        let (input, input_puncts): (
+            Vec<(Record, crate::executor::stream_event::SourceRowId)>,
+            Vec<crate::executor::stream_event::Punctuation>,
+        ) = input_buffer.drain_split()?;
 
-    let pred = single_predecessor(current_dag, node_idx, "reshape", name)?;
-    let producer_port = current_dag
-        .graph
-        .find_edge(pred, node_idx)
-        .and_then(|edge| current_dag.graph.edge_weight(edge))
-        .and_then(|edge| edge.producer_port.as_deref());
-    let input_buffer = require_single_input_node_buffer_slot(
-        ctx,
-        node_idx,
-        pred,
-        name,
-        current_dag.graph[pred].name(),
-        producer_port,
-    )?;
-    let (input_buffer, _input_reservation) =
-        input_buffer.into_materialized_parts(&ctx.memory_budget, name)?;
-    let (input, input_puncts): (
-        Vec<(Record, crate::executor::stream_event::SourceRowId)>,
-        Vec<crate::executor::stream_event::Punctuation>,
-    ) = input_buffer.drain_split()?;
+        if input.is_empty() {
+            // Empty-input fast path returns BEFORE any consumer registers, so
+            // there is nothing to deregister: a `ConsumerId` left registered on
+            // an early return inflates the run's peak for every downstream stage.
+            tee_emit_to_region_input_buffers(ctx, current_dag, node_idx, &[])?;
+            admit_node_buffer(
+                ctx,
+                current_dag,
+                name,
+                node_idx,
+                Vec::new(),
+                input_puncts,
+                node_buffer_spill_allowed(current_dag, node_idx),
+            )?;
+            return Ok(0);
+        }
 
-    if input.is_empty() {
-        // Empty-input fast path returns BEFORE any consumer registers, so
-        // there is nothing to deregister: a `ConsumerId` left registered on
-        // an early return inflates the run's peak for every downstream stage.
-        tee_emit_to_region_input_buffers(ctx, current_dag, node_idx, &[])?;
-        admit_node_buffer(
+        // Register the group buffer with the arbitrator only after the
+        // empty-input guard, so the no-work path never leaks a consumer. The
+        // handle's byte counter tracks live resident-group bytes; the wrapper
+        // reads it on every arbitration round.
+        let (consumer_id, handle) = register_reshape_consumer(&ctx.memory_budget, name)?;
+
+        // Every exit path past this point must deregister `consumer_id`, so the
+        // grouping/finalize work runs inside a closure whose result is matched
+        // below — success, conflict-DLQ, and hard error all funnel through the
+        // single `unregister_consumer` call.
+        // The validated, placement-only ordering, in the form the Sort node's
+        // comparator takes. Converted once per dispatch, not once per group.
+        let order_fields: Vec<SortField> = order_by.iter().map(SortField::from).collect();
+        let result = run_reshape_grouped(
             ctx,
             current_dag,
-            name,
             node_idx,
-            Vec::new(),
+            name,
+            config,
+            output_schema,
+            compiled_rules,
+            input,
             input_puncts,
-            node_buffer_spill_allowed(current_dag, node_idx),
-        )?;
-        return Ok(());
-    }
-
-    // Register the group buffer with the arbitrator only after the
-    // empty-input guard, so the no-work path never leaks a consumer. The
-    // handle's byte counter tracks live resident-group bytes; the wrapper
-    // reads it on every arbitration round.
-    let (consumer_id, handle) = register_reshape_consumer(&ctx.memory_budget, name)?;
-
-    // Every exit path past this point must deregister `consumer_id`, so the
-    // grouping/finalize work runs inside a closure whose result is matched
-    // below — success, conflict-DLQ, and hard error all funnel through the
-    // single `unregister_consumer` call.
-    // The validated, placement-only ordering, in the form the Sort node's
-    // comparator takes. Converted once per dispatch, not once per group.
-    let order_fields: Vec<SortField> = order_by.iter().map(SortField::from).collect();
-    let result = run_reshape_grouped(
-        ctx,
-        current_dag,
-        node_idx,
-        name,
-        config,
-        output_schema,
-        compiled_rules,
-        input,
-        input_puncts,
-        consumer_id,
-        &handle,
-        &order_fields,
-    );
-    ctx.memory_budget.unregister_consumer(consumer_id);
-    result
+            consumer_id,
+            &handle,
+            &order_fields,
+        );
+        ctx.memory_budget.unregister_consumer(consumer_id);
+        result
+    })();
+    ctx.finish_operator_signal(op_signal, &result);
+    result.map(|_| ())
 }
 
 /// Register the consumer that charges node `name`'s group buffer, as a
@@ -374,7 +378,7 @@ fn run_reshape_grouped(
     consumer_id: ConsumerId,
     handle: &Arc<ConsumerHandle>,
     order_fields: &[SortField],
-) -> Result<(), PipelineError> {
+) -> Result<u64, PipelineError> {
     // Rebuild the per-dispatch evaluators from the node's compiled rule
     // programs (typechecked once at lowering). The `ProgramEvaluator` is
     // non-`Clone` and holds per-thread state, so it is reconstructed here
@@ -463,6 +467,7 @@ fn run_reshape_grouped(
     // the output is emitted.
     drop(groups);
 
+    let records_out = out.len() as u64;
     tee_emit_to_region_input_buffers(ctx, current_dag, node_idx, &out)?;
     admit_node_buffer(
         ctx,
@@ -473,7 +478,7 @@ fn run_reshape_grouped(
         input_puncts,
         node_buffer_spill_allowed(current_dag, node_idx),
     )?;
-    Ok(())
+    Ok(records_out)
 }
 
 /// One buffered input record plus the two identities the spill round-trip must

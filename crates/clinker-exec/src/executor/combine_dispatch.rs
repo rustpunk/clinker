@@ -274,488 +274,793 @@ where
     };
     #[cfg(not(feature = "test-utils"))]
     let CombineDispatchContext::Live(ctx) = ctx.into();
-    assert_order_contract(
-        current_dag.order_contract(),
-        node,
-        OutputOrderPromise::Unordered,
-    )?;
-    use crate::executor::combine::CombineResolverMapping;
-    use crate::pipeline::combine::{CombineHashTable, KeyExtractor};
-    use crate::pipeline::grace_hash::{GraceHashExec, execute_combine_grace_hash};
-    use crate::pipeline::iejoin::{IEJoinExec, execute_combine_iejoin};
-    use crate::pipeline::sort_merge_join::{SortMergeExec, execute_combine_sort_merge};
-    use clinker_plan::plan::combine::CombineStrategy;
+    let op_signal = ctx.start_operator_signal(crate::telemetry::OperatorKind::Combine, name);
+    let result: Result<u64, PipelineError> = (|| {
+        assert_order_contract(
+            current_dag.order_contract(),
+            node,
+            OutputOrderPromise::Unordered,
+        )?;
+        use crate::executor::combine::CombineResolverMapping;
+        use crate::pipeline::combine::{CombineHashTable, KeyExtractor};
+        use crate::pipeline::grace_hash::{GraceHashExec, execute_combine_grace_hash};
+        use crate::pipeline::iejoin::{IEJoinExec, execute_combine_iejoin};
+        use crate::pipeline::sort_merge_join::{SortMergeExec, execute_combine_sort_merge};
+        use clinker_plan::plan::combine::CombineStrategy;
 
-    // Strategy dispatch up front. HashBuildProbe stays
-    // inline below (the long-standing path); both
-    // HashPartitionIEJoin (equi+range) and pure-range
-    // IEJoin route to the one bounded block-band IEJoin
-    // executor — `partition_bits` is retained on the plan
-    // variant for explain/compat but is vestigial at
-    // runtime, since the block-band path derives equality
-    // grouping from its sort rather than a fixed bucket
-    // count; GraceHash routes to the grace-hash executor;
-    // SortMerge routes to the sort-merge executor;
-    // in-memory hash and the BNL fallback are not yet
-    // wired.
-    enum Dispatch {
-        Inline,
-        IEJoin,
-        Grace(u8),
-        SortMerge,
-    }
-    let dispatch = match strategy {
-        CombineStrategy::HashBuildProbe => Dispatch::Inline,
-        CombineStrategy::HashPartitionIEJoin { .. } => Dispatch::IEJoin,
-        CombineStrategy::IEJoin => Dispatch::IEJoin,
-        CombineStrategy::GraceHash { partition_bits } => Dispatch::Grace(*partition_bits),
-        CombineStrategy::SortMerge => Dispatch::SortMerge,
-        CombineStrategy::InMemoryHash | CombineStrategy::BlockNestedLoop => {
-            return Err(PipelineError::Internal {
-                op: "combine",
-                node: name.clone(),
-                detail: format!(
-                    "combine executor does not yet implement strategy {:?}",
-                    strategy
-                ),
-            });
+        // Strategy dispatch up front. HashBuildProbe stays
+        // inline below (the long-standing path); both
+        // HashPartitionIEJoin (equi+range) and pure-range
+        // IEJoin route to the one bounded block-band IEJoin
+        // executor — `partition_bits` is retained on the plan
+        // variant for explain/compat but is vestigial at
+        // runtime, since the block-band path derives equality
+        // grouping from its sort rather than a fixed bucket
+        // count; GraceHash routes to the grace-hash executor;
+        // SortMerge routes to the sort-merge executor;
+        // in-memory hash and the BNL fallback are not yet
+        // wired.
+        enum Dispatch {
+            Inline,
+            IEJoin,
+            Grace(u8),
+            SortMerge,
         }
-    };
-
-    // Combine's widened output schema — every emitted
-    // record lands on this `SharedStorage<Schema>` so downstream
-    // operators hit the ptr_eq fast path and
-    // `Record::set` always addresses a known slot.
-    let combine_output_schema = current_dag.graph[node_idx].stored_output_schema().cloned();
-
-    let combine_inputs =
-        combine_inputs_on_node
-            .as_ref()
-            .ok_or_else(|| PipelineError::Internal {
-                op: "combine",
-                node: name.clone(),
-                detail: "no combine_inputs entry for combine node".to_string(),
-            })?;
-    let decomposed = predicate_on_node
-        .as_ref()
-        .ok_or_else(|| PipelineError::Internal {
-            op: "combine",
-            node: name.clone(),
-            detail: "no combine_predicates entry for combine node".to_string(),
-        })?;
-
-    // E312 confines the executor to binary combines.
-    // An escaped N>2 combine reaches the executor only
-    // when the planner's post-pass skipped stamping —
-    // that's a planner bug.
-    if combine_inputs.len() != 2 {
-        return Err(PipelineError::Internal {
-            op: "combine",
-            node: name.clone(),
-            detail: format!(
-                "combine executor requires binary inputs (N=2); got {}",
-                combine_inputs.len()
-            ),
-        });
-    }
-    if driving_input.is_empty() {
-        return Err(PipelineError::Internal {
-            op: "combine",
-            node: name.clone(),
-            detail: "combine has no driving_input stamped (planner post-pass did not run)"
-                .to_string(),
-        });
-    }
-
-    // Identify the single build-side qualifier —
-    // everything that is not the driver.
-    let build_qualifier: String = combine_inputs
-        .keys()
-        .find(|q| q.as_str() != driving_input.as_str())
-        .cloned()
-        .ok_or_else(|| PipelineError::Internal {
-            op: "combine",
-            node: name.clone(),
-            detail: "no build-side input found among combine inputs".to_string(),
-        })?;
-    let driver_upstream: &str = combine_inputs[driving_input.as_str()]
-        .upstream_name
-        .as_ref();
-    let build_upstream: &str = combine_inputs[build_qualifier.as_str()]
-        .upstream_name
-        .as_ref();
-
-    // Resolve predecessor buffers by upstream node name.
-    // DAG edges run upstream_source -> combine (or via
-    // an intermediate Transform chain). We search the
-    // incoming neighbors and match by the node's name.
-    //
-    // `inject_correlation_sort` splices a synthetic
-    // `__correlation_sort_<source>` Sort node between the
-    // primary source and its downstream consumers. The
-    // suffix carries the original source name; treating
-    // any such Sort as an alias for its prefix-stripped
-    // upstream lets the combine arm transparently resolve
-    // through the splice. See `plan::execution::CORRELATION_SORT_PREFIX`.
-    // Resolve each side to its incoming edge, so the drain reads the exact
-    // producer-port slot the edge carries. When the driver and build sides
-    // resolve to the SAME predecessor node via different output ports — a
-    // Combine drawing a Cull's `main` and `removed_to`, or two Route branches —
-    // name matching alone cannot tell them apart, so disambiguate by the
-    // qualifier's declared port (read off the combine node's `input:` map).
-    // A single matching edge is used directly, which keeps a spliced
-    // passthrough (e.g. `inject_correlation_sort`) working: its edge carries
-    // `producer_port: None` and the passthrough re-materialised the records
-    // into its own `(idx, None)` slot.
-    use petgraph::visit::EdgeRef;
-    // The qualifier's declared producer port, read off the node's own
-    // `combine_inputs` so it is scope-correct inside a composition body (a
-    // by-name lookup into `ctx.config.nodes` would miss a body combine, or
-    // resolve to a same-named top-level one).
-    let driver_port_ref = combine_inputs[driving_input.as_str()].producer_port.clone();
-    let build_port_ref = combine_inputs[build_qualifier.as_str()]
-        .producer_port
-        .clone();
-    let resolve_side = |upstream: &str,
-                        port_ref: Option<&str>,
-                        side: &str|
-     -> Result<(NodeIndex, Option<Box<str>>), PipelineError> {
-        let candidates: Vec<_> = current_dag
-            .graph
-            .edges_directed(node_idx, Direction::Incoming)
-            .filter(|e| matches_upstream_name(current_dag.graph[e.source()].name(), upstream))
-            .collect();
-        let chosen = if candidates.len() == 1 {
-            // Single candidate: the declared port is not needed to
-            // disambiguate, and a spliced single-output passthrough
-            // (`inject_correlation_sort`) carries `producer_port: None` even
-            // when the qualifier named a port — so use the one edge directly.
-            candidates[0]
-        } else if candidates.is_empty() {
-            return Err(PipelineError::Internal {
-                op: "combine",
-                node: name.clone(),
-                detail: format!(
-                    "combine {side} upstream {upstream:?} is not an \
-                         incoming neighbor in the DAG"
-                ),
-            });
-        } else {
-            // Driver and build resolve to the same predecessor via distinct
-            // output ports (a Cull's `main` + `removed_to`, or two Route
-            // branches): the qualifier's declared port must identify exactly
-            // one incoming edge. A miss means the node's declared port and the
-            // DAG edge tag disagree — an invariant violation surfaced loud
-            // rather than silently draining an arbitrary port's slot.
-            *candidates
-                .iter()
-                .find(|e| e.weight().producer_port.as_deref() == port_ref)
-                .ok_or_else(|| PipelineError::Internal {
-                    op: "combine",
-                    node: name.clone(),
-                    detail: format!(
-                        "combine {side} input {upstream:?} declares producer port \
-                         {port_ref:?}, which matched none of the {} incoming edges \
-                         from that node",
-                        candidates.len()
-                    ),
-                })?
-        };
-        Ok((
-            chosen.source(),
-            chosen.weight().producer_port.as_deref().map(Box::from),
-        ))
-    };
-    let (driver_pred, driver_port) =
-        resolve_side(driver_upstream, driver_port_ref.as_deref(), "driver")?;
-    let (build_pred, build_port) =
-        resolve_side(build_upstream, build_port_ref.as_deref(), "build")?;
-
-    // Streaming-probe detection (issue #300). When the driver predecessor
-    // is the certified probe-side streaming producer for this Combine
-    // (`HashBuildProbe` only, top-level plan only — composition bodies
-    // share the `NodeIndex` space but install no probe edges), the driver's
-    // records are NOT pre-drained from a `node_buffers` slot. Instead the
-    // build side is materialized first, then the driver producer streams
-    // record-at-a-time into a bounded channel a probe thread drains. The
-    // detection mirrors the Aggregate-ingest gate.
-    let streaming_probe_driver: Option<NodeIndex> = if matches!(dispatch, Dispatch::Inline)
-        && ctx.current_body_node_input_refs.is_none()
-        && ctx
-            .streaming_combine_probe_edges
-            .get(&driver_pred)
-            .is_some_and(|&combine| combine == node_idx)
-    {
-        Some(driver_pred)
-    } else {
-        None
-    };
-
-    // Combine collects puncts from both inputs and forwards a
-    // reconciled set downstream. Like Merge, it folds the two
-    // inputs' boundary signals so a document spanning both sides
-    // emits one `DocumentOpen` and one `DocumentClose`; a document
-    // carried by only one side forwards its single close. Reconciling
-    // before forwarding keeps a downstream per-document Aggregate flush
-    // from double-firing on a spanning document while still flushing
-    // per side-local document.
-    //
-    // Under streaming-probe the driver slot is empty (the driver has not
-    // dispatched yet — it streams into the probe channel during the redispatch
-    // below), so this drains nothing and the driver records (and their
-    // punctuations) arrive on the channel instead, to be reconciled with the
-    // retained `build_puncts` after the probe joins.
-    let (driver_buf, driver_puncts, driver_clone_reservation): (
-        Vec<(Record, crate::executor::stream_event::SourceRowId)>,
-        Vec<crate::executor::stream_event::Punctuation>,
-        Option<crate::executor::node_buffer::TransientNodeBufferReservation>,
-    ) = if streaming_probe_driver.is_some() {
-        (Vec::new(), Vec::new(), None)
-    } else {
-        let input = require_node_buffer_input(
-            ctx,
-            NodeBufferKey::with_port(driver_pred, driver_port.as_deref()),
-            name,
-            driver_upstream,
-            driver_port.as_deref(),
-        )?;
-        let (input, reservation) = input.into_materialized_parts(&ctx.memory_budget, name)?;
-        let (records, puncts) = input.drain_split()?;
-        (records, puncts, reservation)
-    };
-    let build_input = require_node_buffer_input(
-        ctx,
-        NodeBufferKey::with_port(build_pred, build_port.as_deref()),
-        name,
-        build_upstream,
-        build_port.as_deref(),
-    )?;
-    let (build_input, build_clone_reservation) =
-        build_input.into_materialized_parts(&ctx.memory_budget, name)?;
-    let (build_buf, build_puncts): (
-        Vec<(Record, crate::executor::stream_event::SourceRowId)>,
-        Vec<crate::executor::stream_event::Punctuation>,
-    ) = build_input.drain_split()?;
-    // The empty-punctuation common case folds to an empty vector,
-    // leaving the no-document path byte-identical to a bare union. For
-    // the streaming-probe path the driver's punctuations have not arrived
-    // yet (they stream over the channel below), so defer the reconcile:
-    // retain `build_puncts` and rebuild `combined_puncts` once the probe
-    // returns its `driver_puncts`. For every other path both sides are
-    // already drained, so reconcile now.
-    let mut combined_puncts: Vec<crate::executor::stream_event::Punctuation> = Vec::new();
-    let mut build_puncts_retained: Vec<crate::executor::stream_event::Punctuation> = Vec::new();
-    if streaming_probe_driver.is_some() {
-        build_puncts_retained = build_puncts;
-    } else {
-        combined_puncts = crate::executor::stream_event::reconcile_document_boundaries(
-            driver_puncts.into_iter().chain(build_puncts),
-        );
-    }
-
-    // Operator-entry schema check per D4: every record
-    // arriving on the probe and build channels is
-    // validated against its upstream's compile-time
-    // output schema. Arc::ptr_eq is the fast path; a
-    // mismatch raises E314.
-    let driver_expected = current_dag.graph[driver_pred]
-        .output_schema_in(current_dag)
-        .clone();
-    let build_expected = current_dag.graph[build_pred]
-        .output_schema_in(current_dag)
-        .clone();
-    for (record, _) in &driver_buf {
-        check_input_schema(
-            &driver_expected,
-            record.schema(),
-            name,
-            "combine",
-            driver_upstream,
-        )?;
-    }
-    for (record, _) in &build_buf {
-        check_input_schema(
-            &build_expected,
-            record.schema(),
-            name,
-            "combine",
-            build_upstream,
-        )?;
-    }
-
-    // Snapshot per-source cursors for every Source contributing
-    // a record to this Combine's fold. Captured at fold start so
-    // a Combine-output-row failure rewinds every contributing
-    // source independently — driver and build sides treat
-    // symmetrically. Cleared at every Combine exit (inline,
-    // IEJoin, Grace, SortMerge); the recoverable-DLQ rewind
-    // path restores from this entry before clearing. Setup-time
-    // `PipelineError::Internal { op: "combine" }` invariant
-    // violations still fail-fast and bypass the rewind.
-    let mut combine_snapshot: HashMap<Arc<str>, u64> = HashMap::new();
-    for (rec, _) in driver_buf.iter().chain(build_buf.iter()) {
-        let sn = source_name_arc_of(rec);
-        let cursor = ctx.rollback_cursors.get(&sn).copied().unwrap_or(0);
-        combine_snapshot.entry(sn).or_insert(cursor);
-    }
-    ctx.combine_input_snapshots
-        .insert(node_idx, combine_snapshot);
-
-    // Build the KeyExtractor pair: one side aligned to
-    // the build qualifier, the other to the probe. The
-    // i-th equality conjunct contributes one key column
-    // to each extractor — the side that matches the
-    // build qualifier feeds the build extractor; the
-    // OTHER side feeds the probe extractor. For an
-    // N-ary chain step, the probe-side qualifier may be
-    // a chain-buried original qualifier (e.g. `b` in a
-    // step that joins `__combine_X_step_0` against
-    // `c`); the executor accepts any non-build
-    // qualifier as probe-side and routes its lookup
-    // through the resolver mapping below.
-    let mut build_progs: Vec<(Arc<TypedProgram>, cxl::ast::Expr)> = Vec::new();
-    let mut probe_progs: Vec<(Arc<TypedProgram>, cxl::ast::Expr)> = Vec::new();
-    for eq in &decomposed.equalities {
-        let (build_expr, build_prog, probe_expr, probe_prog) =
-            if eq.left_input.as_ref() == build_qualifier.as_str() {
-                (
-                    eq.left_expr.clone(),
-                    Arc::clone(&eq.left_program),
-                    eq.right_expr.clone(),
-                    Arc::clone(&eq.right_program),
-                )
-            } else if eq.right_input.as_ref() == build_qualifier.as_str() {
-                (
-                    eq.right_expr.clone(),
-                    Arc::clone(&eq.right_program),
-                    eq.left_expr.clone(),
-                    Arc::clone(&eq.left_program),
-                )
-            } else {
-                // Neither side matches the build
-                // qualifier — the plan-time
-                // decomposition placed a foreign
-                // conjunct into `equalities`. Planner
-                // bug.
+        let dispatch = match strategy {
+            CombineStrategy::HashBuildProbe => Dispatch::Inline,
+            CombineStrategy::HashPartitionIEJoin { .. } => Dispatch::IEJoin,
+            CombineStrategy::IEJoin => Dispatch::IEJoin,
+            CombineStrategy::GraceHash { partition_bits } => Dispatch::Grace(*partition_bits),
+            CombineStrategy::SortMerge => Dispatch::SortMerge,
+            CombineStrategy::InMemoryHash | CombineStrategy::BlockNestedLoop => {
                 return Err(PipelineError::Internal {
                     op: "combine",
                     node: name.clone(),
                     detail: format!(
-                        "equality conjunct has qualifiers ({}, {}); \
-                                 neither matches build qualifier {build_qualifier:?}",
-                        eq.left_input, eq.right_input,
+                        "combine executor does not yet implement strategy {:?}",
+                        strategy
                     ),
                 });
+            }
+        };
+
+        // Combine's widened output schema — every emitted
+        // record lands on this `SharedStorage<Schema>` so downstream
+        // operators hit the ptr_eq fast path and
+        // `Record::set` always addresses a known slot.
+        let combine_output_schema = current_dag.graph[node_idx].stored_output_schema().cloned();
+
+        let combine_inputs =
+            combine_inputs_on_node
+                .as_ref()
+                .ok_or_else(|| PipelineError::Internal {
+                    op: "combine",
+                    node: name.clone(),
+                    detail: "no combine_inputs entry for combine node".to_string(),
+                })?;
+        let decomposed = predicate_on_node
+            .as_ref()
+            .ok_or_else(|| PipelineError::Internal {
+                op: "combine",
+                node: name.clone(),
+                detail: "no combine_predicates entry for combine node".to_string(),
+            })?;
+
+        // E312 confines the executor to binary combines.
+        // An escaped N>2 combine reaches the executor only
+        // when the planner's post-pass skipped stamping —
+        // that's a planner bug.
+        if combine_inputs.len() != 2 {
+            return Err(PipelineError::Internal {
+                op: "combine",
+                node: name.clone(),
+                detail: format!(
+                    "combine executor requires binary inputs (N=2); got {}",
+                    combine_inputs.len()
+                ),
+            });
+        }
+        if driving_input.is_empty() {
+            return Err(PipelineError::Internal {
+                op: "combine",
+                node: name.clone(),
+                detail: "combine has no driving_input stamped (planner post-pass did not run)"
+                    .to_string(),
+            });
+        }
+
+        // Identify the single build-side qualifier —
+        // everything that is not the driver.
+        let build_qualifier: String = combine_inputs
+            .keys()
+            .find(|q| q.as_str() != driving_input.as_str())
+            .cloned()
+            .ok_or_else(|| PipelineError::Internal {
+                op: "combine",
+                node: name.clone(),
+                detail: "no build-side input found among combine inputs".to_string(),
+            })?;
+        let driver_upstream: &str = combine_inputs[driving_input.as_str()]
+            .upstream_name
+            .as_ref();
+        let build_upstream: &str = combine_inputs[build_qualifier.as_str()]
+            .upstream_name
+            .as_ref();
+
+        // Resolve predecessor buffers by upstream node name.
+        // DAG edges run upstream_source -> combine (or via
+        // an intermediate Transform chain). We search the
+        // incoming neighbors and match by the node's name.
+        //
+        // `inject_correlation_sort` splices a synthetic
+        // `__correlation_sort_<source>` Sort node between the
+        // primary source and its downstream consumers. The
+        // suffix carries the original source name; treating
+        // any such Sort as an alias for its prefix-stripped
+        // upstream lets the combine arm transparently resolve
+        // through the splice. See `plan::execution::CORRELATION_SORT_PREFIX`.
+        // Resolve each side to its incoming edge, so the drain reads the exact
+        // producer-port slot the edge carries. When the driver and build sides
+        // resolve to the SAME predecessor node via different output ports — a
+        // Combine drawing a Cull's `main` and `removed_to`, or two Route branches —
+        // name matching alone cannot tell them apart, so disambiguate by the
+        // qualifier's declared port (read off the combine node's `input:` map).
+        // A single matching edge is used directly, which keeps a spliced
+        // passthrough (e.g. `inject_correlation_sort`) working: its edge carries
+        // `producer_port: None` and the passthrough re-materialised the records
+        // into its own `(idx, None)` slot.
+        use petgraph::visit::EdgeRef;
+        // The qualifier's declared producer port, read off the node's own
+        // `combine_inputs` so it is scope-correct inside a composition body (a
+        // by-name lookup into `ctx.config.nodes` would miss a body combine, or
+        // resolve to a same-named top-level one).
+        let driver_port_ref = combine_inputs[driving_input.as_str()].producer_port.clone();
+        let build_port_ref = combine_inputs[build_qualifier.as_str()]
+            .producer_port
+            .clone();
+        let resolve_side = |upstream: &str,
+                            port_ref: Option<&str>,
+                            side: &str|
+         -> Result<(NodeIndex, Option<Box<str>>), PipelineError> {
+            let candidates: Vec<_> = current_dag
+                .graph
+                .edges_directed(node_idx, Direction::Incoming)
+                .filter(|e| matches_upstream_name(current_dag.graph[e.source()].name(), upstream))
+                .collect();
+            let chosen = if candidates.len() == 1 {
+                // Single candidate: the declared port is not needed to
+                // disambiguate, and a spliced single-output passthrough
+                // (`inject_correlation_sort`) carries `producer_port: None` even
+                // when the qualifier named a port — so use the one edge directly.
+                candidates[0]
+            } else if candidates.is_empty() {
+                return Err(PipelineError::Internal {
+                    op: "combine",
+                    node: name.clone(),
+                    detail: format!(
+                        "combine {side} upstream {upstream:?} is not an \
+                         incoming neighbor in the DAG"
+                    ),
+                });
+            } else {
+                // Driver and build resolve to the same predecessor via distinct
+                // output ports (a Cull's `main` + `removed_to`, or two Route
+                // branches): the qualifier's declared port must identify exactly
+                // one incoming edge. A miss means the node's declared port and the
+                // DAG edge tag disagree — an invariant violation surfaced loud
+                // rather than silently draining an arbitrary port's slot.
+                *candidates
+                    .iter()
+                    .find(|e| e.weight().producer_port.as_deref() == port_ref)
+                    .ok_or_else(|| PipelineError::Internal {
+                        op: "combine",
+                        node: name.clone(),
+                        detail: format!(
+                            "combine {side} input {upstream:?} declares producer port \
+                         {port_ref:?}, which matched none of the {} incoming edges \
+                         from that node",
+                            candidates.len()
+                        ),
+                    })?
             };
-        build_progs.push((build_prog, build_expr));
-        probe_progs.push((probe_prog, probe_expr));
-    }
-    let build_extractor = KeyExtractor::new(build_progs);
-    let probe_extractor = KeyExtractor::new(probe_progs);
+            Ok((
+                chosen.source(),
+                chosen.weight().producer_port.as_deref().map(Box::from),
+            ))
+        };
+        let (driver_pred, driver_port) =
+            resolve_side(driver_upstream, driver_port_ref.as_deref(), "driver")?;
+        let (build_pred, build_port) =
+            resolve_side(build_upstream, build_port_ref.as_deref(), "build")?;
 
-    // Resolver mapping is built once and reused for
-    // every probe iteration below. The `(side, u32)`
-    // index pairs come from the CXL typechecker's
-    // pre-resolved column map stashed on the PlanNode;
-    // the `bare_to_side` fallback is derived here from
-    // `combine_inputs` so unambiguous bare names keep
-    // resolving after the resolver is constructed.
-    let resolver_mapping =
-        CombineResolverMapping::from_pre_resolved(resolved_column_map, combine_inputs);
+        // Streaming-probe detection (issue #300). When the driver predecessor
+        // is the certified probe-side streaming producer for this Combine
+        // (`HashBuildProbe` only, top-level plan only — composition bodies
+        // share the `NodeIndex` space but install no probe edges), the driver's
+        // records are NOT pre-drained from a `node_buffers` slot. Instead the
+        // build side is materialized first, then the driver producer streams
+        // record-at-a-time into a bounded channel a probe thread drains. The
+        // detection mirrors the Aggregate-ingest gate.
+        let streaming_probe_driver: Option<NodeIndex> = if matches!(dispatch, Dispatch::Inline)
+            && ctx.current_body_node_input_refs.is_none()
+            && ctx
+                .streaming_combine_probe_edges
+                .get(&driver_pred)
+                .is_some_and(|&combine| combine == node_idx)
+        {
+            Some(driver_pred)
+        } else {
+            None
+        };
 
-    // IEJoin / HashPartitionIEJoin / GraceHash
-    // dispatch: prep is identical to HashBuildProbe
-    // up to this point (input fetch + schema check +
-    // resolver mapping), but the matching kernel is
-    // strategy-specific.
-    match dispatch {
-        Dispatch::IEJoin => {
-            // Register an IEJoin consumer with the pipeline-
-            // scoped arbitrator under `SortConsumer` (priority
-            // 20), sharing a `ConsumerHandle` with the kernel. The
-            // block-band kernel mirrors its live working-set bytes
-            // (its external-sort drain buffers, resident blocks, and
-            // output sort buffer) into this handle, so the
-            // arbitrator's pull-mode `current_usage` reads the live
-            // footprint while the join runs — for both pure-range and
-            // equi+range combines, which now share the one path. The
-            // path is threshold-driven: it spills its sorted runs,
-            // min/max-tagged blocks, and output sort when a buffer
-            // exceeds its own threshold, so its pre-output check is a
-            // genuine last resort for a single block-pair plus kernel aux
-            // that still cannot fit the whole limit.
-            let ie_consumer_handle = crate::pipeline::memory::ConsumerHandle::new();
-            let ie_consumer_id = ctx.memory_budget.register_node_consumer(
-                Arc::new(crate::pipeline::sort_buffer::SortConsumer::new(
-                    ie_consumer_handle.clone(),
-                )),
-                ie_consumer_handle.clone(),
-                ConsumerLabel {
-                    node: name.to_string(),
-                    surface: MemorySurface::JoinState,
-                },
+        // Combine collects puncts from both inputs and forwards a
+        // reconciled set downstream. Like Merge, it folds the two
+        // inputs' boundary signals so a document spanning both sides
+        // emits one `DocumentOpen` and one `DocumentClose`; a document
+        // carried by only one side forwards its single close. Reconciling
+        // before forwarding keeps a downstream per-document Aggregate flush
+        // from double-firing on a spanning document while still flushing
+        // per side-local document.
+        //
+        // Under streaming-probe the driver slot is empty (the driver has not
+        // dispatched yet — it streams into the probe channel during the redispatch
+        // below), so this drains nothing and the driver records (and their
+        // punctuations) arrive on the channel instead, to be reconciled with the
+        // retained `build_puncts` after the probe joins.
+        let (driver_buf, driver_puncts, driver_clone_reservation): (
+            Vec<(Record, crate::executor::stream_event::SourceRowId)>,
+            Vec<crate::executor::stream_event::Punctuation>,
+            Option<crate::executor::node_buffer::TransientNodeBufferReservation>,
+        ) = if streaming_probe_driver.is_some() {
+            (Vec::new(), Vec::new(), None)
+        } else {
+            let input = require_node_buffer_input(
+                ctx,
+                NodeBufferKey::with_port(driver_pred, driver_port.as_deref()),
+                name,
+                driver_upstream,
+                driver_port.as_deref(),
             )?;
-            // Every exit past this registration must unregister the
-            // consumer, so the kernel-install-through-admit body runs
-            // inside a closure whose Result is captured: the clean return
-            // and every `?` early-return funnel through the single
-            // `unregister_consumer` call below, so a finished IEJoin branch
-            // never lingers in the arbitrator's registry.
-            let result = (|| -> Result<(), PipelineError> {
-                // Advance per-source `rollback_cursors` for every
-                // build-side record before `build_buf` moves into the
-                // kernel with its row ids. Source→Combine direct paths
-                // (no intermediate Transform/Aggregate to advance the
-                // cursor on the way through) would otherwise leave
-                // the build source's cursor anchored at zero. Same
-                // pass advances driver-side cursors for symmetry —
-                // a Source→Combine direct driver has the same gap.
-                for (rec, rn) in &driver_buf {
-                    advance_cursor(ctx, &source_name_arc_of(rec), *rn);
-                }
-                for (rec, rn) in &build_buf {
-                    advance_cursor(ctx, &source_name_arc_of(rec), *rn);
-                }
-                let build_records_in = build_buf.len() as u64;
-                let build_timer =
-                    stage_metrics::StageTimer::new(stage_metrics::StageName::CombineBuild {
-                        name: name.clone(),
+            let (input, reservation) = input.into_materialized_parts(&ctx.memory_budget, name)?;
+            let (records, puncts) = input.drain_split()?;
+            (records, puncts, reservation)
+        };
+        let build_input = require_node_buffer_input(
+            ctx,
+            NodeBufferKey::with_port(build_pred, build_port.as_deref()),
+            name,
+            build_upstream,
+            build_port.as_deref(),
+        )?;
+        let (build_input, build_clone_reservation) =
+            build_input.into_materialized_parts(&ctx.memory_budget, name)?;
+        let (build_buf, build_puncts): (
+            Vec<(Record, crate::executor::stream_event::SourceRowId)>,
+            Vec<crate::executor::stream_event::Punctuation>,
+        ) = build_input.drain_split()?;
+        // The empty-punctuation common case folds to an empty vector,
+        // leaving the no-document path byte-identical to a bare union. For
+        // the streaming-probe path the driver's punctuations have not arrived
+        // yet (they stream over the channel below), so defer the reconcile:
+        // retain `build_puncts` and rebuild `combined_puncts` once the probe
+        // returns its `driver_puncts`. For every other path both sides are
+        // already drained, so reconcile now.
+        let mut combined_puncts: Vec<crate::executor::stream_event::Punctuation> = Vec::new();
+        let mut build_puncts_retained: Vec<crate::executor::stream_event::Punctuation> = Vec::new();
+        if streaming_probe_driver.is_some() {
+            build_puncts_retained = build_puncts;
+        } else {
+            combined_puncts = crate::executor::stream_event::reconcile_document_boundaries(
+                driver_puncts.into_iter().chain(build_puncts),
+            );
+        }
+
+        // Operator-entry schema check per D4: every record
+        // arriving on the probe and build channels is
+        // validated against its upstream's compile-time
+        // output schema. Arc::ptr_eq is the fast path; a
+        // mismatch raises E314.
+        let driver_expected = current_dag.graph[driver_pred]
+            .output_schema_in(current_dag)
+            .clone();
+        let build_expected = current_dag.graph[build_pred]
+            .output_schema_in(current_dag)
+            .clone();
+        for (record, _) in &driver_buf {
+            check_input_schema(
+                &driver_expected,
+                record.schema(),
+                name,
+                "combine",
+                driver_upstream,
+            )?;
+        }
+        for (record, _) in &build_buf {
+            check_input_schema(
+                &build_expected,
+                record.schema(),
+                name,
+                "combine",
+                build_upstream,
+            )?;
+        }
+
+        // Snapshot per-source cursors for every Source contributing
+        // a record to this Combine's fold. Captured at fold start so
+        // a Combine-output-row failure rewinds every contributing
+        // source independently — driver and build sides treat
+        // symmetrically. Cleared at every Combine exit (inline,
+        // IEJoin, Grace, SortMerge); the recoverable-DLQ rewind
+        // path restores from this entry before clearing. Setup-time
+        // `PipelineError::Internal { op: "combine" }` invariant
+        // violations still fail-fast and bypass the rewind.
+        let mut combine_snapshot: HashMap<Arc<str>, u64> = HashMap::new();
+        for (rec, _) in driver_buf.iter().chain(build_buf.iter()) {
+            let sn = source_name_arc_of(rec);
+            let cursor = ctx.rollback_cursors.get(&sn).copied().unwrap_or(0);
+            combine_snapshot.entry(sn).or_insert(cursor);
+        }
+        ctx.combine_input_snapshots
+            .insert(node_idx, combine_snapshot);
+
+        // Build the KeyExtractor pair: one side aligned to
+        // the build qualifier, the other to the probe. The
+        // i-th equality conjunct contributes one key column
+        // to each extractor — the side that matches the
+        // build qualifier feeds the build extractor; the
+        // OTHER side feeds the probe extractor. For an
+        // N-ary chain step, the probe-side qualifier may be
+        // a chain-buried original qualifier (e.g. `b` in a
+        // step that joins `__combine_X_step_0` against
+        // `c`); the executor accepts any non-build
+        // qualifier as probe-side and routes its lookup
+        // through the resolver mapping below.
+        let mut build_progs: Vec<(Arc<TypedProgram>, cxl::ast::Expr)> = Vec::new();
+        let mut probe_progs: Vec<(Arc<TypedProgram>, cxl::ast::Expr)> = Vec::new();
+        for eq in &decomposed.equalities {
+            let (build_expr, build_prog, probe_expr, probe_prog) =
+                if eq.left_input.as_ref() == build_qualifier.as_str() {
+                    (
+                        eq.left_expr.clone(),
+                        Arc::clone(&eq.left_program),
+                        eq.right_expr.clone(),
+                        Arc::clone(&eq.right_program),
+                    )
+                } else if eq.right_input.as_ref() == build_qualifier.as_str() {
+                    (
+                        eq.right_expr.clone(),
+                        Arc::clone(&eq.right_program),
+                        eq.left_expr.clone(),
+                        Arc::clone(&eq.left_program),
+                    )
+                } else {
+                    // Neither side matches the build
+                    // qualifier — the plan-time
+                    // decomposition placed a foreign
+                    // conjunct into `equalities`. Planner
+                    // bug.
+                    return Err(PipelineError::Internal {
+                        op: "combine",
+                        node: name.clone(),
+                        detail: format!(
+                            "equality conjunct has qualifiers ({}, {}); \
+                                 neither matches build qualifier {build_qualifier:?}",
+                            eq.left_input, eq.right_input,
+                        ),
                     });
-                let build_records_out = build_buf.len() as u64;
-                ctx.collector
-                    .record(build_timer.finish(build_records_in, build_records_out));
-                let probe_records_in = driver_buf.len() as u64;
-                let probe_timer =
-                    stage_metrics::StageTimer::new(stage_metrics::StageName::CombineProbe {
-                        name: name.clone(),
-                    });
-                let body_typed = body_typed_on_node.as_ref();
-                let combine_output_schema_arc = combine_output_schema.clone();
-                // Resolve the spill compression mode against the combine's output
-                // schema width and the run's batch size, so the block-band path's
-                // spill runs and block files match what `--explain` projects.
-                // `auto` skips LZ4 on narrow combines where the per-frame fixed
-                // cost outweighs the savings. Both pure-range and equi+range
-                // combines run the block-band path, so this applies to either.
-                let ie_column_count = combine_output_schema_arc
-                    .as_ref()
-                    .map(|s| s.column_count())
-                    .unwrap_or(0);
-                let ie_spill_compress = ctx
-                    .spill_compress
-                    .resolve_for_schema(ie_column_count, ctx.batch_size as u64);
-                let iejoin_ctx = ctx.merged_eval_ctx();
-                // CPU-bound block-band IEJoin kernel — external-sort +
-                // block-band range walk over a bounded working set. It runs
-                // on the walk, so its budget checks and spills run here; only
-                // its key scan and comparator sorts go to the run's kernel
-                // pool. Row order is the deterministic `(driver order,
-                // driver_idx, build_idx)` the output sort returns, not pool
-                // scheduling. The kernel owns both inputs' charges and ends
-                // each once its drain has consumed the side.
-                let kernel = {
-                    let kernel = execute_combine_iejoin(
-                        IEJoinExec {
+                };
+            build_progs.push((build_prog, build_expr));
+            probe_progs.push((probe_prog, probe_expr));
+        }
+        let build_extractor = KeyExtractor::new(build_progs);
+        let probe_extractor = KeyExtractor::new(probe_progs);
+
+        // Resolver mapping is built once and reused for
+        // every probe iteration below. The `(side, u32)`
+        // index pairs come from the CXL typechecker's
+        // pre-resolved column map stashed on the PlanNode;
+        // the `bare_to_side` fallback is derived here from
+        // `combine_inputs` so unambiguous bare names keep
+        // resolving after the resolver is constructed.
+        let resolver_mapping =
+            CombineResolverMapping::from_pre_resolved(resolved_column_map, combine_inputs);
+
+        // IEJoin / HashPartitionIEJoin / GraceHash
+        // dispatch: prep is identical to HashBuildProbe
+        // up to this point (input fetch + schema check +
+        // resolver mapping), but the matching kernel is
+        // strategy-specific.
+        match dispatch {
+            Dispatch::IEJoin => {
+                // Register an IEJoin consumer with the pipeline-
+                // scoped arbitrator under `SortConsumer` (priority
+                // 20), sharing a `ConsumerHandle` with the kernel. The
+                // block-band kernel mirrors its live working-set bytes
+                // (its external-sort drain buffers, resident blocks, and
+                // output sort buffer) into this handle, so the
+                // arbitrator's pull-mode `current_usage` reads the live
+                // footprint while the join runs — for both pure-range and
+                // equi+range combines, which now share the one path. The
+                // path is threshold-driven: it spills its sorted runs,
+                // min/max-tagged blocks, and output sort when a buffer
+                // exceeds its own threshold, so its pre-output check is a
+                // genuine last resort for a single block-pair plus kernel aux
+                // that still cannot fit the whole limit.
+                let ie_consumer_handle = crate::pipeline::memory::ConsumerHandle::new();
+                let ie_consumer_id = ctx.memory_budget.register_node_consumer(
+                    Arc::new(crate::pipeline::sort_buffer::SortConsumer::new(
+                        ie_consumer_handle.clone(),
+                    )),
+                    ie_consumer_handle.clone(),
+                    ConsumerLabel {
+                        node: name.to_string(),
+                        surface: MemorySurface::JoinState,
+                    },
+                )?;
+                // Every exit past this registration must unregister the
+                // consumer, so the kernel-install-through-admit body runs
+                // inside a closure whose Result is captured: the clean return
+                // and every `?` early-return funnel through the single
+                // `unregister_consumer` call below, so a finished IEJoin branch
+                // never lingers in the arbitrator's registry.
+                let result = (|| -> Result<u64, PipelineError> {
+                    // Advance per-source `rollback_cursors` for every
+                    // build-side record before `build_buf` moves into the
+                    // kernel with its row ids. Source→Combine direct paths
+                    // (no intermediate Transform/Aggregate to advance the
+                    // cursor on the way through) would otherwise leave
+                    // the build source's cursor anchored at zero. Same
+                    // pass advances driver-side cursors for symmetry —
+                    // a Source→Combine direct driver has the same gap.
+                    for (rec, rn) in &driver_buf {
+                        advance_cursor(ctx, &source_name_arc_of(rec), *rn);
+                    }
+                    for (rec, rn) in &build_buf {
+                        advance_cursor(ctx, &source_name_arc_of(rec), *rn);
+                    }
+                    let build_records_in = build_buf.len() as u64;
+                    let build_timer =
+                        stage_metrics::StageTimer::new(stage_metrics::StageName::CombineBuild {
+                            name: name.clone(),
+                        });
+                    let build_records_out = build_buf.len() as u64;
+                    ctx.collector
+                        .record(build_timer.finish(build_records_in, build_records_out));
+                    let probe_records_in = driver_buf.len() as u64;
+                    let probe_timer =
+                        stage_metrics::StageTimer::new(stage_metrics::StageName::CombineProbe {
+                            name: name.clone(),
+                        });
+                    let body_typed = body_typed_on_node.as_ref();
+                    let combine_output_schema_arc = combine_output_schema.clone();
+                    // Resolve the spill compression mode against the combine's output
+                    // schema width and the run's batch size, so the block-band path's
+                    // spill runs and block files match what `--explain` projects.
+                    // `auto` skips LZ4 on narrow combines where the per-frame fixed
+                    // cost outweighs the savings. Both pure-range and equi+range
+                    // combines run the block-band path, so this applies to either.
+                    let ie_column_count = combine_output_schema_arc
+                        .as_ref()
+                        .map(|s| s.column_count())
+                        .unwrap_or(0);
+                    let ie_spill_compress = ctx
+                        .spill_compress
+                        .resolve_for_schema(ie_column_count, ctx.batch_size as u64);
+                    let iejoin_ctx = ctx.merged_eval_ctx();
+                    // CPU-bound block-band IEJoin kernel — external-sort +
+                    // block-band range walk over a bounded working set. It runs
+                    // on the walk, so its budget checks and spills run here; only
+                    // its key scan and comparator sorts go to the run's kernel
+                    // pool. Row order is the deterministic `(driver order,
+                    // driver_idx, build_idx)` the output sort returns, not pool
+                    // scheduling. The kernel owns both inputs' charges and ends
+                    // each once its drain has consumed the side.
+                    let kernel = {
+                        let kernel = execute_combine_iejoin(
+                            IEJoinExec {
+                                allocation_resources: &ctx.allocation_resources,
+                                name,
+                                build_qualifier: &build_qualifier,
+                                driver_records: driver_buf,
+                                build_records: build_buf,
+                                decomposed,
+                                body_program: body_typed,
+                                resolver_mapping: &resolver_mapping,
+                                output_schema: combine_output_schema_arc.as_ref(),
+                                match_mode: *match_mode,
+                                on_miss: *on_miss,
+                                max_output_rows,
+                                propagate_ck,
+                                ctx: &iejoin_ctx,
+                                budget: &ctx.memory_budget,
+                                consumer: &ie_consumer_handle,
+                                spill_dir: ctx.spill_root_path.as_ref(),
+                                spill_compress: ie_spill_compress,
+                                strategy: ctx.strategy,
+                                driver_input_charge: driver_clone_reservation,
+                                build_input_charge: build_clone_reservation,
+                            },
+                            &ctx.kernel_pool,
+                        )?;
+                        let prior = crate::executor::batch_handoff::StreamingReservation::retain(
+                            ie_consumer_handle.clone(),
+                            sorted_output_retained_bytes(&kernel.sorted, &ctx.allocation_resources)
+                                as u64,
+                        );
+                        OwnedKernelOutput { kernel, prior }
+                    };
+                    // Route each deferred output-stage eval failure through the same
+                    // `combine_output_row` path the inline arm uses. This MUST run
+                    // before the snapshot is dropped below —
+                    // `dispatch_combine_output_error` reads the installed pre-fold
+                    // snapshot to rewind each contributing source's rollback cursor.
+                    dispatch_combine_output_errors(
+                        ctx,
+                        node_idx,
+                        name,
+                        kernel.kernel.output_eval_failures,
+                    )?;
+                    // Drain the bounded, payload-sorted output handle incrementally.
+                    // When a downstream streaming Output certified this combine as
+                    // its producer, the drain streams straight through the
+                    // back-pressure sink so the output axis stays bounded end-to-end;
+                    // otherwise it folds into a spillable node-buffer a blocking
+                    // downstream drains. Both pure-range and equi+range combines
+                    // return the same block-band handle, so the output axis is
+                    // bounded either way.
+                    match drain_block_band_output(
+                        ctx,
+                        current_dag,
+                        node_idx,
+                        name,
+                        OwnedSortedRows {
+                            sorted: kernel.kernel.sorted,
+                            prior: Some(kernel.prior),
+                        },
+                        kernel.kernel.row_count,
+                        combined_puncts,
+                    )? {
+                        BlockBandDrain::Streamed(count) => {
+                            // The rows already streamed to the writer thread, so
+                            // there is no node-buffer to admit. Record the probe
+                            // timer, drop the per-fold snapshot as every clean exit
+                            // does, and return before the shared `node_buffers.insert`
+                            // tail.
+                            ctx.collector
+                                .record(probe_timer.finish(probe_records_in, count));
+                            ctx.combine_input_snapshots.remove(&node_idx);
+                            Ok(count)
+                        }
+                        BlockBandDrain::Buffered(probe_records_out) => {
+                            ctx.collector
+                                .record(probe_timer.finish(probe_records_in, probe_records_out));
+                            ctx.combine_input_snapshots.remove(&node_idx);
+                            Ok(probe_records_out)
+                        }
+                    }
+                })();
+                // The pre-output working set is freed once the kernel returns;
+                // zero the handle before unregister so a policy poll in the
+                // teardown window never reads a stale footprint for a consumer
+                // that no longer holds any bytes.
+                ie_consumer_handle.set_bytes(0);
+                ctx.memory_budget.unregister_consumer(ie_consumer_id);
+                return result;
+            }
+            Dispatch::Grace(partition_bits) => {
+                // Single ConsumerHandle shared between the
+                // GraceHashConsumer wrapper (Priority policy
+                // priority 10) and the GraceHashExecutor that
+                // mirrors its in-memory partition `bytes_estimated`
+                // sum into the handle's counter on every admit /
+                // spill_partition transition. The kernel registers its
+                // partition table as walk-owned state under the same id.
+                let (grace_consumer_id, grace_consumer_handle) =
+                    crate::pipeline::grace_hash::register_grace_consumer(&ctx.memory_budget, name)?;
+                // Every exit past this registration must unregister the
+                // consumer, so the kernel-install-through-admit body runs
+                // inside a closure whose Result is captured: the clean return
+                // and every `?` early-return funnel through the single
+                // `unregister_consumer` call below, so a finished grace-hash
+                // branch never lingers in the arbitrator's registry.
+                let result = (|| -> Result<u64, PipelineError> {
+                    // Same per-source cursor advance the IEJoin arm
+                    // performs; Source→Combine direct paths on either
+                    // side need the explicit walk because the build /
+                    // driver bufs flow directly out of `node_buffers`
+                    // with no operator in between to advance.
+                    for (rec, rn) in &driver_buf {
+                        advance_cursor(ctx, &source_name_arc_of(rec), *rn);
+                    }
+                    for (rec, rn) in &build_buf {
+                        advance_cursor(ctx, &source_name_arc_of(rec), *rn);
+                    }
+                    let build_records_in = build_buf.len() as u64;
+                    let build_timer =
+                        stage_metrics::StageTimer::new(stage_metrics::StageName::CombineBuild {
+                            name: name.clone(),
+                        });
+                    let build_records_out = build_buf.len() as u64;
+                    ctx.collector
+                        .record(build_timer.finish(build_records_in, build_records_out));
+                    let probe_records_in = driver_buf.len() as u64;
+                    let probe_timer =
+                        stage_metrics::StageTimer::new(stage_metrics::StageName::CombineProbe {
+                            name: name.clone(),
+                        });
+                    let body_typed = body_typed_on_node.as_ref();
+                    let combine_output_schema_arc = combine_output_schema.clone();
+                    // Resolve the spill compression mode against the combine's output
+                    // schema width and the run's batch size, so the grace-hash
+                    // partition spill files match what `--explain` projects. `auto`
+                    // skips LZ4 on narrow combines where the per-frame fixed cost
+                    // outweighs the savings.
+                    let grace_column_count = combine_output_schema_arc
+                        .as_ref()
+                        .map(|s| s.column_count())
+                        .unwrap_or(0);
+                    let grace_spill_compress = ctx
+                        .spill_compress
+                        .resolve_for_schema(grace_column_count, ctx.batch_size as u64);
+                    let grace_ctx = ctx.merged_eval_ctx();
+                    // CPU-bound grace-hash join kernel: partition build +
+                    // probe + spill I/O. It runs on the walk, so its budget
+                    // checks and spills run here; only its build-key extraction
+                    // goes to the run's kernel pool. Emitted-row order is fixed
+                    // by the kernel's deterministic partition-then-probe walk.
+                    let kernel_out = execute_combine_grace_hash(
+                        GraceHashExec {
+                            name,
+                            build_qualifier: &build_qualifier,
+                            driver_records: driver_buf,
+                            build_records: build_buf,
+                            decomposed,
+                            body_program: body_typed,
+                            resolver_mapping: &resolver_mapping,
+                            output_schema: combine_output_schema_arc.as_ref(),
+                            match_mode: *match_mode,
+                            on_miss: *on_miss,
+                            max_output_rows,
+                            partition_bits,
+                            propagate_ck,
+                            ctx: &grace_ctx,
+                            budget: &ctx.memory_budget,
+                            spill_dir: ctx.spill_root_path.as_ref(),
+                            spill_compress: grace_spill_compress,
+                            consumer_handle: grace_consumer_handle,
+                            consumer_id: grace_consumer_id,
+                            strategy: ctx.strategy,
+                            stats_sink: crate::pipeline::grace_hash::GraceStatsSink {
+                                catalog: std::sync::Arc::clone(&ctx.runtime_statistics),
+                                node: build_upstream,
+                                column: &build_qualifier,
+                            },
+                            build_input_charge: build_clone_reservation,
+                            driver_input_charge: driver_clone_reservation,
+                        },
+                        &ctx.kernel_pool,
+                    )?;
+                    let crate::pipeline::combine::CombineKernelOutput {
+                        records: output_records,
+                        output_eval_failures,
+                    } = kernel_out;
+                    // Route each deferred output-stage eval failure through
+                    // the `combine_output_row` path while the pre-fold
+                    // snapshot is still installed (the rewind reads it).
+                    for f in output_eval_failures {
+                        dispatch_combine_output_error(
+                            ctx,
+                            node_idx,
+                            &f.probe_record,
+                            f.row,
+                            f.matched_build.as_ref(),
+                            name,
+                            f.error,
+                            f.failed_at,
+                        )?;
+                    }
+                    let probe_records_out = output_records.len() as u64;
+                    ctx.collector
+                        .record(probe_timer.finish(probe_records_in, probe_records_out));
+                    finalize_node_rooted_windows(ctx, current_dag, node_idx, &output_records)?;
+                    tee_emit_to_region_input_buffers(ctx, current_dag, node_idx, &output_records)?;
+                    admit_node_buffer(
+                        ctx,
+                        current_dag,
+                        name,
+                        node_idx,
+                        output_records,
+                        combined_puncts,
+                        node_buffer_spill_allowed(current_dag, node_idx),
+                    )?;
+                    // Combine arm clean-exit: drop the per-fold cursor
+                    // snapshot. Mirrors the inline arm's post-emit
+                    // clear so non-inline strategies do not leak
+                    // stale snapshot entries across runs.
+                    ctx.combine_input_snapshots.remove(&node_idx);
+                    Ok(probe_records_out)
+                })();
+                ctx.memory_budget.unregister_consumer(grace_consumer_id);
+                return result;
+            }
+            Dispatch::SortMerge => {
+                // Single ConsumerHandle shared between the
+                // SortMergeConsumer wrapper (Priority policy
+                // priority 25) and the SortMergeExec kernel that
+                // mirrors Phase A `SortBuffer.bytes_used` + Phase B
+                // matching-run accumulator size into the handle's
+                // counter at every push / spill transition.
+                let sm_consumer_handle = crate::pipeline::memory::ConsumerHandle::new();
+                let sm_consumer_id = ctx.memory_budget.register_node_consumer(
+                    Arc::new(crate::pipeline::sort_merge_join::SortMergeConsumer::new(
+                        sm_consumer_handle.clone(),
+                    )),
+                    sm_consumer_handle.clone(),
+                    ConsumerLabel {
+                        node: name.to_string(),
+                        surface: MemorySurface::JoinState,
+                    },
+                )?;
+                // Every exit past this registration must unregister the
+                // consumer, so the kernel-install-through-admit body runs
+                // inside a closure whose Result is captured: the clean return
+                // and every `?` early-return funnel through the single
+                // `unregister_consumer` call below, so a finished sort-merge
+                // branch never lingers in the arbitrator's registry.
+                let result = (|| -> Result<u64, PipelineError> {
+                    // SortMerge is selected by the planner only
+                    // for pure-range predicates whose inputs
+                    // already arrive sorted on the range key
+                    // prefix. The kernel's `presorted: true`
+                    // path skips Phase A external sort and walks
+                    // the inputs in place via the two-cursor
+                    // merge.
+                    // Same per-source cursor advance the IEJoin /
+                    // Grace arms perform; Source→Combine direct paths
+                    // on either side need the explicit walk because
+                    // the build / driver bufs flow directly out of
+                    // `node_buffers` with no operator in between to
+                    // advance.
+                    for (rec, rn) in &driver_buf {
+                        advance_cursor(ctx, &source_name_arc_of(rec), *rn);
+                    }
+                    for (rec, rn) in &build_buf {
+                        advance_cursor(ctx, &source_name_arc_of(rec), *rn);
+                    }
+                    let build_records_in = build_buf.len() as u64;
+                    let build_timer =
+                        stage_metrics::StageTimer::new(stage_metrics::StageName::CombineBuild {
+                            name: name.clone(),
+                        });
+                    let build_records_out = build_buf.len() as u64;
+                    ctx.collector
+                        .record(build_timer.finish(build_records_in, build_records_out));
+                    let probe_records_in = driver_buf.len() as u64;
+                    let probe_timer =
+                        stage_metrics::StageTimer::new(stage_metrics::StageName::CombineProbe {
+                            name: name.clone(),
+                        });
+                    let body_typed = body_typed_on_node.as_ref();
+                    let combine_output_schema_arc = combine_output_schema.clone();
+                    // Resolve the spill compression mode against the combine's output
+                    // schema width and the run's batch size, so Phase A spill runs
+                    // match what `--explain` projects. `auto` skips LZ4 on narrow
+                    // combines where the per-frame fixed cost outweighs the savings.
+                    let sm_column_count = combine_output_schema_arc
+                        .as_ref()
+                        .map(|s| s.column_count())
+                        .unwrap_or(0);
+                    let sm_spill_compress = ctx
+                        .spill_compress
+                        .resolve_for_schema(sm_column_count, ctx.batch_size as u64);
+                    let sm_ctx = ctx.merged_eval_ctx();
+                    // CPU-bound sort-merge join kernel: two-cursor merge
+                    // over pre-sorted inputs. It runs on the walk, so its budget
+                    // checks and spills run here; only its range-key extraction
+                    // and comparator sorts go to the run's kernel pool. The
+                    // two-cursor merge emits in a deterministic order.
+                    let kernel_out = execute_combine_sort_merge(
+                        SortMergeExec {
                             allocation_resources: &ctx.allocation_resources,
                             name,
                             build_qualifier: &build_qualifier,
@@ -768,705 +1073,403 @@ where
                             match_mode: *match_mode,
                             on_miss: *on_miss,
                             max_output_rows,
+                            presorted: true,
                             propagate_ck,
-                            ctx: &iejoin_ctx,
+                            ctx: &sm_ctx,
                             budget: &ctx.memory_budget,
-                            consumer: &ie_consumer_handle,
                             spill_dir: ctx.spill_root_path.as_ref(),
-                            spill_compress: ie_spill_compress,
+                            spill_compress: sm_spill_compress,
+                            consumer_handle: sm_consumer_handle,
                             strategy: ctx.strategy,
                             driver_input_charge: driver_clone_reservation,
                             build_input_charge: build_clone_reservation,
                         },
                         &ctx.kernel_pool,
                     )?;
-                    let prior = crate::executor::batch_handoff::StreamingReservation::retain(
-                        ie_consumer_handle.clone(),
-                        sorted_output_retained_bytes(&kernel.sorted, &ctx.allocation_resources)
-                            as u64,
-                    );
-                    OwnedKernelOutput { kernel, prior }
-                };
-                // Route each deferred output-stage eval failure through the same
-                // `combine_output_row` path the inline arm uses. This MUST run
-                // before the snapshot is dropped below —
-                // `dispatch_combine_output_error` reads the installed pre-fold
-                // snapshot to rewind each contributing source's rollback cursor.
-                dispatch_combine_output_errors(
-                    ctx,
-                    node_idx,
-                    name,
-                    kernel.kernel.output_eval_failures,
-                )?;
-                // Drain the bounded, payload-sorted output handle incrementally.
-                // When a downstream streaming Output certified this combine as
-                // its producer, the drain streams straight through the
-                // back-pressure sink so the output axis stays bounded end-to-end;
-                // otherwise it folds into a spillable node-buffer a blocking
-                // downstream drains. Both pure-range and equi+range combines
-                // return the same block-band handle, so the output axis is
-                // bounded either way.
-                match drain_block_band_output(
-                    ctx,
-                    current_dag,
-                    node_idx,
-                    name,
-                    OwnedSortedRows {
-                        sorted: kernel.kernel.sorted,
-                        prior: Some(kernel.prior),
-                    },
-                    kernel.kernel.row_count,
-                    combined_puncts,
-                )? {
-                    BlockBandDrain::Streamed(count) => {
-                        // The rows already streamed to the writer thread, so
-                        // there is no node-buffer to admit. Record the probe
-                        // timer, drop the per-fold snapshot as every clean exit
-                        // does, and return before the shared `node_buffers.insert`
-                        // tail.
-                        ctx.collector
-                            .record(probe_timer.finish(probe_records_in, count));
-                        ctx.combine_input_snapshots.remove(&node_idx);
-                        return Ok(());
-                    }
-                    BlockBandDrain::Buffered(probe_records_out) => {
-                        ctx.collector
-                            .record(probe_timer.finish(probe_records_in, probe_records_out));
-                    }
-                }
-                // Combine arm clean-exit: drop the per-fold cursor
-                // snapshot. Every emitted record has cleared into
-                // `node_buffers` without rewind, so the snapshot is
-                // no longer needed. Mirrors the inline arm's
-                // post-emit clear.
-                ctx.combine_input_snapshots.remove(&node_idx);
-                Ok(())
-            })();
-            // The pre-output working set is freed once the kernel returns;
-            // zero the handle before unregister so a policy poll in the
-            // teardown window never reads a stale footprint for a consumer
-            // that no longer holds any bytes.
-            ie_consumer_handle.set_bytes(0);
-            ctx.memory_budget.unregister_consumer(ie_consumer_id);
-            return result;
-        }
-        Dispatch::Grace(partition_bits) => {
-            // Single ConsumerHandle shared between the
-            // GraceHashConsumer wrapper (Priority policy
-            // priority 10) and the GraceHashExecutor that
-            // mirrors its in-memory partition `bytes_estimated`
-            // sum into the handle's counter on every admit /
-            // spill_partition transition. The kernel registers its
-            // partition table as walk-owned state under the same id.
-            let (grace_consumer_id, grace_consumer_handle) =
-                crate::pipeline::grace_hash::register_grace_consumer(&ctx.memory_budget, name)?;
-            // Every exit past this registration must unregister the
-            // consumer, so the kernel-install-through-admit body runs
-            // inside a closure whose Result is captured: the clean return
-            // and every `?` early-return funnel through the single
-            // `unregister_consumer` call below, so a finished grace-hash
-            // branch never lingers in the arbitrator's registry.
-            let result = (|| -> Result<(), PipelineError> {
-                // Same per-source cursor advance the IEJoin arm
-                // performs; Source→Combine direct paths on either
-                // side need the explicit walk because the build /
-                // driver bufs flow directly out of `node_buffers`
-                // with no operator in between to advance.
-                for (rec, rn) in &driver_buf {
-                    advance_cursor(ctx, &source_name_arc_of(rec), *rn);
-                }
-                for (rec, rn) in &build_buf {
-                    advance_cursor(ctx, &source_name_arc_of(rec), *rn);
-                }
-                let build_records_in = build_buf.len() as u64;
-                let build_timer =
-                    stage_metrics::StageTimer::new(stage_metrics::StageName::CombineBuild {
-                        name: name.clone(),
-                    });
-                let build_records_out = build_buf.len() as u64;
-                ctx.collector
-                    .record(build_timer.finish(build_records_in, build_records_out));
-                let probe_records_in = driver_buf.len() as u64;
-                let probe_timer =
-                    stage_metrics::StageTimer::new(stage_metrics::StageName::CombineProbe {
-                        name: name.clone(),
-                    });
-                let body_typed = body_typed_on_node.as_ref();
-                let combine_output_schema_arc = combine_output_schema.clone();
-                // Resolve the spill compression mode against the combine's output
-                // schema width and the run's batch size, so the grace-hash
-                // partition spill files match what `--explain` projects. `auto`
-                // skips LZ4 on narrow combines where the per-frame fixed cost
-                // outweighs the savings.
-                let grace_column_count = combine_output_schema_arc
-                    .as_ref()
-                    .map(|s| s.column_count())
-                    .unwrap_or(0);
-                let grace_spill_compress = ctx
-                    .spill_compress
-                    .resolve_for_schema(grace_column_count, ctx.batch_size as u64);
-                let grace_ctx = ctx.merged_eval_ctx();
-                // CPU-bound grace-hash join kernel: partition build +
-                // probe + spill I/O. It runs on the walk, so its budget
-                // checks and spills run here; only its build-key extraction
-                // goes to the run's kernel pool. Emitted-row order is fixed
-                // by the kernel's deterministic partition-then-probe walk.
-                let kernel_out = execute_combine_grace_hash(
-                    GraceHashExec {
-                        name,
-                        build_qualifier: &build_qualifier,
-                        driver_records: driver_buf,
-                        build_records: build_buf,
-                        decomposed,
-                        body_program: body_typed,
-                        resolver_mapping: &resolver_mapping,
-                        output_schema: combine_output_schema_arc.as_ref(),
-                        match_mode: *match_mode,
-                        on_miss: *on_miss,
-                        max_output_rows,
-                        partition_bits,
-                        propagate_ck,
-                        ctx: &grace_ctx,
-                        budget: &ctx.memory_budget,
-                        spill_dir: ctx.spill_root_path.as_ref(),
-                        spill_compress: grace_spill_compress,
-                        consumer_handle: grace_consumer_handle,
-                        consumer_id: grace_consumer_id,
-                        strategy: ctx.strategy,
-                        stats_sink: crate::pipeline::grace_hash::GraceStatsSink {
-                            catalog: std::sync::Arc::clone(&ctx.runtime_statistics),
-                            node: build_upstream,
-                            column: &build_qualifier,
-                        },
-                        build_input_charge: build_clone_reservation,
-                        driver_input_charge: driver_clone_reservation,
-                    },
-                    &ctx.kernel_pool,
-                )?;
-                let crate::pipeline::combine::CombineKernelOutput {
-                    records: output_records,
-                    output_eval_failures,
-                } = kernel_out;
-                // Route each deferred output-stage eval failure through
-                // the `combine_output_row` path while the pre-fold
-                // snapshot is still installed (the rewind reads it).
-                for f in output_eval_failures {
-                    dispatch_combine_output_error(
-                        ctx,
-                        node_idx,
-                        &f.probe_record,
-                        f.row,
-                        f.matched_build.as_ref(),
-                        name,
-                        f.error,
-                        f.failed_at,
-                    )?;
-                }
-                let probe_records_out = output_records.len() as u64;
-                ctx.collector
-                    .record(probe_timer.finish(probe_records_in, probe_records_out));
-                finalize_node_rooted_windows(ctx, current_dag, node_idx, &output_records)?;
-                tee_emit_to_region_input_buffers(ctx, current_dag, node_idx, &output_records)?;
-                admit_node_buffer(
-                    ctx,
-                    current_dag,
-                    name,
-                    node_idx,
-                    output_records,
-                    combined_puncts,
-                    node_buffer_spill_allowed(current_dag, node_idx),
-                )?;
-                // Combine arm clean-exit: drop the per-fold cursor
-                // snapshot. Mirrors the inline arm's post-emit
-                // clear so non-inline strategies do not leak
-                // stale snapshot entries across runs.
-                ctx.combine_input_snapshots.remove(&node_idx);
-                Ok(())
-            })();
-            ctx.memory_budget.unregister_consumer(grace_consumer_id);
-            return result;
-        }
-        Dispatch::SortMerge => {
-            // Single ConsumerHandle shared between the
-            // SortMergeConsumer wrapper (Priority policy
-            // priority 25) and the SortMergeExec kernel that
-            // mirrors Phase A `SortBuffer.bytes_used` + Phase B
-            // matching-run accumulator size into the handle's
-            // counter at every push / spill transition.
-            let sm_consumer_handle = crate::pipeline::memory::ConsumerHandle::new();
-            let sm_consumer_id = ctx.memory_budget.register_node_consumer(
-                Arc::new(crate::pipeline::sort_merge_join::SortMergeConsumer::new(
-                    sm_consumer_handle.clone(),
-                )),
-                sm_consumer_handle.clone(),
-                ConsumerLabel {
-                    node: name.to_string(),
-                    surface: MemorySurface::JoinState,
-                },
-            )?;
-            // Every exit past this registration must unregister the
-            // consumer, so the kernel-install-through-admit body runs
-            // inside a closure whose Result is captured: the clean return
-            // and every `?` early-return funnel through the single
-            // `unregister_consumer` call below, so a finished sort-merge
-            // branch never lingers in the arbitrator's registry.
-            let result = (|| -> Result<(), PipelineError> {
-                // SortMerge is selected by the planner only
-                // for pure-range predicates whose inputs
-                // already arrive sorted on the range key
-                // prefix. The kernel's `presorted: true`
-                // path skips Phase A external sort and walks
-                // the inputs in place via the two-cursor
-                // merge.
-                // Same per-source cursor advance the IEJoin /
-                // Grace arms perform; Source→Combine direct paths
-                // on either side need the explicit walk because
-                // the build / driver bufs flow directly out of
-                // `node_buffers` with no operator in between to
-                // advance.
-                for (rec, rn) in &driver_buf {
-                    advance_cursor(ctx, &source_name_arc_of(rec), *rn);
-                }
-                for (rec, rn) in &build_buf {
-                    advance_cursor(ctx, &source_name_arc_of(rec), *rn);
-                }
-                let build_records_in = build_buf.len() as u64;
-                let build_timer =
-                    stage_metrics::StageTimer::new(stage_metrics::StageName::CombineBuild {
-                        name: name.clone(),
-                    });
-                let build_records_out = build_buf.len() as u64;
-                ctx.collector
-                    .record(build_timer.finish(build_records_in, build_records_out));
-                let probe_records_in = driver_buf.len() as u64;
-                let probe_timer =
-                    stage_metrics::StageTimer::new(stage_metrics::StageName::CombineProbe {
-                        name: name.clone(),
-                    });
-                let body_typed = body_typed_on_node.as_ref();
-                let combine_output_schema_arc = combine_output_schema.clone();
-                // Resolve the spill compression mode against the combine's output
-                // schema width and the run's batch size, so Phase A spill runs
-                // match what `--explain` projects. `auto` skips LZ4 on narrow
-                // combines where the per-frame fixed cost outweighs the savings.
-                let sm_column_count = combine_output_schema_arc
-                    .as_ref()
-                    .map(|s| s.column_count())
-                    .unwrap_or(0);
-                let sm_spill_compress = ctx
-                    .spill_compress
-                    .resolve_for_schema(sm_column_count, ctx.batch_size as u64);
-                let sm_ctx = ctx.merged_eval_ctx();
-                // CPU-bound sort-merge join kernel: two-cursor merge
-                // over pre-sorted inputs. It runs on the walk, so its budget
-                // checks and spills run here; only its range-key extraction
-                // and comparator sorts go to the run's kernel pool. The
-                // two-cursor merge emits in a deterministic order.
-                let kernel_out = execute_combine_sort_merge(
-                    SortMergeExec {
-                        allocation_resources: &ctx.allocation_resources,
-                        name,
-                        build_qualifier: &build_qualifier,
-                        driver_records: driver_buf,
-                        build_records: build_buf,
-                        decomposed,
-                        body_program: body_typed,
-                        resolver_mapping: &resolver_mapping,
-                        output_schema: combine_output_schema_arc.as_ref(),
-                        match_mode: *match_mode,
-                        on_miss: *on_miss,
-                        max_output_rows,
-                        presorted: true,
-                        propagate_ck,
-                        ctx: &sm_ctx,
-                        budget: &ctx.memory_budget,
-                        spill_dir: ctx.spill_root_path.as_ref(),
-                        spill_compress: sm_spill_compress,
-                        consumer_handle: sm_consumer_handle,
-                        strategy: ctx.strategy,
-                        driver_input_charge: driver_clone_reservation,
-                        build_input_charge: build_clone_reservation,
-                    },
-                    &ctx.kernel_pool,
-                )?;
-                let crate::pipeline::sort_merge_join::SortMergeOutput {
-                    sorted,
-                    row_count,
-                    output_eval_failures,
-                } = kernel_out;
-                // Route each deferred output-stage eval failure through the same
-                // `combine_output_row` path the inline arm uses, before the
-                // pre-fold snapshot is dropped (the rewind reads it).
-                dispatch_combine_output_errors(ctx, node_idx, name, output_eval_failures)?;
-                // Drain the bounded, payload-sorted output handle through the
-                // same seam the block-band IEJoin uses, so the canonical
-                // (driver order, driver_idx, build_idx) order is realized and the
-                // output axis stays bounded: streamed straight to a downstream
-                // streaming Output, spilled runs adopted whole into a
-                // merge-on-drain node buffer, or admitted resident.
-                match drain_block_band_output(
-                    ctx,
-                    current_dag,
-                    node_idx,
-                    name,
-                    OwnedSortedRows {
+                    let crate::pipeline::sort_merge_join::SortMergeOutput {
                         sorted,
-                        prior: None,
-                    },
-                    row_count,
-                    combined_puncts,
-                )? {
-                    BlockBandDrain::Streamed(count) => {
-                        ctx.collector
-                            .record(probe_timer.finish(probe_records_in, count));
-                        ctx.combine_input_snapshots.remove(&node_idx);
-                        return Ok(());
-                    }
-                    BlockBandDrain::Buffered(probe_records_out) => {
-                        ctx.collector
-                            .record(probe_timer.finish(probe_records_in, probe_records_out));
-                    }
-                }
-                // Combine arm clean-exit: drop the per-fold cursor snapshot.
-                // Mirrors the inline arm's post-emit clear.
-                ctx.combine_input_snapshots.remove(&node_idx);
-                Ok(())
-            })();
-            ctx.memory_budget.unregister_consumer(sm_consumer_id);
-            return result;
-        }
-        Dispatch::Inline => {}
-    }
-
-    // Single ConsumerHandle shared between the
-    // CombineHashConsumer wrapper (Priority policy
-    // priority 30) and the post-build mirroring step below
-    // that sets the handle's counter to the freshly-built
-    // CombineHashTable's `memory_bytes()`. The wrapper's
-    // ConsumerId is unregistered at arm exit so the
-    // arbitrator's registry tracks live tables only.
-    let inline_consumer_handle = crate::pipeline::memory::ConsumerHandle::new();
-    let inline_consumer_id = ctx.memory_budget.register_node_consumer(
-        Arc::new(crate::pipeline::combine::CombineHashConsumer::new(
-            inline_consumer_handle.clone(),
-        )),
-        inline_consumer_handle.clone(),
-        ConsumerLabel {
-            node: name.to_string(),
-            surface: MemorySurface::JoinBuildSide,
-        },
-    )?;
-    // Every exit past this registration must unregister the
-    // consumer, so the hash-build-through-admit body runs inside a
-    // closure whose Result is captured: the clean return, the
-    // streaming-handoff early return, and every `?` early-return
-    // funnel through the single `unregister_consumer` call below, so
-    // a finished inline hash-combine never lingers in the arbitrator's
-    // registry.
-    let result = (|| -> Result<(), PipelineError> {
-        // Hash-build phase — drain the build buffer into the
-        // pipeline-scoped MemoryArbitrator-governed
-        // CombineHashTable. The stage timer covers the full
-        // build walk; on a budget abort the timer is dropped
-        // without recording (matches the `StageTimer` "no
-        // report on error" contract documented at its
-        // definition). Arc-clone the pipeline-scoped handle
-        // so subsequent `&mut ctx` borrows for cursor advance
-        // are not blocked by an immutable borrow of `ctx`.
-        let budget = ctx.memory_budget.clone();
-        // Per-source cursor advance for both build and driver.
-        // Source→Combine direct paths bypass the Transform /
-        // Aggregate advance points so the cursor never moved off
-        // zero for those records; this is the operator-entry
-        // advance that catches the gap. The inline arm's driver
-        // loop below does not advance per-row inline, so this is
-        // the single advance point for driver and build alike.
-        for (rec, rn) in &driver_buf {
-            advance_cursor(ctx, &source_name_arc_of(rec), *rn);
-        }
-        for (rec, rn) in &build_buf {
-            advance_cursor(ctx, &source_name_arc_of(rec), *rn);
-        }
-        // Keep the authoritative build-side identity aligned with the hash
-        // table's stable insertion indices. The table owns only records, but
-        // output-row failures must attribute both contributors by their exact
-        // SourceRowId rather than borrowing the driver's identity.
-        let (build_records, build_row_ids): (
-            Vec<Record>,
-            Vec<crate::executor::stream_event::SourceRowId>,
-        ) = build_buf.into_iter().unzip();
-        let build_records_in = build_records.len() as u64;
-        let estimated_rows = Some(build_records.len());
-        let hash_table_ctx = ctx.merged_eval_ctx();
-        let build_timer = stage_metrics::StageTimer::new(stage_metrics::StageName::CombineBuild {
-            name: name.clone(),
-        });
-        let inline_requester =
-            crate::pipeline::memory::ledger::Requester::for_consumer(inline_consumer_id);
-        // The build rows stay charged under the build input's reservation
-        // until the finished table takes them over below, so that charge is
-        // what the table's checks count as already charged.
-        let build_input_charge = build_clone_reservation.as_ref().map_or(
-            0,
-            crate::executor::node_buffer::TransientNodeBufferReservation::bytes,
-        );
-        let hash_table = CombineHashTable::build_from_reserved(
-            build_records,
-            &build_extractor,
-            &hash_table_ctx,
-            &budget,
-            name,
-            inline_requester,
-            estimated_rows,
-            build_input_charge,
-        )
-        .map_err(|e| e.into_build_error(name))?;
-        let build_identity_bytes = build_row_ids.capacity().saturating_mul(std::mem::size_of::<
-            crate::executor::stream_event::SourceRowId,
-        >());
-        let inline_bytes = hash_table
-            .memory_bytes()
-            .saturating_add(build_identity_bytes) as u64;
-        // The finished table is not charged yet: the backstop makes room for
-        // what it adds beyond the build input's charge (spilling other state
-        // on the walk), or refuses naming the reading that tripped. The
-        // hand-over below then moves the input's charge to the table in one
-        // ledger step, so the ledger holds what this check found fits and
-        // each build row's slot is charged once. A row's text its Source
-        // read stays charged under the Source as well as in the table's
-        // figure (#1394).
-        budget
-            .check_hard_limit(
-                name,
-                clinker_plan::runtime_error::MemorySurface::JoinBuildSide,
-                inline_requester,
-                inline_bytes.saturating_sub(build_input_charge),
-            )
-            .map_err(|report| PipelineError::MemoryBudgetExceeded { report })?;
-        let build_records_out = hash_table.len() as u64;
-        // The table's footprint is charged to the inline consumer for the
-        // probe loop, which only reads the table; arm exit below
-        // unregisters the consumer.
-        match build_clone_reservation {
-            Some(reservation) => reservation.hand_over_to(&inline_consumer_handle, inline_bytes),
-            None => inline_consumer_handle.set_bytes(inline_bytes),
-        }
-        ctx.collector
-            .record(build_timer.finish(build_records_in, build_records_out));
-
-        // Body typed program (only used when the body is not empty —
-        // `match: collect` and body-less synthetic N-ary steps leave it
-        // `None`). Read off the node; shared with the streaming-probe thread
-        // via the kernel.
-        let body_program = body_typed_on_node.clone();
-
-        // The probe matching kernel — owns the materialized hash table and
-        // every per-combine artifact the probe reads, and holds no
-        // `&mut ExecutorContext`. The materialized loop below and the
-        // streaming-probe thread both drive it, so the two paths return a
-        // byte-identical result set.
-        let kernel = CombineProbeKernel {
-            name,
-            hash_table: &hash_table,
-            build_row_ids: &build_row_ids,
-            resolver_mapping: &resolver_mapping,
-            probe_extractor: &probe_extractor,
-            decomposed,
-            body_program,
-            combine_output_schema: combine_output_schema.clone(),
-            build_qualifier: &build_qualifier,
-            match_mode: *match_mode,
-            on_miss: *on_miss,
-            max_output_rows,
-            propagate_ck,
-            fail_fast: ctx.strategy == ErrorStrategy::FailFast,
-        };
-
-        // Per-driver probe loop. Stage timer covers the full per-driver
-        // iteration; on early-return via the 10K-cadence E310 abort or a
-        // residual/body eval error, the timer is dropped without recording.
-        let mut probe_records_in = driver_buf.len() as u64;
-        let probe_timer = stage_metrics::StageTimer::new(stage_metrics::StageName::CombineProbe {
-            name: name.clone(),
-        });
-        let output_records: Vec<(Record, crate::executor::stream_event::SourceRowId)> =
-            if let Some(driver_producer) = streaming_probe_driver {
-                // Streaming-probe path: the build side is materialized into the
-                // hash table above; now spawn the probe consumer on its own thread,
-                // redispatch the driver producer to stream into the bounded channel,
-                // and collect the probe output. The kernel + `&budget` move into the
-                // thread; counter/cursor/DLQ effects replay onto `ctx` after the
-                // join inside the helper.
-                let streamed = run_streaming_combine_probe(
-                    ctx,
-                    current_dag,
-                    node_idx,
-                    driver_producer,
-                    name,
-                    &kernel,
-                    &budget,
-                    &inline_consumer_handle,
-                )?;
-                // The driver streamed its records over the channel, so the input
-                // count comes from the probe thread rather than a pre-drained Vec.
-                probe_records_in = streamed.input_count;
-                // The driver's punctuations arrived over the channel during the
-                // probe and were collected by the probe thread. Reconcile them now
-                // with the retained build-side punctuations — same fold as the
-                // materialized path, so a document spanning both inputs collapses
-                // to one open + one close and a side-local document forwards its
-                // close.
-                combined_puncts = crate::executor::stream_event::reconcile_document_boundaries(
-                    streamed
-                        .driver_puncts
-                        .into_iter()
-                        .chain(std::mem::take(&mut build_puncts_retained)),
-                );
-                streamed.output_records
-            } else {
-                let mut output_records = Vec::with_capacity(driver_buf.len());
-                let mut emitted_since_check: usize = 0;
-                let mut probe_counters = ProbeCounters::default();
-                // Reused across every probe iteration to avoid an allocation per
-                // driver row. `KeyExtractor::extract_into` pushes onto the end; the
-                // kernel clears it before each call.
-                let mut probe_keys_buf: Vec<Value> = Vec::with_capacity(probe_extractor.len());
-                // One driver's failures, drained after each probe.
-                let mut probe_failures: Vec<ProbeFailure> = Vec::new();
-
-                for (probe_record, rn) in driver_buf {
-                    let source_file_arc = source_file_arc_of(&probe_record);
-                    let source_name_arc = source_name_arc_of(&probe_record);
-                    let before = output_records.len();
-                    let eval_ctx = ctx.eval_ctx_for_record(
-                        &source_file_arc,
-                        &source_name_arc,
-                        rn,
-                        probe_record.doc_ctx(),
-                    );
-                    kernel.probe_row(
-                        &eval_ctx,
-                        &probe_record,
-                        rn,
-                        &mut probe_keys_buf,
-                        ProbeSink {
-                            rows: &mut output_records,
-                            failures: &mut probe_failures,
-                            counters: &mut probe_counters,
+                        row_count,
+                        output_eval_failures,
+                    } = kernel_out;
+                    // Route each deferred output-stage eval failure through the same
+                    // `combine_output_row` path the inline arm uses, before the
+                    // pre-fold snapshot is dropped (the rewind reads it).
+                    dispatch_combine_output_errors(ctx, node_idx, name, output_eval_failures)?;
+                    // Drain the bounded, payload-sorted output handle through the
+                    // same seam the block-band IEJoin uses, so the canonical
+                    // (driver order, driver_idx, build_idx) order is realized and the
+                    // output axis stays bounded: streamed straight to a downstream
+                    // streaming Output, spilled runs adopted whole into a
+                    // merge-on-drain node buffer, or admitted resident.
+                    match drain_block_band_output(
+                        ctx,
+                        current_dag,
+                        node_idx,
+                        name,
+                        OwnedSortedRows {
+                            sorted,
+                            prior: None,
                         },
-                    )?;
-                    // Each failing match is its own failure; the driver's
-                    // successful matches keep their output rows.
-                    for f in probe_failures.drain(..) {
-                        dispatch_combine_output_error(
-                            ctx,
-                            node_idx,
-                            &f.probe_record,
-                            f.rn,
-                            f.matched_build.as_ref(),
-                            name,
-                            f.error,
-                            f.failed_at,
-                        )?;
+                        row_count,
+                        combined_puncts,
+                    )? {
+                        BlockBandDrain::Streamed(count) => {
+                            ctx.collector
+                                .record(probe_timer.finish(probe_records_in, count));
+                            ctx.combine_input_snapshots.remove(&node_idx);
+                            Ok(count)
+                        }
+                        BlockBandDrain::Buffered(probe_records_out) => {
+                            ctx.collector
+                                .record(probe_timer.finish(probe_records_in, probe_records_out));
+                            ctx.combine_input_snapshots.remove(&node_idx);
+                            Ok(probe_records_out)
+                        }
                     }
-                    emitted_since_check += output_records.len() - before;
+                })();
+                ctx.memory_budget.unregister_consumer(sm_consumer_id);
+                return result;
+            }
+            Dispatch::Inline => {}
+        }
 
-                    // The opt-in `max_output_rows` cap (E325) is enforced per-row
-                    // inside `kernel.probe_row` (before each push), so it needs no
-                    // check here — this loop only bounds memory.
-
-                    // Budget check every 10K emitted records to bound memory under
-                    // fan-out. The build phase checks every 10K inserts inside
-                    // `CombineHashTable::build`; this covers the symmetric
-                    // probe-side risk where a small build × large driver fan-out
-                    // can blow the limit even though the table itself is bounded.
-                    // Checked after the fact: the walk reclaims other state
-                    // before it refuses.
-                    if emitted_since_check >= 10_000 {
-                        budget
-                            .check_hard_limit(
-                                name,
-                                clinker_plan::runtime_error::MemorySurface::JoinState,
-                                inline_requester,
-                                0,
-                            )
-                            .map_err(|report| PipelineError::MemoryBudgetExceeded { report })?;
-                    }
-                    if emitted_since_check >= 10_000 {
-                        emitted_since_check = 0;
-                    }
+        // Single ConsumerHandle shared between the
+        // CombineHashConsumer wrapper (Priority policy
+        // priority 30) and the post-build mirroring step below
+        // that sets the handle's counter to the freshly-built
+        // CombineHashTable's `memory_bytes()`. The wrapper's
+        // ConsumerId is unregistered at arm exit so the
+        // arbitrator's registry tracks live tables only.
+        let inline_consumer_handle = crate::pipeline::memory::ConsumerHandle::new();
+        let inline_consumer_id = ctx.memory_budget.register_node_consumer(
+            Arc::new(crate::pipeline::combine::CombineHashConsumer::new(
+                inline_consumer_handle.clone(),
+            )),
+            inline_consumer_handle.clone(),
+            ConsumerLabel {
+                node: name.to_string(),
+                surface: MemorySurface::JoinBuildSide,
+            },
+        )?;
+        // Every exit past this registration must unregister the
+        // consumer, so the hash-build-through-admit body runs inside a
+        // closure whose Result is captured: the clean return, the
+        // streaming-handoff early return, and every `?` early-return
+        // funnel through the single `unregister_consumer` call below, so
+        // a finished inline hash-combine never lingers in the arbitrator's
+        // registry.
+        let result = (|| -> Result<u64, PipelineError> {
+            // Hash-build phase — drain the build buffer into the
+            // pipeline-scoped MemoryArbitrator-governed
+            // CombineHashTable. The stage timer covers the full
+            // build walk; on a budget abort the timer is dropped
+            // without recording (matches the `StageTimer` "no
+            // report on error" contract documented at its
+            // definition). Arc-clone the pipeline-scoped handle
+            // so subsequent `&mut ctx` borrows for cursor advance
+            // are not blocked by an immutable borrow of `ctx`.
+            let budget = ctx.memory_budget.clone();
+            // Per-source cursor advance for both build and driver.
+            // Source→Combine direct paths bypass the Transform /
+            // Aggregate advance points so the cursor never moved off
+            // zero for those records; this is the operator-entry
+            // advance that catches the gap. The inline arm's driver
+            // loop below does not advance per-row inline, so this is
+            // the single advance point for driver and build alike.
+            for (rec, rn) in &driver_buf {
+                advance_cursor(ctx, &source_name_arc_of(rec), *rn);
+            }
+            for (rec, rn) in &build_buf {
+                advance_cursor(ctx, &source_name_arc_of(rec), *rn);
+            }
+            // Keep the authoritative build-side identity aligned with the hash
+            // table's stable insertion indices. The table owns only records, but
+            // output-row failures must attribute both contributors by their exact
+            // SourceRowId rather than borrowing the driver's identity.
+            let (build_records, build_row_ids): (
+                Vec<Record>,
+                Vec<crate::executor::stream_event::SourceRowId>,
+            ) = build_buf.into_iter().unzip();
+            let build_records_in = build_records.len() as u64;
+            let estimated_rows = Some(build_records.len());
+            let hash_table_ctx = ctx.merged_eval_ctx();
+            let build_timer =
+                stage_metrics::StageTimer::new(stage_metrics::StageName::CombineBuild {
+                    name: name.clone(),
+                });
+            let inline_requester =
+                crate::pipeline::memory::ledger::Requester::for_consumer(inline_consumer_id);
+            // The build rows stay charged under the build input's reservation
+            // until the finished table takes them over below, so that charge is
+            // what the table's checks count as already charged.
+            let build_input_charge = build_clone_reservation.as_ref().map_or(
+                0,
+                crate::executor::node_buffer::TransientNodeBufferReservation::bytes,
+            );
+            let hash_table = CombineHashTable::build_from_reserved(
+                build_records,
+                &build_extractor,
+                &hash_table_ctx,
+                &budget,
+                name,
+                inline_requester,
+                estimated_rows,
+                build_input_charge,
+            )
+            .map_err(|e| e.into_build_error(name))?;
+            let build_identity_bytes =
+                build_row_ids.capacity().saturating_mul(std::mem::size_of::<
+                    crate::executor::stream_event::SourceRowId,
+                >());
+            let inline_bytes = hash_table
+                .memory_bytes()
+                .saturating_add(build_identity_bytes) as u64;
+            // The finished table is not charged yet: the backstop makes room for
+            // what it adds beyond the build input's charge (spilling other state
+            // on the walk), or refuses naming the reading that tripped. The
+            // hand-over below then moves the input's charge to the table in one
+            // ledger step, so the ledger holds what this check found fits and
+            // each build row's slot is charged once. A row's text its Source
+            // read stays charged under the Source as well as in the table's
+            // figure (#1394).
+            budget
+                .check_hard_limit(
+                    name,
+                    clinker_plan::runtime_error::MemorySurface::JoinBuildSide,
+                    inline_requester,
+                    inline_bytes.saturating_sub(build_input_charge),
+                )
+                .map_err(|report| PipelineError::MemoryBudgetExceeded { report })?;
+            let build_records_out = hash_table.len() as u64;
+            // The table's footprint is charged to the inline consumer for the
+            // probe loop, which only reads the table; arm exit below
+            // unregisters the consumer.
+            match build_clone_reservation {
+                Some(reservation) => {
+                    reservation.hand_over_to(&inline_consumer_handle, inline_bytes)
                 }
-                // Every driver row was probed and dropped, and the input
-                // vector is freed: the input's charge stands for nothing from
-                // here, through the output's hand-off or admission.
-                drop(driver_clone_reservation);
+                None => inline_consumer_handle.set_bytes(inline_bytes),
+            }
+            ctx.collector
+                .record(build_timer.finish(build_records_in, build_records_out));
 
-                // Fold the probe kernel's `distinct` / `filtered` skip counts into
-                // the run counters — applied after the loop, the same place the
-                // per-row `ctx.counters.*` increments used to live.
-                ctx.counters.filtered_count += probe_counters.filtered;
-                ctx.counters.distinct_count += probe_counters.distinct;
-                output_records
+            // Body typed program (only used when the body is not empty —
+            // `match: collect` and body-less synthetic N-ary steps leave it
+            // `None`). Read off the node; shared with the streaming-probe thread
+            // via the kernel.
+            let body_program = body_typed_on_node.clone();
+
+            // The probe matching kernel — owns the materialized hash table and
+            // every per-combine artifact the probe reads, and holds no
+            // `&mut ExecutorContext`. The materialized loop below and the
+            // streaming-probe thread both drive it, so the two paths return a
+            // byte-identical result set.
+            let kernel = CombineProbeKernel {
+                name,
+                hash_table: &hash_table,
+                build_row_ids: &build_row_ids,
+                resolver_mapping: &resolver_mapping,
+                probe_extractor: &probe_extractor,
+                decomposed,
+                body_program,
+                combine_output_schema: combine_output_schema.clone(),
+                build_qualifier: &build_qualifier,
+                match_mode: *match_mode,
+                on_miss: *on_miss,
+                max_output_rows,
+                propagate_ck,
+                fail_fast: ctx.strategy == ErrorStrategy::FailFast,
             };
 
-        let probe_records_out = output_records.len() as u64;
-        ctx.collector
-            .record(probe_timer.finish(probe_records_in, probe_records_out));
+            // Per-driver probe loop. Stage timer covers the full per-driver
+            // iteration; on early-return via the 10K-cadence E310 abort or a
+            // residual/body eval error, the timer is dropped without recording.
+            let mut probe_records_in = driver_buf.len() as u64;
+            let probe_timer =
+                stage_metrics::StageTimer::new(stage_metrics::StageName::CombineProbe {
+                    name: name.clone(),
+                });
+            let output_records: Vec<(Record, crate::executor::stream_event::SourceRowId)> =
+                if let Some(driver_producer) = streaming_probe_driver {
+                    // Streaming-probe path: the build side is materialized into the
+                    // hash table above; now spawn the probe consumer on its own thread,
+                    // redispatch the driver producer to stream into the bounded channel,
+                    // and collect the probe output. The kernel + `&budget` move into the
+                    // thread; counter/cursor/DLQ effects replay onto `ctx` after the
+                    // join inside the helper.
+                    let streamed = run_streaming_combine_probe(
+                        ctx,
+                        current_dag,
+                        node_idx,
+                        driver_producer,
+                        name,
+                        &kernel,
+                        &budget,
+                        &inline_consumer_handle,
+                    )?;
+                    // The driver streamed its records over the channel, so the input
+                    // count comes from the probe thread rather than a pre-drained Vec.
+                    probe_records_in = streamed.input_count;
+                    // The driver's punctuations arrived over the channel during the
+                    // probe and were collected by the probe thread. Reconcile them now
+                    // with the retained build-side punctuations — same fold as the
+                    // materialized path, so a document spanning both inputs collapses
+                    // to one open + one close and a side-local document forwards its
+                    // close.
+                    combined_puncts = crate::executor::stream_event::reconcile_document_boundaries(
+                        streamed
+                            .driver_puncts
+                            .into_iter()
+                            .chain(std::mem::take(&mut build_puncts_retained)),
+                    );
+                    streamed.output_records
+                } else {
+                    let mut output_records = Vec::with_capacity(driver_buf.len());
+                    let mut emitted_since_check: usize = 0;
+                    let mut probe_counters = ProbeCounters::default();
+                    // Reused across every probe iteration to avoid an allocation per
+                    // driver row. `KeyExtractor::extract_into` pushes onto the end; the
+                    // kernel clears it before each call.
+                    let mut probe_keys_buf: Vec<Value> = Vec::with_capacity(probe_extractor.len());
+                    // One driver's failures, drained after each probe.
+                    let mut probe_failures: Vec<ProbeFailure> = Vec::new();
 
-        // Streaming-Output handoff: an inline hash build-probe combine
-        // whose sole downstream is a streaming-eligible Output
-        // installed its sender under our `node_idx`. The build side is
-        // already fully materialized in the hash table and the whole
-        // probe emit is already collected into `output_records`, so
-        // this does not shrink the combine's own working set; what it
-        // saves is the second copy — hand `output_records` straight to
-        // the writer thread over the bounded channel rather than
-        // admitting a charged `node_buffers` slot the Output would
-        // re-drain, and overlap the writer with the next topo node.
-        // The eligibility predicate certified this combine roots no
-        // window and tees to no deferred region, so the helper calls
-        // below are correctly skipped. The reconciled document boundaries
-        // are forwarded on the inline path just like the materialized arms,
-        // so a per-document Aggregate reached through this streamed handoff
-        // flushes per document; a terminal writer downstream consumes them
-        // harmlessly. The per-fold snapshot is dropped here; the
-        // hash-table consumer is released by the shared unregister
-        // funnel every exit from this arm passes through.
-        if let Some((sender, charge)) = ctx.take_streaming_hop(current_dag, node_idx, name)? {
-            let batch_size = ctx.batch_size;
-            stream_linear_producer_emit(
-                &sender,
-                batch_size,
+                    for (probe_record, rn) in driver_buf {
+                        let source_file_arc = source_file_arc_of(&probe_record);
+                        let source_name_arc = source_name_arc_of(&probe_record);
+                        let before = output_records.len();
+                        let eval_ctx = ctx.eval_ctx_for_record(
+                            &source_file_arc,
+                            &source_name_arc,
+                            rn,
+                            probe_record.doc_ctx(),
+                        );
+                        kernel.probe_row(
+                            &eval_ctx,
+                            &probe_record,
+                            rn,
+                            &mut probe_keys_buf,
+                            ProbeSink {
+                                rows: &mut output_records,
+                                failures: &mut probe_failures,
+                                counters: &mut probe_counters,
+                            },
+                        )?;
+                        // Each failing match is its own failure; the driver's
+                        // successful matches keep their output rows.
+                        for f in probe_failures.drain(..) {
+                            dispatch_combine_output_error(
+                                ctx,
+                                node_idx,
+                                &f.probe_record,
+                                f.rn,
+                                f.matched_build.as_ref(),
+                                name,
+                                f.error,
+                                f.failed_at,
+                            )?;
+                        }
+                        emitted_since_check += output_records.len() - before;
+
+                        // The opt-in `max_output_rows` cap (E325) is enforced per-row
+                        // inside `kernel.probe_row` (before each push), so it needs no
+                        // check here — this loop only bounds memory.
+
+                        // Budget check every 10K emitted records to bound memory under
+                        // fan-out. The build phase checks every 10K inserts inside
+                        // `CombineHashTable::build`; this covers the symmetric
+                        // probe-side risk where a small build × large driver fan-out
+                        // can blow the limit even though the table itself is bounded.
+                        // Checked after the fact: the walk reclaims other state
+                        // before it refuses.
+                        if emitted_since_check >= 10_000 {
+                            budget
+                                .check_hard_limit(
+                                    name,
+                                    clinker_plan::runtime_error::MemorySurface::JoinState,
+                                    inline_requester,
+                                    0,
+                                )
+                                .map_err(|report| PipelineError::MemoryBudgetExceeded { report })?;
+                        }
+                        if emitted_since_check >= 10_000 {
+                            emitted_since_check = 0;
+                        }
+                    }
+                    // Every driver row was probed and dropped, and the input
+                    // vector is freed: the input's charge stands for nothing from
+                    // here, through the output's hand-off or admission.
+                    drop(driver_clone_reservation);
+
+                    // Fold the probe kernel's `distinct` / `filtered` skip counts into
+                    // the run counters — applied after the loop, the same place the
+                    // per-row `ctx.counters.*` increments used to live.
+                    ctx.counters.filtered_count += probe_counters.filtered;
+                    ctx.counters.distinct_count += probe_counters.distinct;
+                    output_records
+                };
+
+            let probe_records_out = output_records.len() as u64;
+            ctx.collector
+                .record(probe_timer.finish(probe_records_in, probe_records_out));
+
+            // Streaming-Output handoff: an inline hash build-probe combine
+            // whose sole downstream is a streaming-eligible Output
+            // installed its sender under our `node_idx`. The build side is
+            // already fully materialized in the hash table and the whole
+            // probe emit is already collected into `output_records`, so
+            // this does not shrink the combine's own working set; what it
+            // saves is the second copy — hand `output_records` straight to
+            // the writer thread over the bounded channel rather than
+            // admitting a charged `node_buffers` slot the Output would
+            // re-drain, and overlap the writer with the next topo node.
+            // The eligibility predicate certified this combine roots no
+            // window and tees to no deferred region, so the helper calls
+            // below are correctly skipped. The reconciled document boundaries
+            // are forwarded on the inline path just like the materialized arms,
+            // so a per-document Aggregate reached through this streamed handoff
+            // flushes per document; a terminal writer downstream consumes them
+            // harmlessly. The per-fold snapshot is dropped here; the
+            // hash-table consumer is released by the shared unregister
+            // funnel every exit from this arm passes through.
+            if let Some((sender, charge)) = ctx.take_streaming_hop(current_dag, node_idx, name)? {
+                let batch_size = ctx.batch_size;
+                stream_linear_producer_emit(
+                    &sender,
+                    batch_size,
+                    name,
+                    output_records,
+                    combined_puncts,
+                    &charge,
+                )?;
+                ctx.combine_input_snapshots.remove(&node_idx);
+                return Ok(probe_records_out);
+            }
+
+            finalize_node_rooted_windows(ctx, current_dag, node_idx, &output_records)?;
+            tee_emit_to_region_input_buffers(ctx, current_dag, node_idx, &output_records)?;
+            admit_node_buffer(
+                ctx,
+                current_dag,
                 name,
+                node_idx,
                 output_records,
                 combined_puncts,
-                &charge,
+                node_buffer_spill_allowed(current_dag, node_idx),
             )?;
+            // Drop the per-fold cursor snapshot: every emitted record
+            // has cleared into `node_buffers` without rewind, so the
+            // snapshot is no longer needed. The rewind path on a
+            // Combine-output-row failure reads and restores this entry
+            // before clearing.
             ctx.combine_input_snapshots.remove(&node_idx);
-            return Ok(());
-        }
-
-        finalize_node_rooted_windows(ctx, current_dag, node_idx, &output_records)?;
-        tee_emit_to_region_input_buffers(ctx, current_dag, node_idx, &output_records)?;
-        admit_node_buffer(
-            ctx,
-            current_dag,
-            name,
-            node_idx,
-            output_records,
-            combined_puncts,
-            node_buffer_spill_allowed(current_dag, node_idx),
-        )?;
-        // Drop the per-fold cursor snapshot: every emitted record
-        // has cleared into `node_buffers` without rewind, so the
-        // snapshot is no longer needed. The rewind path on a
-        // Combine-output-row failure reads and restores this entry
-        // before clearing.
-        ctx.combine_input_snapshots.remove(&node_idx);
-        Ok(())
+            Ok(probe_records_out)
+        })();
+        ctx.memory_budget.unregister_consumer(inline_consumer_id);
+        result
     })();
-    ctx.memory_budget.unregister_consumer(inline_consumer_id);
-    result
+    ctx.finish_operator_signal(op_signal, &result);
+    result.map(|_| ())
 }
 
 /// Result of a streaming-probe run handed back to [`dispatch_combine`]:

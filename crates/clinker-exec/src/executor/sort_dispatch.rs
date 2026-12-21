@@ -120,63 +120,69 @@ where
     };
     #[cfg(not(feature = "test-utils"))]
     let SortDispatchContext::Live(ctx) = ctx.into();
-    // Enforcer-sort dispatch. Carries `row_num` through
-    // the sort permutation as the `SortBuffer<SourceRowId>`
-    // payload — the Record itself carries every field
-    // value, emitted content, and metadata, so no
-    // parallel bookkeeping map rides alongside.
-    let pred = single_predecessor(current_dag, node_idx, "sort", name)?;
-    let producer_port = current_dag
-        .graph
-        .find_edge(pred, node_idx)
-        .and_then(|edge| current_dag.graph.edge_weight(edge))
-        .and_then(|edge| edge.producer_port.as_deref());
-    let input_buffer = require_single_input_node_buffer_slot(
-        ctx,
-        node_idx,
-        pred,
-        name,
-        current_dag.graph[pred].name(),
-        producer_port,
-    )?;
-    let (input_buffer, _input_reservation) =
-        input_buffer.into_materialized_parts(&ctx.memory_budget, name)?;
-    let (input_records, input_puncts): (
-        Vec<(Record, crate::executor::stream_event::SourceRowId)>,
-        Vec<crate::executor::stream_event::Punctuation>,
-    ) = input_buffer.drain_split()?;
+    let op_signal = ctx.start_operator_signal(crate::telemetry::OperatorKind::Sort, name);
+    let result: Result<u64, PipelineError> = (|| {
+        // Enforcer-sort dispatch. Carries `row_num` through
+        // the sort permutation as the `SortBuffer<SourceRowId>`
+        // payload — the Record itself carries every field
+        // value, emitted content, and metadata, so no
+        // parallel bookkeeping map rides alongside.
+        let pred = single_predecessor(current_dag, node_idx, "sort", name)?;
+        let producer_port = current_dag
+            .graph
+            .find_edge(pred, node_idx)
+            .and_then(|edge| current_dag.graph.edge_weight(edge))
+            .and_then(|edge| edge.producer_port.as_deref());
+        let input_buffer = require_single_input_node_buffer_slot(
+            ctx,
+            node_idx,
+            pred,
+            name,
+            current_dag.graph[pred].name(),
+            producer_port,
+        )?;
+        let (input_buffer, _input_reservation) =
+            input_buffer.into_materialized_parts(&ctx.memory_budget, name)?;
+        let (input_records, input_puncts): (
+            Vec<(Record, crate::executor::stream_event::SourceRowId)>,
+            Vec<crate::executor::stream_event::Punctuation>,
+        ) = input_buffer.drain_split()?;
 
-    if input_records.is_empty() {
-        tee_emit_to_region_input_buffers(ctx, current_dag, node_idx, &[])?;
-        // An empty input still registers a (zero-byte) consumer
-        // via `admit_node_buffer` for symmetry with the non-empty
-        // path, so the arbitrator's pull-mode registry treats
-        // every Sort insert uniformly.
+        if input_records.is_empty() {
+            tee_emit_to_region_input_buffers(ctx, current_dag, node_idx, &[])?;
+            // An empty input still registers a (zero-byte) consumer
+            // via `admit_node_buffer` for symmetry with the non-empty
+            // path, so the arbitrator's pull-mode registry treats
+            // every Sort insert uniformly.
+            admit_node_buffer(
+                ctx,
+                current_dag,
+                name,
+                node_idx,
+                Vec::new(),
+                input_puncts,
+                node_buffer_spill_allowed(current_dag, node_idx),
+            )?;
+            return Ok(0);
+        }
+
+        let out = sort_records_by_authored_fields(ctx, name, sort_fields, input_records)?;
+        let records_out = out.len() as u64;
+        tee_emit_to_region_input_buffers(ctx, current_dag, node_idx, &out)?;
         admit_node_buffer(
             ctx,
             current_dag,
             name,
             node_idx,
-            Vec::new(),
+            out,
             input_puncts,
             node_buffer_spill_allowed(current_dag, node_idx),
         )?;
-        return Ok(());
-    }
 
-    let out = sort_records_by_authored_fields(ctx, name, sort_fields, input_records)?;
-    tee_emit_to_region_input_buffers(ctx, current_dag, node_idx, &out)?;
-    admit_node_buffer(
-        ctx,
-        current_dag,
-        name,
-        node_idx,
-        out,
-        input_puncts,
-        node_buffer_spill_allowed(current_dag, node_idx),
-    )?;
-
-    Ok(())
+        Ok(records_out)
+    })();
+    ctx.finish_operator_signal(op_signal, &result);
+    result.map(|_| ())
 }
 
 /// Whether a record is excluded by an authored `null_order: drop` field.

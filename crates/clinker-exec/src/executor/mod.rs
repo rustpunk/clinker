@@ -2046,6 +2046,9 @@ impl PipelineExecutor {
             transform_signal_carry: crate::log_dispatch::ParkedTransformSignals::new(
                 params.telemetry_producer.clone(),
             ),
+            operator_signal_carry: crate::telemetry::ParkedOperatorSignals::new(
+                params.telemetry_producer.clone(),
+            ),
             streaming_output_senders,
             hop_ends,
             streaming_sink_ends,
