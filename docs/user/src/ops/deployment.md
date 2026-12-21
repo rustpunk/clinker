@@ -114,7 +114,7 @@ Note: `SuccessExitStatus=2` tells systemd that exit code 2 (partial success with
 
 ## Environment-based configuration
 
-Use the `CLINKER_ENV` variable or `--env` flag to activate environment-specific overrides:
+Use the `CLINKER_ENV` variable (or `--env <NAME>` for a single run without mutating process environment state) to bind `${CLINKER_ENV}` interpolation in pipeline YAML:
 
 ```bash
 # Production
@@ -124,7 +124,7 @@ CLINKER_ENV=production clinker run pipeline.yaml
 CLINKER_ENV=staging clinker run pipeline.yaml
 ```
 
-Combined with channel overrides in the pipeline YAML, this allows a single pipeline definition to target different file paths, connection strings, or thresholds per environment.
+The current run path does not consume `CLINKER_ENV` for channel `when:` selection; select a channel explicitly with `--channel`.
 
 ## Logging
 

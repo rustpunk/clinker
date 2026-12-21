@@ -1376,7 +1376,7 @@ fn load_clean_manifest(staged_path: &Path, manifest_path: &Path) -> Option<Stage
     if !staged_path.exists() {
         return None;
     }
-    let bytes = std::fs::read(manifest_path).ok()?;
+    let bytes = clinker_plan::yaml::read_bounded_bytes(manifest_path).ok()?;
     serde_json::from_slice::<StagedManifest>(&bytes).ok()
 }
 
@@ -2653,5 +2653,30 @@ mod tests {
             rendered.contains("clinker explain --code E337"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn load_clean_manifest_rejects_directory_and_fifo() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("orders.staged");
+        std::fs::write(&staged, b"data").unwrap();
+
+        let manifest_dir = dir.path().join("manifest_dir");
+        std::fs::create_dir(&manifest_dir).unwrap();
+        assert!(
+            load_clean_manifest(&staged, &manifest_dir).is_none(),
+            "directory manifest must be rejected"
+        );
+
+        #[cfg(unix)]
+        {
+            let fifo = dir.path().join("manifest.fifo");
+            nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600))
+                .expect("mkfifo should succeed");
+            assert!(
+                load_clean_manifest(&staged, &fifo).is_none(),
+                "FIFO manifest must be rejected without blocking"
+            );
+        }
     }
 }

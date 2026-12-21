@@ -73,7 +73,7 @@ pub fn run_rename_node(args: &RenameNodeArgs) -> CmdResult {
     let target_scope = refactor_target_scope(&args.target, &clinker_toml, &catalog)?;
 
     // ---- Base target file: parse, guard, rewrite. ----
-    let base_text = std::fs::read_to_string(&args.target)
+    let base_text = clinker_plan::yaml::read_bounded_to_string(&args.target)
         .map_err(|e| format!("target {}: {e}", args.target.display()))?;
     let base_dom: Value = clinker_plan::yaml::from_str(&base_text)
         .map_err(|e| format!("target {}: {e}", args.target.display()))?;
@@ -121,7 +121,7 @@ pub fn run_rename_node(args: &RenameNodeArgs) -> CmdResult {
         if same_file(&candidate.path, &args.target) {
             continue;
         }
-        let text = match std::fs::read_to_string(&candidate.path) {
+        let text = match clinker_plan::yaml::read_bounded_to_string(&candidate.path) {
             Ok(t) => t,
             Err(_) => continue,
         };
@@ -962,7 +962,7 @@ fn refactor_target_scope(
 }
 
 fn pipeline_composition_closure(path: &Path) -> Result<BTreeSet<PathBuf>, String> {
-    let yaml = std::fs::read_to_string(path)
+    let yaml = clinker_plan::yaml::read_bounded_to_string(path)
         .map_err(|error| format!("reading catalog pipeline: {error}"))?;
     let pipeline: PipelineConfig = clinker_plan::yaml::from_str(&yaml)
         .map_err(|error| format!("parsing catalog pipeline: {error}"))?;
@@ -998,7 +998,7 @@ fn collect_composition_paths(
         if !closure.insert(path.clone()) {
             continue;
         }
-        let yaml = std::fs::read_to_string(&path)
+        let yaml = clinker_plan::yaml::read_bounded_to_string(&path)
             .map_err(|error| format!("reading composition closure member: {error}"))?;
         let composition =
             CompositionFile::parse(&yaml, FileId::new(NonZeroU32::MIN), PathBuf::new())

@@ -1680,7 +1680,7 @@ fn read_and_parse_body(
     span: Span,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<CompositionFile> {
-    let bytes = match std::fs::read(source_path) {
+    let bytes = match crate::yaml::read_bounded_bytes(source_path) {
         Ok(bytes) => bytes,
         Err(e) => {
             diags.push(Diagnostic::error(
