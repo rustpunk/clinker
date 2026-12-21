@@ -6,7 +6,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::fs;
 use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -958,7 +957,7 @@ impl CompositionCxlLoader<'_> {
                 resolved.display()
             ))
         })?;
-        let source = fs::read(&signature.source_path).map_err(|error| {
+        let source = crate::yaml::read_bounded_bytes(&signature.source_path).map_err(|error| {
             ResourceError::new(format!(
                 "composition call `{call_name}` cannot read body `{}`: {error}",
                 resolved.display()
@@ -1127,14 +1126,14 @@ fn compile_one(
     state.discovered.insert(id.clone());
     stack.push(id.clone());
     let path = catalog.rule_path(id, rules_root)?;
-    let bytes = fs::read(&path)
-        .map_err(|error| ResourceError::new(format!("module `{id}` cannot be read: {error}")))?;
-    if bytes.len() > state.limits.max_module_bytes {
-        return Err(ResourceError::new(format!(
-            "module `{id}` exceeds the {} byte limit",
-            state.limits.max_module_bytes
-        )));
-    }
+    let bytes = crate::yaml::try_read_bounded_bytes(&path, state.limits.max_module_bytes)
+        .map_err(|error| ResourceError::new(format!("module `{id}` cannot be read: {error}")))?
+        .ok_or_else(|| {
+            ResourceError::new(format!(
+                "module `{id}` exceeds the {} byte limit",
+                state.limits.max_module_bytes
+            ))
+        })?;
     state.total_bytes = state
         .total_bytes
         .checked_add(bytes.len())
@@ -1518,5 +1517,78 @@ mod semantic_nested_value_tests {
         let reordered = digest("let PAYLOAD = {last: [x for x in [3, 4]], first: [1, 2]}");
         assert_eq!(compact, multiline);
         assert_ne!(compact, reordered, "map insertion order is semantic");
+    }
+}
+
+#[cfg(test)]
+mod bounded_read_tests {
+    use super::*;
+
+    fn test_catalog_and_rules_root(dir: &Path) -> (WorkspaceCatalog, ResolvedRulesRoot) {
+        let rules_dir = dir.join("rules");
+        std::fs::create_dir_all(&rules_dir).expect("create rules dir");
+        let catalog =
+            WorkspaceCatalog::load(dir, &CatalogConfig::default()).expect("load test catalog");
+        let rules_root = catalog
+            .select_rules_root(None, None)
+            .expect("select default rules root");
+        (catalog, rules_root)
+    }
+
+    #[test]
+    fn compile_one_rejects_oversized_module_with_limit_message() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (catalog, rules_root) = test_catalog_and_rules_root(dir.path());
+        std::fs::write(rules_root.path().join("oversized.cxl"), "let X = 123456\n")
+            .expect("write oversized module");
+
+        let id = LogicalResourceId::parse("oversized").expect("parse id");
+        let limits = ModuleLimits {
+            max_module_bytes: 8,
+            ..ModuleLimits::default()
+        };
+        let err = compile_module_closure(&catalog, &rules_root, &[id], limits)
+            .expect_err("oversized module must fail");
+        assert!(
+            err.to_string().contains("exceeds the 8 byte limit"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compile_one_rejects_directory_and_fifo_without_blocking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (catalog, rules_root) = test_catalog_and_rules_root(dir.path());
+
+        let dir_module = rules_root.path().join("dirmod.cxl");
+        std::fs::create_dir(&dir_module).expect("create directory at module path");
+        let dir_id = LogicalResourceId::parse("dirmod").expect("parse dir id");
+        let dir_err =
+            compile_module_closure(&catalog, &rules_root, &[dir_id], ModuleLimits::default())
+                .expect_err("directory module must fail");
+        let dir_msg = dir_err.to_string();
+        assert!(
+            dir_msg.contains("module `dirmod` cannot be read:")
+                && dir_msg.contains("not a regular file"),
+            "unexpected directory error: {dir_msg}"
+        );
+
+        let fifo_module = rules_root.path().join("fifomod.cxl");
+        nix::unistd::mkfifo(
+            &fifo_module,
+            nix::sys::stat::Mode::from_bits_truncate(0o600),
+        )
+        .expect("mkfifo should succeed");
+        let fifo_id = LogicalResourceId::parse("fifomod").expect("parse fifo id");
+        let fifo_err =
+            compile_module_closure(&catalog, &rules_root, &[fifo_id], ModuleLimits::default())
+                .expect_err("FIFO module must fail without blocking");
+        let fifo_msg = fifo_err.to_string();
+        assert!(
+            fifo_msg.contains("module `fifomod` cannot be read:")
+                && fifo_msg.contains("not a regular file"),
+            "unexpected FIFO error: {fifo_msg}"
+        );
     }
 }

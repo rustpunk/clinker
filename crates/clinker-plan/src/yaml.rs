@@ -117,7 +117,15 @@ pub fn read_bounded_to_string(path: &std::path::Path) -> std::io::Result<String>
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
 }
 
-fn read_bounded_bytes_with_limit(path: &std::path::Path, limit: usize) -> std::io::Result<Vec<u8>> {
+/// Read up to `limit` bytes from a regular file path without buffering
+/// unbounded input or blocking on special files.
+///
+/// Returns `Ok(None)` when the file exceeds `limit` bytes so callers can emit
+/// their own contextual size-limit error.
+pub(crate) fn try_read_bounded_bytes(
+    path: &std::path::Path,
+    limit: usize,
+) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
 
     #[cfg(unix)]
@@ -143,12 +151,18 @@ fn read_bounded_bytes_with_limit(path: &std::path::Path, limit: usize) -> std::i
     file.take((limit as u64).saturating_add(1))
         .read_to_end(&mut bytes)?;
     if bytes.len() > limit {
-        return Err(std::io::Error::new(
+        return Ok(None);
+    }
+    Ok(Some(bytes))
+}
+
+fn read_bounded_bytes_with_limit(path: &std::path::Path, limit: usize) -> std::io::Result<Vec<u8>> {
+    try_read_bounded_bytes(path, limit)?.ok_or_else(|| {
+        std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("'{}' exceeds the {limit}-byte input limit", path.display()),
-        ));
-    }
-    Ok(bytes)
+        )
+    })
 }
 
 /// Serialize a value back to YAML.
