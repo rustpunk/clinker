@@ -24,6 +24,7 @@ use super::HistoricalSourceIdentity;
 use super::MANIFEST_MAX_ARTIFACTS;
 use super::ManifestRootReceipt;
 use super::PUBLICATION_COPY_BUFFER_BYTES;
+#[cfg(target_os = "linux")]
 use super::QualificationStageControl;
 use super::SanitizedPathOptIn;
 use super::containment_profile;
