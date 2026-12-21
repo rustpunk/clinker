@@ -214,4 +214,4 @@ All config structs use `deny_unknown_fields`. If you misspell a field name -- fo
 
 ## Environment variable: CLINKER_ENV
 
-The `CLINKER_ENV` environment variable can be used for conditional logic outside of pipelines (e.g., selecting channel directories or controlling CLI behavior). It is not directly referenced within pipeline YAML but is available to the channel and workspace systems.
+The `CLINKER_ENV` environment variable (also bindable for a single run with `--env`) is available for `${CLINKER_ENV}` interpolation in pipeline YAML. The current run path does not consume `CLINKER_ENV` for channel `when:` selection; select a channel explicitly with `--channel`.

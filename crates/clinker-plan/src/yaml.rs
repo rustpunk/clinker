@@ -120,7 +120,17 @@ pub fn read_bounded_to_string(path: &std::path::Path) -> std::io::Result<String>
 fn read_bounded_bytes_with_limit(path: &std::path::Path, limit: usize) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
 
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::fcntl::OFlag::O_NONBLOCK.bits())
+            .open(path)?
+    };
+    #[cfg(not(unix))]
     let file = std::fs::File::open(path)?;
+
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(std::io::Error::new(
@@ -818,5 +828,19 @@ h: &h [*g,*g,*g,*g,*g,*g,*g,*g,*g,*g]
             "unexpected error kind for directory open: {:?}",
             dir_err.kind()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_bounded_bytes_rejects_fifo_without_blocking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo_path = dir.path().join("input.fifo");
+        nix::unistd::mkfifo(&fifo_path, nix::sys::stat::Mode::from_bits_truncate(0o600))
+            .expect("mkfifo should succeed");
+
+        let err = read_bounded_bytes(&fifo_path)
+            .expect_err("FIFO must be rejected without blocking for a writer");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("not a regular file"));
     }
 }

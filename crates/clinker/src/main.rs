@@ -53,7 +53,7 @@ QUICK START:
   clinker attempts list pipeline.yaml
 
 ENVIRONMENT VARIABLES:
-  CLINKER_ENV                   Active environment for when: conditions
+  CLINKER_ENV                   Value for ${CLINKER_ENV} YAML interpolation
   CLINKER_METRICS_SPOOL_DIR     Default metrics spool directory
 
 EXIT CODES:

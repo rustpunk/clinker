@@ -30,14 +30,22 @@ fn drain<R: FormatReader>(reader: &mut R) -> Result<usize, FormatError> {
 fn csv_unterminated_quote_and_truncated_input_fail_cleanly() {
     let data = b"a,b\n\"unterminated".to_vec();
     let mut reader = CsvReader::from_reader(Cursor::new(data), CsvReaderConfig::default());
-    let _ = drain(&mut reader);
+    let unterminated = drain(&mut reader);
+    assert!(
+        unterminated.is_err(),
+        "unterminated quoted CSV field must fail with FormatError, got {unterminated:?}"
+    );
 
     let wide_row = format!("{}\n{}", "c", "v,".repeat(1024));
     let mut reader = CsvReader::from_reader(
         Cursor::new(wide_row.into_bytes()),
         CsvReaderConfig::default(),
     );
-    let _ = drain(&mut reader);
+    let wide = drain(&mut reader);
+    assert!(
+        wide.is_err() || matches!(wide, Ok(1)),
+        "wide row with mismatched column count must fail cleanly or emit 1 row, got {wide:?}"
+    );
 }
 
 #[test]

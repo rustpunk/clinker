@@ -450,13 +450,39 @@ pub fn dispatch_method(
         })),
         "format_date" => {
             use std::fmt::Write;
+            struct BoundedStringWriter {
+                buf: String,
+                limit: usize,
+                overflowed: bool,
+            }
+            impl Write for BoundedStringWriter {
+                fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                    if self.buf.len().saturating_add(s.len()) > self.limit {
+                        self.overflowed = true;
+                        return Err(std::fmt::Error);
+                    }
+                    self.buf.push_str(s);
+                    Ok(())
+                }
+            }
             if let Some(Value::String(fmt)) = args.first() {
-                let mut buf = String::new();
+                let mut writer = BoundedStringWriter {
+                    buf: String::new(),
+                    limit: MAX_STRING_OUTPUT,
+                    overflowed: false,
+                };
                 let res = match receiver {
-                    Value::Date(d) => write!(&mut buf, "{}", d.format(fmt)),
-                    Value::DateTime(dt) => write!(&mut buf, "{}", dt.format(fmt)),
+                    Value::Date(d) => write!(&mut writer, "{}", d.format(fmt)),
+                    Value::DateTime(dt) => write!(&mut writer, "{}", dt.format(fmt)),
                     _ => return Ok(Some(Value::Null)),
                 };
+                if writer.overflowed {
+                    return Err(EvalError::string_too_large(
+                        writer.buf.len().saturating_add(1),
+                        MAX_STRING_OUTPUT,
+                        span,
+                    ));
+                }
                 if res.is_err() {
                     return Err(EvalError::conversion_failed(
                         format!("{fmt}"),
@@ -464,14 +490,7 @@ pub fn dispatch_method(
                         span,
                     ));
                 }
-                if buf.len() > MAX_STRING_OUTPUT {
-                    return Err(EvalError::string_too_large(
-                        buf.len(),
-                        MAX_STRING_OUTPUT,
-                        span,
-                    ));
-                }
-                Ok(Some(Value::String(buf.into())))
+                Ok(Some(Value::String(writer.buf.into())))
             } else {
                 Ok(Some(Value::Null))
             }
@@ -1300,5 +1319,28 @@ mod tests {
         )
         .expect_err("replace exceeding MAX_STRING_OUTPUT must fail before allocation");
         assert!(matches!(err.kind, EvalErrorKind::StringTooLarge { .. }));
+    }
+
+    #[test]
+    fn format_date_enforces_max_string_output_incrementally() {
+        let stable = StableEvalContext::test_default();
+        let ctx = EvalContext::test_default_borrowed(&stable);
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+        // `%A` expands to 6–9 bytes per 2-byte specifier ("Sunday" = 6 bytes on 2026-12-20).
+        let fmt = "%A".repeat(MAX_STRING_OUTPUT / 5 + 1);
+        let err = dispatch_method(
+            &Value::Date(date),
+            "format_date",
+            &[Value::String(fmt.into())],
+            None,
+            Span::new(0, 0),
+            &ctx,
+        )
+        .expect_err("format_date exceeding MAX_STRING_OUTPUT must fail");
+        assert!(
+            matches!(err.kind, EvalErrorKind::StringTooLarge { .. }),
+            "expected StringTooLarge, got {:?}",
+            err.kind
+        );
     }
 }

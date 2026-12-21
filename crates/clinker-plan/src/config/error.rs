@@ -43,9 +43,10 @@ impl From<crate::yaml::YamlError> for ConfigError {
     }
 }
 
-// Regex for ${VAR} and ${VAR:-default} interpolation
+// Regex for ${VAR} and ${VAR:-default} interpolation (anchored at offset 0 so
+// repeated bare '$' characters fail in O(1) instead of scanning to EOF).
 static ENV_VAR_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}").unwrap());
+    LazyLock::new(|| Regex::new(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}").unwrap());
 
 /// The result of substituting `${VAR}` references into a config document.
 ///
@@ -130,11 +131,6 @@ fn interpolate_env_vars_with_metadata_using(
             continue;
         };
         let full_match = caps.get(0).unwrap();
-        if full_match.start() != 0 {
-            result.push('$');
-            pos = dollar + 1;
-            continue;
-        }
 
         let var_name = caps.get(1).unwrap().as_str();
         let default_value = caps.get(2).map(|m| m.as_str());
@@ -687,5 +683,29 @@ mod external_schema_tests {
             ),
             "load_config_from_str must run validate_config, not just parse"
         );
+    }
+
+    #[test]
+    fn interpolate_env_vars_handles_many_bare_dollars_linearly() {
+        let prefix = "$".repeat(50_000);
+        let input = format!("{prefix}${{{}}}{prefix}", "FOO_TEST_VAR");
+        let out =
+            interpolate_env_vars_with_metadata_using(&input, &[("FOO_TEST_VAR", "ok")], |_| {
+                Err(std::env::VarError::NotPresent)
+            })
+            .expect("interpolation should succeed");
+        // Every pair of '$' collapses to one '$'.
+        let half = "$".repeat(25_000);
+        assert_eq!(out.text, format!("{half}ok{half}"));
+
+        let spaced = "$ ".repeat(50_000);
+        let input_spaced = format!("{spaced}${{FOO_TEST_VAR}}");
+        let out_spaced = interpolate_env_vars_with_metadata_using(
+            &input_spaced,
+            &[("FOO_TEST_VAR", "ok")],
+            |_| Err(std::env::VarError::NotPresent),
+        )
+        .expect("spaced bare '$' interpolation should succeed");
+        assert_eq!(out_spaced.text, format!("{spaced}ok"));
     }
 }

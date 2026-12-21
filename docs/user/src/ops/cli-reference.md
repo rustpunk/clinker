@@ -651,7 +651,7 @@ for retention, bounds, destination qualification, and cleanup ordering.
 
 | Variable | Description |
 |----------|-------------|
-| `CLINKER_ENV` | Active environment name. Equivalent to `--env`. Used by `when:` conditions in channel overrides to select environment-specific configuration. |
+| `CLINKER_ENV` | Environment variable bound by `--env` for `${CLINKER_ENV}` pipeline YAML interpolation (does not drive channel `when:` selection; use `--channel` to select a channel). |
 | `CLINKER_METRICS_SPOOL_DIR` | Default metrics spool directory. Overridden by `--metrics-spool-dir`. |
 
 **Precedence** (highest to lowest): CLI flag, environment variable, YAML config value.
