@@ -1683,15 +1683,13 @@ fn run_streaming_combine_probe(
 
                     // Operator-entry schema check, mirroring the materialized
                     // driver-side `check_input_schema` loop.
-                    if let Err(err) = check_input_schema(
+                    check_input_schema(
                         &expected_input,
                         record.schema(),
                         name,
                         "combine",
                         &upstream_name,
-                    ) {
-                        return Err(err);
-                    }
+                    )?;
 
                     // Track the driver source on first sight (for the post-join
                     // pre-fold floor capture) and record the cursor advance for
