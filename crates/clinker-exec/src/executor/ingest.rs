@@ -929,7 +929,7 @@ fn ingest_source_body_inner(
 /// completion, widening every record with the `$source.*` engine-stamped
 /// tail columns, emitting document-boundary punctuation, observing
 /// event-time watermarks, and pushing into `stream`. Shared by both the
-/// file and non-file ingest arms — see [`ingest_source`].
+/// file and non-file ingest arms — see [`ingest_source_body`].
 ///
 /// `stream` is dropped last, on every return: the reader and everything else
 /// this body holds in the Source's name are released before its sender. The

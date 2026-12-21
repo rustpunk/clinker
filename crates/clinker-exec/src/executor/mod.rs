@@ -390,9 +390,10 @@ impl PipelineExecutor {
     /// `&CompiledPlan`-consuming public entry point.
     ///
     /// Accepts the typed `CompiledPlan` handle returned by
-    /// [`clinker_plan::config::PipelineConfig::compile`] and forwards to
-    /// [`Self::run_with_readers_writers`] using the plan's embedded
-    /// [`PipelineConfig`]. Every declared Source is ingested through
+    /// [`clinker_plan::config::PipelineConfig::compile`] and executes its
+    /// stored DAG, composition bodies, statistics, and DLQ layout directly via
+    /// [`Self::run_admitted_plan_with_readers_writers`] without recompiling the
+    /// embedded [`PipelineConfig`]. Every declared Source is ingested through
     /// the same code path; there is no "primary" driving source. DAG
     /// dispatch order is determined by topological walk of the plan,
     /// not by source declaration order.

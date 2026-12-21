@@ -69,7 +69,7 @@ Verified end-to-end shape:
 
 Important nuance:
 
-- Public executor APIs take `&CompiledPlan`, but `PipelineExecutor::run_plan_with_readers_writers` currently delegates through `plan.config()` into the shared run path, where the runtime performs the canonical compile path again in context before dispatch. When the supplied plan has CXL modules, the executor seeds that compile context from `plan.cxl_modules()`; admitted module source files are not reopened. Treat `CompiledPlan` as the public proof boundary, but inspect the current executor body before assuming the stored DAG is always consumed directly.
+- Public executor APIs take `&CompiledPlan`, and `PipelineExecutor::run_plan_with_readers_writers` executes the plan's stored `dag()`, `composition_bodies()`, `statistics()`, `dlq_layout()`, and `cxl_modules()` directly via `run_admitted_plan_with_readers_writers` without calling `PipelineConfig::compile` again. Admitted module source files are not reopened.
 
 ### Execution correctness authority map
 
@@ -123,20 +123,18 @@ encoding and allocation contract (AUTH-06) remains partial.
 
 ### Current execution path and locked target
 
-The current call path is explicit and non-conforming with the locked target:
+The current execution path consumes the supplied `CompiledPlan` directly:
 
 ```text
 PipelineConfig::compile -> CompiledPlan
                              |
 PipelineExecutor::run_plan_with_readers_writers(&CompiledPlan)
                              |
-                        plan.config()
+          run_admitted_plan_with_readers_writers
                              |
-       CompileContext + PipelineConfig::compile
+  stored plan.dag() / composition_bodies() / statistics() / dlq_layout()
                              |
-                 newly validated plan.dag()
-                             |
-                         dispatch
+                          dispatch
 ```
 
 The supplied `CompiledPlan` is the execution boundary: direct in-process
