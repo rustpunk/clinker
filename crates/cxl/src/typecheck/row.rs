@@ -200,6 +200,9 @@ pub struct PortOrigin {
     pub port: Arc<str>,
     /// The composition file, as the author refers to it.
     pub body_file: Arc<str>,
+    /// 1-based line of the input port's `schema:` block (or the port key when
+    /// it has no `schema:`) inside `body_file`.
+    pub schema_line: Option<u32>,
 }
 
 /// How a port's declaration exposes one caller column to the body.
@@ -670,6 +673,7 @@ mod tests {
                 call: "call".into(),
                 port: "inp".into(),
                 body_file: "c.comp.yaml".into(),
+                schema_line: None,
             }),
             access,
         ))

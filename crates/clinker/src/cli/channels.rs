@@ -1,16 +1,16 @@
 use clinker_plan::error::PipelineError;
 
 use super::args::{GroupMembersArgs, LabelSetArgs, LintArgs, ResolveArgs};
-use super::diagnostics::{AlreadyReported, render_pipeline_error};
+use super::diagnostics::{AlreadyReported, render_pipeline_error, render_plan_diagnostics};
 use super::explain::{format_overlay_value, op_layer_label};
 
 /// Compile the effective (post-overlay) plan for a target under a resolution.
 ///
 /// Applies the resolved per-source `sources:` patches and the structural op
 /// stream pre-compile (via `overlay_ops`) and the `config`/`vars` clobber
-/// post-compile, returning the config, the compiled plan, and the overlay
-/// result (whose diagnostics carry any `E113`/`E109`). A compile failure (e.g.
-/// a dangling splice anchor) is a hard `Err`.
+/// post-compile, returning the config, the compiled plan, the overlay result
+/// (whose diagnostics carry any `E113`/`E109`), and non-fatal compile
+/// warnings. A compile failure (e.g. a dangling splice anchor) is a hard `Err`.
 /// Why [`compile_effective_plan`] could not produce an effective plan.
 ///
 /// Compile-gate diagnostics are carried whole rather than flattened to a
@@ -50,6 +50,7 @@ fn compile_effective_plan(
         clinker_plan::config::PipelineConfig,
         clinker_plan::plan::CompiledPlan,
         clinker_channel::ChannelOverlayResult,
+        Vec<clinker_core_types::Diagnostic>,
     ),
     EffectivePlanError,
 > {
@@ -89,9 +90,11 @@ fn compile_effective_plan(
         .map_err(E::Diagnostics)?;
     ctx.config_overrides = resolved_config.into_compile_overrides();
 
-    let mut plan = config.compile(&ctx).map_err(E::Diagnostics)?;
+    let (mut plan, warnings) = config
+        .compile_with_diagnostics(&ctx)
+        .map_err(E::Diagnostics)?;
     let overlay = res.apply_config_and_vars(&mut plan, &config);
-    Ok((config, plan, overlay))
+    Ok((config, plan, overlay, warnings))
 }
 
 /// Render the effective post-overlay plan with per-node/op provenance — the
@@ -227,21 +230,24 @@ pub(crate) fn run_channels_resolve(args: &ResolveArgs) -> Result<u8, Box<dyn std
     // A compile failure renders here rather than propagating as a message, so
     // the identical gate reads the same under `channels resolve` as under
     // `run`: code in the header, help below it, explain pointer attached.
-    let (config, plan, overlay) = match compile_effective_plan(&args.target, &workspace_root, &res)
-    {
-        Ok(triple) => triple,
-        Err(EffectivePlanError::Diagnostics(diags)) => {
-            // Unanchored: an overlay op numbers lines in the overlay file, and
-            // this path always has an overlay applied.
-            render_pipeline_error(
-                &PipelineError::plan_diagnostics_unanchored(diags),
-                &args.target,
-                &[],
-            );
-            return Err(Box::new(AlreadyReported));
-        }
-        Err(e @ EffectivePlanError::Setup(_)) => return Err(e.lines().join("\n").into()),
-    };
+    let (config, plan, overlay, warnings) =
+        match compile_effective_plan(&args.target, &workspace_root, &res) {
+            Ok(quad) => quad,
+            Err(EffectivePlanError::Diagnostics(diags)) => {
+                // Unanchored: an overlay op numbers lines in the overlay file, and
+                // this path always has an overlay applied.
+                render_pipeline_error(
+                    &PipelineError::plan_diagnostics_unanchored(diags),
+                    &args.target,
+                    &[],
+                );
+                return Err(Box::new(AlreadyReported));
+            }
+            Err(e @ EffectivePlanError::Setup(_)) => return Err(e.lines().join("\n").into()),
+        };
+    if !warnings.is_empty() {
+        render_plan_diagnostics(&warnings, &args.target, &[], false);
+    }
 
     // Overlay report (deterministic) followed by the effective DAG for context.
     print!("{}", render_resolved(&plan, &overlay, &res, &pipeline_id));
@@ -333,7 +339,7 @@ pub(crate) fn run_channels_lint(args: &LintArgs) -> Result<u8, Box<dyn std::erro
             };
 
             match compile_effective_plan(&base_path, &workspace_root, &res) {
-                Ok((_, _, overlay)) => {
+                Ok((_, _, overlay, _)) => {
                     use clinker_core_types::Severity;
                     let errs: Vec<String> = overlay
                         .diagnostics

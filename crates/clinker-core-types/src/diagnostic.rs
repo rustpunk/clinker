@@ -862,6 +862,9 @@ pub struct Diagnostic {
     /// or downstream tooling. `None` for codes that have no structured
     /// data beyond the message string.
     pub payload: Option<DiagnosticPayload>,
+    /// Source file whose lines this diagnostic's spans index when different
+    /// from the top-level pipeline file (for example a `.comp.yaml` body).
+    pub source_file: Option<std::path::PathBuf>,
 }
 
 impl Diagnostic {
@@ -895,6 +898,7 @@ impl Diagnostic {
             secondary: Vec::new(),
             help: None,
             payload: None,
+            source_file: None,
         }
     }
 
@@ -922,6 +926,7 @@ impl Diagnostic {
             secondary: Vec::new(),
             help: None,
             payload: None,
+            source_file: None,
         }
     }
 
@@ -940,6 +945,21 @@ impl Diagnostic {
     pub fn with_payload(mut self, payload: DiagnosticPayload) -> Self {
         self.payload = Some(payload);
         self
+    }
+
+    /// Attach the source file whose lines this diagnostic's spans index.
+    pub fn with_source_file(mut self, path: impl AsRef<Path>) -> Self {
+        self.source_file = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    /// Record `path` as the diagnostic's source file unless an inner scope
+    /// already attributed it to a more specific file (for example a nested
+    /// `.comp.yaml` body).
+    pub fn set_source_file_if_unset(&mut self, path: impl AsRef<Path>) {
+        if self.source_file.is_none() {
+            self.source_file = Some(path.as_ref().to_path_buf());
+        }
     }
 
     /// Convert a `serde_saphyr` parse error into a diagnostic. The error's

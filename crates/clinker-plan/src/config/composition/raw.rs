@@ -35,7 +35,7 @@ pub(super) struct RawCompositionFile {
 pub(super) struct RawCompositionSignature {
     pub name: String,
     #[serde(default)]
-    pub inputs: IndexMap<String, RawPortDecl>,
+    pub inputs: IndexMap<String, Spanned<RawPortDecl>>,
     #[serde(default)]
     pub outputs: IndexMap<String, RawOutputAlias>,
     #[serde(default)]
@@ -77,7 +77,7 @@ pub(super) struct RawPortDecl {
     /// `{ name, type }` entries — the same single-record column-list shape a
     /// `SourceBody` schema uses. Absence means accept-any.
     #[serde(default)]
-    pub schema: Option<Vec<Column>>,
+    pub schema: Option<Spanned<Vec<Column>>>,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
@@ -214,7 +214,10 @@ impl RawCompositionSignature {
         let inputs = self
             .inputs
             .into_iter()
-            .map(|(name, raw)| (name, raw.finalize()))
+            .map(|(name, raw)| {
+                let port_line = raw.referenced.line();
+                (name, raw.value.finalize(port_line))
+            })
             .collect();
 
         let outputs = self
@@ -282,9 +285,21 @@ impl RawCompositionSignature {
 }
 
 impl RawPortDecl {
-    fn finalize(self) -> PortDecl {
+    fn finalize(self, port_line: u64) -> PortDecl {
+        let (schema, schema_line) = match self.schema {
+            Some(spanned) => {
+                let line = spanned.referenced.line();
+                let line = if line > 0 { line } else { port_line };
+                (
+                    Some(spanned.value),
+                    u32::try_from(line).ok().filter(|&l| l > 0),
+                )
+            }
+            None => (None, u32::try_from(port_line).ok().filter(|&l| l > 0)),
+        };
         PortDecl {
-            schema: self.schema,
+            schema,
+            schema_line,
             description: self.description,
             required: self.required,
         }

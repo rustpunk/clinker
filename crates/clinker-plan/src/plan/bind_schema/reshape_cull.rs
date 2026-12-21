@@ -30,6 +30,8 @@ pub(super) struct ReshapeNodeBinding<'a> {
     /// scope name→id map. Keys the `typed` table entry so a reshape named
     /// the same in two composition scopes does not collide.
     pub(super) id: PlanNodeId,
+    /// Workspace-relative author path of the composition body being bound.
+    pub(super) body_file: Option<&'a str>,
 }
 
 /// Bind a `PipelineNode::Reshape`: validate `partition_by` against the
@@ -69,6 +71,7 @@ pub(super) fn bind_reshape(
         span,
         scoped_vars,
         id,
+        body_file,
     } = node;
     let mut ok = true;
 
@@ -87,7 +90,7 @@ pub(super) fn bind_reshape(
             named.extend(synth.overrides.keys().map(String::as_str));
         }
     }
-    if refuse_undeclared_names(upstream, name, named, span, diags) {
+    if refuse_undeclared_names(upstream, name, named, span, body_file, diags) {
         return;
     }
 
@@ -166,6 +169,7 @@ pub(super) fn bind_reshape(
                     text: &rule.when.source,
                     at: "filter ".len(),
                 },
+                body_file,
             },
             upstream,
             AggregateMode::Row,
@@ -243,6 +247,7 @@ pub(super) fn bind_reshape(
                             text: &value.source,
                             at: assignment.len(),
                         },
+                        body_file,
                     },
                     upstream,
                     AggregateMode::Row,
@@ -315,6 +320,7 @@ pub(super) fn bind_reshape(
                             text: &value.source,
                             at: assignment.len(),
                         },
+                        body_file,
                     },
                     upstream,
                     AggregateMode::Row,
@@ -467,6 +473,8 @@ pub(super) struct CullNodeBinding<'a> {
     /// scope name→id map. Keys the `typed` table entry so a cull named the
     /// same in two composition scopes does not collide.
     pub(super) id: PlanNodeId,
+    /// Workspace-relative author path of the composition body being bound.
+    pub(super) body_file: Option<&'a str>,
 }
 
 /// Bind a `PipelineNode::Cull`: validate `partition_by` / `order_by`
@@ -505,6 +513,7 @@ pub(super) fn bind_cull(
         span,
         scoped_vars,
         id,
+        body_file,
     } = node;
     let mut ok = true;
 
@@ -513,7 +522,7 @@ pub(super) fn bind_cull(
         .iter()
         .map(String::as_str)
         .chain(config.order_by.iter().map(|sf| sf.field.as_str()));
-    if refuse_undeclared_names(upstream, name, named, span, diags) {
+    if refuse_undeclared_names(upstream, name, named, span, body_file, diags) {
         return;
     }
 
@@ -756,6 +765,7 @@ pub(super) fn bind_cull(
         scoped_vars,
         authored: Authored::Synthesized,
         text: ProgramText::AsParsed,
+        body_file,
     };
     match typecheck_parsed_program(
         &decision_ctx,
@@ -783,6 +793,7 @@ pub(super) fn bind_cull(
                         at: CULL_RULE_PARSE_PREFIX.len(),
                     },
                     text: ProgramText::CullRule,
+                    body_file,
                 };
                 if let Err(rule_diags) =
                     typecheck_cull_rule(&rule_ctx, &rule.drop_group_when.source)

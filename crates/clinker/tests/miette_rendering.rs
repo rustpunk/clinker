@@ -587,21 +587,21 @@ nodes:
     // The diagnostic still arrives whole.
     assert!(flat.contains("E203"), "got:\n{stderr}");
     assert!(flat.contains("not_a_column_in_the_body"), "got:\n{stderr}");
-    // But nothing from the pipeline file is underlined, because no line of it
-    // is implicated.
+    // It anchors the composition body file, never the pipeline file.
+    assert!(
+        quotes_a_snippet_from(&flat, "body.comp.yaml"),
+        "a body-file diagnostic must anchor a snippet in the body file; \
+         got:\n{stderr}"
+    );
     assert!(
         !quotes_a_snippet_from(&flat, "main.yaml"),
         "a body-file diagnostic must not anchor a snippet in the pipeline \
          file; got:\n{stderr}"
     );
     assert!(
-        !flat.contains("declared here"),
-        "no snippet label may be drawn from an unattributable line; \
-         got:\n{stderr}"
+        flat.contains("body.comp.yaml"),
+        "the report must name the body file; got:\n{stderr}"
     );
-    // With no snippet header to name it, the message still says which
-    // pipeline failed.
-    assert!(flat.contains("main.yaml"), "got:\n{stderr}");
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -802,10 +802,32 @@ fn test_warning_on_the_unanchored_path_is_not_called_an_error() {
     // snippet-bearing path, where the prefix is absent for other reasons.
     let tmp = tempdir_path();
     let yaml_path = write_body_and_caller(&tmp, true);
+    // Patch `Src` through a channel overlay so `anchors_trusted` is false
+    // (a plain composition call now keeps per-file anchors).
+    std::fs::write(
+        tmp.join("clinker.toml"),
+        "[catalog.pipelines]\nmain = \"main.yaml\"\n\n[catalog.compositions]\nbody = \"body.comp.yaml\"\n\n[catalog.channels]\nacme = \"channel/acme\"\n",
+    )
+    .expect("write catalog");
+    let tenant = tmp.join("channel").join("acme");
+    std::fs::create_dir_all(&tenant).expect("create tenant dir");
+    std::fs::write(
+        tenant.join("channel.cfg.yaml"),
+        "channel:\n  name: acme\n  targets: [main]\n",
+    )
+    .expect("write channel manifest");
+    std::fs::write(
+        tenant.join("main.channel.yaml"),
+        "channel:\n  target: main\nsources:\n  Src:\n    schema:\n      customer_id: { type: string }\n",
+    )
+    .expect("write overlay");
 
     let output = Command::new(clinker_bin())
         .arg("run")
         .arg(&yaml_path)
+        .arg("--channel")
+        .arg("acme")
+        .current_dir(&tmp)
         .output()
         .expect("spawn clinker");
 
@@ -823,6 +845,10 @@ fn test_warning_on_the_unanchored_path_is_not_called_an_error() {
     assert!(
         warning_report.contains("node names differ only in case"),
         "got:\n{stderr}"
+    );
+    assert!(
+        !quotes_a_snippet_from(warning_report, "main.yaml"),
+        "the patched config must take the unanchored path; got:\n{stderr}"
     );
     // The warning still names the file it came from...
     assert!(
@@ -1366,6 +1392,235 @@ fn test_a_channel_that_patches_a_source_drops_the_source_snippet() {
     );
     // The diagnostic still arrives whole, and still names the pipeline.
     assert!(flat.contains("pipe.yaml"), "got:\n{stderr}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_composition_e169_anchors_body_node_and_port_schema() {
+    let tmp = tempdir_path();
+    let comp_dir = tmp.join("compositions");
+    std::fs::create_dir_all(&comp_dir).expect("create compositions dir");
+    std::fs::write(
+        comp_dir.join("c.comp.yaml"),
+        r#"_compose:
+  name: c
+  inputs:
+    inp:
+      schema:
+        - { name: v, type: int }
+  outputs:
+    out: t
+  config_schema: {}
+
+nodes:
+  - type: transform
+    name: t
+    input: inp
+    config:
+      cxl: |
+        emit doubled = v * wt
+"#,
+    )
+    .expect("write composition");
+    std::fs::write(
+        tmp.join("pipeline.yaml"),
+        r#"pipeline:
+  name: p
+nodes:
+  - type: source
+    name: src
+    config:
+      name: src
+      type: csv
+      path: in.csv
+      schema:
+        - { name: v, type: int }
+        - { name: wt, type: int }
+  - type: composition
+    name: call
+    input: src
+    use: ./compositions/c.comp.yaml
+    inputs:
+      inp: src
+  - type: sink
+    name: out
+    input: call
+    config:
+      name: out
+      type: csv
+      path: out.csv
+"#,
+    )
+    .expect("write pipeline");
+
+    let output = Command::new(clinker_bin())
+        .arg("run")
+        .arg("pipeline.yaml")
+        .current_dir(&tmp)
+        .output()
+        .expect("spawn clinker");
+
+    assert!(!output.status.success(), "E169 must fail compilation");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let flat = flatten_report(&stderr);
+
+    assert!(flat.contains("E169"), "got:\n{stderr}");
+    assert!(
+        quotes_a_snippet_from(&flat, "compositions/c.comp.yaml"),
+        "E169 must quote compositions/c.comp.yaml; got:\n{stderr}"
+    );
+    assert!(
+        !quotes_a_snippet_from(&flat, "pipeline.yaml"),
+        "E169 must not quote pipeline.yaml; got:\n{stderr}"
+    );
+    assert!(
+        flat.contains("uses `wt`"),
+        "E169 must anchor the offending body node; got:\n{stderr}"
+    );
+    assert!(
+        flat.contains("input port `inp` schema declared here"),
+        "E169 must anchor inp's schema: block; got:\n{stderr}"
+    );
+    // Relative config_path displays the composition path relative to CWD.
+    assert!(
+        !flat.contains(&tmp.to_string_lossy().into_owned()),
+        "relative invocation should display relative composition path; got:\n{stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn test_clean_compile_w101_warning_on_run_and_explain() {
+    let tmp = tempdir_path();
+    let comp_dir = tmp.join("compositions");
+    std::fs::create_dir_all(&comp_dir).expect("create compositions dir");
+    std::fs::write(tmp.join("in.csv"), "id,score\n1,10\n").expect("write input");
+    std::fs::write(
+        comp_dir.join("w.comp.yaml"),
+        r#"_compose:
+  name: w
+  inputs:
+    inp:
+      schema:
+        - { name: id, type: int }
+  outputs:
+    out: t
+  config_schema: {}
+
+nodes:
+  - type: transform
+    name: t
+    input: inp
+    config:
+      cxl: |
+        emit score = id * 2
+"#,
+    )
+    .expect("write composition");
+    let yaml_path = tmp.join("pipeline.yaml");
+    std::fs::write(
+        &yaml_path,
+        r#"pipeline:
+  name: warn_clean
+nodes:
+  - type: source
+    name: src
+    config:
+      name: src
+      type: csv
+      path: in.csv
+      schema:
+        - { name: id, type: int }
+        - { name: score, type: int }
+  - type: composition
+    name: call
+    input: src
+    use: ./compositions/w.comp.yaml
+    inputs:
+      inp: src
+  - type: sink
+    name: out
+    input: call
+    config:
+      name: out
+      type: csv
+      path: out.csv
+"#,
+    )
+    .expect("write pipeline");
+
+    // 1. Plain `clinker run` exits 0 and prints W101 + composition snippet on stderr.
+    let run_out = Command::new(clinker_bin())
+        .arg("run")
+        .arg("pipeline.yaml")
+        .current_dir(&tmp)
+        .output()
+        .expect("spawn clinker run");
+    assert!(
+        run_out.status.success(),
+        "clean W101 run must exit 0; stderr:\n{}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let run_stderr = String::from_utf8_lossy(&run_out.stderr);
+    let run_flat = flatten_report(&run_stderr);
+    assert!(run_flat.contains("W101"), "got:\n{run_stderr}");
+    assert!(
+        quotes_a_snippet_from(&run_flat, "compositions/w.comp.yaml"),
+        "W101 must quote compositions/w.comp.yaml; got:\n{run_stderr}"
+    );
+    assert!(
+        !quotes_a_snippet_from(&run_flat, "pipeline.yaml"),
+        "W101 must not quote pipeline.yaml; got:\n{run_stderr}"
+    );
+
+    // 2. `clinker run --explain` exits 0 and prints W101 + composition snippet on stderr.
+    let explain_out = Command::new(clinker_bin())
+        .arg("run")
+        .arg("pipeline.yaml")
+        .arg("--explain")
+        .current_dir(&tmp)
+        .output()
+        .expect("spawn clinker explain");
+    assert!(
+        explain_out.status.success(),
+        "clean W101 --explain must exit 0; stderr:\n{}",
+        String::from_utf8_lossy(&explain_out.stderr)
+    );
+    let explain_stderr = String::from_utf8_lossy(&explain_out.stderr);
+    let explain_flat = flatten_report(&explain_stderr);
+    assert!(explain_flat.contains("W101"), "got:\n{explain_stderr}");
+    assert!(
+        quotes_a_snippet_from(&explain_flat, "compositions/w.comp.yaml"),
+        "W101 on --explain must quote compositions/w.comp.yaml; got:\n{explain_stderr}"
+    );
+
+    // 3. `clinker run --explain=json` exits 0, keeps stdout valid JSON,
+    //    and prints W101 + composition snippet on stderr.
+    let json_out = Command::new(clinker_bin())
+        .arg("run")
+        .arg("pipeline.yaml")
+        .arg("--explain=json")
+        .current_dir(&tmp)
+        .output()
+        .expect("spawn clinker explain json");
+    assert!(
+        json_out.status.success(),
+        "clean W101 --explain=json must exit 0; stderr:\n{}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let json_stdout = String::from_utf8_lossy(&json_out.stdout);
+    serde_json::from_str::<serde_json::Value>(&json_stdout).unwrap_or_else(|e| {
+        panic!("--explain=json stdout must be valid JSON: {e}\nstdout:\n{json_stdout}")
+    });
+    let json_stderr = String::from_utf8_lossy(&json_out.stderr);
+    let json_flat = flatten_report(&json_stderr);
+    assert!(json_flat.contains("W101"), "got:\n{json_stderr}");
+    assert!(
+        quotes_a_snippet_from(&json_flat, "compositions/w.comp.yaml"),
+        "W101 on --explain=json must quote compositions/w.comp.yaml; got:\n{json_stderr}"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

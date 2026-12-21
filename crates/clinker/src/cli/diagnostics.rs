@@ -425,32 +425,18 @@ pub(super) fn line_byte_range(text: &str, line: u32) -> Option<(usize, usize)> {
     Some((start, end - start))
 }
 
-/// Whether every plan diagnostic's line anchor is provably a line of the
-/// pipeline file, so a source snippet can be drawn from it.
+/// Whether plan diagnostic line anchors can be resolved against their owning
+/// source files on disk.
 ///
-/// A plan-time span is a bare line number with no file identity, so a snippet
-/// is only correct while the text being quoted is the text that was parsed.
-/// Two things break that. A composition body's gates number lines in the body
-/// file, not the pipeline. And an overlay that rewrites the config — a
-/// structural op, a source patch, a composition `config:` fold — leaves the
-/// compiler working on something the file on disk no longer describes, so a
-/// line resolved against it quotes stale content even where the numbering is
-/// unchanged. Their absence is a proof, and their presence sends the whole run
-/// down the unanchored path rather than risk quoting the wrong YAML.
-///
-/// Deliberately whole-run rather than per-diagnostic: attributing an
-/// individual span would need file identity the span does not carry. Carrying
-/// it is the better fix and is tracked separately.
-pub(super) fn plan_line_anchors_trusted(
-    config: &clinker_plan::config::PipelineConfig,
-    overlay_active: bool,
-) -> bool {
-    use clinker_plan::config::PipelineNode;
+/// Composition-body diagnostics carry their own `source_file` pointing at the
+/// `.comp.yaml` file whose lines they index, so the presence of a composition
+/// call no longer invalidates snippets for either file. An overlay that
+/// rewrites the compiled config — a structural op, a source patch, or a
+/// composition `config:` fold — leaves the compiler working on something the
+/// file on disk no longer describes, so line numbers are dropped rather than
+/// quote stale content.
+pub(super) fn plan_line_anchors_trusted(overlay_active: bool) -> bool {
     !overlay_active
-        && !config
-            .nodes
-            .iter()
-            .any(|n| matches!(n.value, PipelineNode::Composition { .. }))
 }
 
 /// Marker for a failure whose diagnostic has already been printed by
@@ -647,6 +633,106 @@ fn render_plan_diagnostic(
     eprintln!("{:?}", miette::Report::new(wrapped));
 }
 
+/// Format `path` for human diagnostic headers: relative to the current working
+/// directory when the user invoked clinker with a relative `config_path`, so
+/// body diagnostics match the style of pipeline diagnostics.
+fn display_source_path(path: &std::path::Path, config_path: &std::path::Path) -> String {
+    if config_path.is_relative()
+        && let Ok(cwd) = std::env::current_dir()
+        && let Ok(rel) = path.strip_prefix(&cwd)
+    {
+        return rel.to_string_lossy().into_owned();
+    }
+    path.to_string_lossy().into_owned()
+}
+
+/// Render a batch of plan-time diagnostics (errors or warnings) to stderr,
+/// resolving each diagnostic's `source_file` independently so composition-body
+/// diagnostics quote their own `.comp.yaml` file and never fall back to the
+/// pipeline file.
+///
+/// Quoting is always from the RAW file on disk, never interpolated text. For
+/// the pipeline file, line numbers are dropped when any `${VAR}` substitution
+/// introduced a line break; composition body files are not env-interpolated,
+/// so their raw text always matches parser line numbers.
+pub(crate) fn render_plan_diagnostics(
+    diagnostics: &[clinker_core_types::Diagnostic],
+    config_path: &std::path::Path,
+    extra_vars: &[(&str, &str)],
+    anchors_trusted: bool,
+) {
+    let mut pipeline_loaded: Option<(
+        String,
+        Option<std::sync::Arc<miette::NamedSource<String>>>,
+        Option<String>,
+    )> = None;
+    let mut body_sources: std::collections::HashMap<
+        std::path::PathBuf,
+        (
+            String,
+            Option<(std::sync::Arc<miette::NamedSource<String>>, String)>,
+        ),
+    > = std::collections::HashMap::new();
+
+    for diag in diagnostics {
+        if let Some(body_path) = diag.source_file.as_deref() {
+            let (display_name, loaded) = body_sources
+                .entry(body_path.to_path_buf())
+                .or_insert_with(|| {
+                    let display_name = display_source_path(body_path, config_path);
+                    let loaded = if anchors_trusted {
+                        clinker_plan::yaml::read_bounded_to_string(body_path)
+                            .ok()
+                            .map(|text| {
+                                let source = std::sync::Arc::new(miette::NamedSource::new(
+                                    display_name.clone(),
+                                    text.clone(),
+                                ));
+                                (source, text)
+                            })
+                    } else {
+                        None
+                    };
+                    (display_name, loaded)
+                });
+            let (source, text) = match loaded {
+                Some((source, text)) => (Some(&*source), Some(text.as_str())),
+                None => (None, None),
+            };
+            render_plan_diagnostic(diag, Some(display_name.as_str()), source, text);
+            continue;
+        }
+
+        let (filename, source, anchor_text) = pipeline_loaded.get_or_insert_with(|| {
+            let filename = config_path.to_string_lossy().into_owned();
+            if !anchors_trusted {
+                return (filename, None, None);
+            }
+            let raw = clinker_plan::yaml::read_bounded_to_string(config_path).ok();
+            let shifted = raw.as_deref().is_some_and(|text| {
+                !clinker_plan::config::interpolate_env_vars_with_metadata(text, extra_vars)
+                    .is_ok_and(|i| !i.shifted_lines)
+            });
+            if shifted {
+                let source = raw.as_ref().map(|s| {
+                    std::sync::Arc::new(miette::NamedSource::new(filename.clone(), s.clone()))
+                });
+                return (filename, source, None);
+            }
+            let source = raw.as_ref().map(|s| {
+                std::sync::Arc::new(miette::NamedSource::new(filename.clone(), s.clone()))
+            });
+            (filename, source, raw)
+        });
+        render_plan_diagnostic(
+            diag,
+            Some(filename.as_str()),
+            source.as_ref(),
+            anchor_text.as_deref(),
+        );
+    }
+}
+
 /// Renders a `PipelineError` via miette with the YAML source attached
 /// as a `NamedSource`, falling back to plain-text output when the
 /// config file is unreadable.
@@ -665,54 +751,12 @@ pub(crate) fn render_pipeline_error(
     config_path: &std::path::Path,
     extra_vars: &[(&str, &str)],
 ) {
-    // Best-effort source attach. If the config file is unreadable
-    // we still render the raw error via miette's graphical handler
-    // so the user sees consistent formatting.
-    //
-    // Quoting is always from the RAW file, never the interpolated text.
-    //
-    // A span's line number indexes the interpolated config, because the loader
-    // substitutes `${VAR}` before parsing. That tempts a renderer into quoting
-    // the interpolated text so the numbers line up — but a `${SFTP_URL}`
-    // holding a credential is resolved there, and miette prints the underlined
-    // line plus one either side, so the secret would reach stderr and any log
-    // capturing it. The raw file carries `${SFTP_URL}` literally, so nothing
-    // sensitive can be printed from it on any path.
-    //
-    // The two texts share line numbering exactly when no substituted value
-    // contained a YAML line break — the ordinary case — so the raw file quotes the
-    // right line there. When a value did span lines the numberings diverge,
-    // and rather than quote what is now the wrong line, the snippet is dropped
-    // and the report renders without one.
-    let source_text = clinker_plan::yaml::read_bounded_to_string(config_path).ok();
-    // Interpolated only to ask whether any substituted value carried a YAML
-    // line break; the expanded text is dropped here and never rendered. A
-    // substitution that fails means the config never parsed, so there are no
-    // plan diagnostics to anchor and no snippet to lose.
-    let anchor_text = source_text.as_deref().filter(|raw| {
-        clinker_plan::config::interpolate_env_vars_with_metadata(raw, extra_vars)
-            .is_ok_and(|i| !i.shifted_lines)
-    });
-    let filename = config_path.to_string_lossy().into_owned();
-    // Built once and shared: a compile that fails N gates would otherwise
-    // clone the whole config text N times.
-    let source = source_text
-        .as_ref()
-        .map(|s| std::sync::Arc::new(miette::NamedSource::new(filename.clone(), s.clone())));
-
     match err {
         PipelineError::PlanDiagnostics {
             diagnostics,
             anchors_trusted,
         } => {
-            let (diagnostic_source, diagnostic_text) = if *anchors_trusted {
-                (source.as_ref(), anchor_text)
-            } else {
-                (None, None)
-            };
-            for diag in diagnostics {
-                render_plan_diagnostic(diag, Some(&filename), diagnostic_source, diagnostic_text);
-            }
+            render_plan_diagnostics(diagnostics, config_path, extra_vars, *anchors_trusted);
             return;
         }
         // The fault is in a channel/group file, which each message names for
@@ -727,6 +771,17 @@ pub(crate) fn render_pipeline_error(
         }
         _ => {}
     }
+
+    // Best-effort source attach. If the config file is unreadable
+    // we still render the raw error via miette's graphical handler
+    // so the user sees consistent formatting.
+    //
+    // Quoting is always from the RAW file, never the interpolated text.
+    let source_text = clinker_plan::yaml::read_bounded_to_string(config_path).ok();
+    let filename = config_path.to_string_lossy().into_owned();
+    let source = source_text
+        .as_ref()
+        .map(|s| std::sync::Arc::new(miette::NamedSource::new(filename.clone(), s.clone())));
 
     // A large family of gates reports through `ConfigError::Validation` with
     // its code at the head of the message rather than as a structured
@@ -815,7 +870,7 @@ pub(super) fn resolve_overlay_config_before_compile(
     let validation_plan = config.compile(&validation_ctx).map_err(|diagnostics| {
         plan_diagnostics(
             diagnostics,
-            plan_line_anchors_trusted(config, overlay_contributed(Some(resolution))),
+            plan_line_anchors_trusted(overlay_contributed(Some(resolution))),
         )
     })?;
     let resolved = resolution

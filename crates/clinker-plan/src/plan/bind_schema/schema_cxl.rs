@@ -347,6 +347,8 @@ pub(super) struct CxlTypecheckCtx<'a> {
     pub(super) authored: Authored<'a>,
     /// How the program is built from the text it was parsed from.
     pub(super) text: ProgramText,
+    /// Workspace-relative author path of the composition body being bound.
+    pub(super) body_file: Option<&'a str>,
 }
 
 /// A CXL program to typecheck: its text, and how the author wrote it.
@@ -354,6 +356,7 @@ pub(super) struct CxlTypecheckCtx<'a> {
 pub(super) struct CxlSource<'a> {
     pub(super) text: &'a str,
     pub(super) authored: Authored<'a>,
+    pub(super) body_file: Option<&'a str>,
 }
 
 /// How the author wrote the program a [`CxlTypecheckCtx`] typechecks. A
@@ -450,6 +453,7 @@ pub(super) fn log_field_diagnostics(
     directives: &[LogDirective],
     upstream: &Row,
     span: Span,
+    body_file: Option<&str>,
 ) -> Vec<Diagnostic> {
     let mut diags = Vec::new();
     for (index, directive) in directives.iter().enumerate() {
@@ -457,7 +461,7 @@ pub(super) fn log_field_diagnostics(
             continue;
         };
         for field in fields {
-            if let Some(refused) = refuse_undeclared(upstream, node_name, field, span) {
+            if let Some(refused) = refuse_undeclared(upstream, node_name, field, span, body_file) {
                 diags.push(refused);
                 continue;
             }
@@ -543,6 +547,7 @@ pub(super) fn typecheck_cxl(
     let CxlSource {
         text: source,
         authored,
+        body_file,
     } = source;
     let parse_result = cxl::parser::Parser::parse(source);
     if !parse_result.errors.is_empty() {
@@ -566,6 +571,7 @@ pub(super) fn typecheck_cxl(
         scoped_vars,
         authored,
         text: ProgramText::AsParsed,
+        body_file,
     };
     typecheck_parsed_program(
         &ctx,
@@ -682,6 +688,7 @@ pub(super) fn typecheck_parsed_program(
         scoped_vars,
         authored,
         text,
+        body_file,
     } = *ctx;
     // Field names for CXL resolve. In the non-combine case all fields are
     // bare; in the combine case qualified fields collapse to their `.name` —
@@ -693,6 +700,7 @@ pub(super) fn typecheck_parsed_program(
         node,
         context: &context,
         span,
+        body_file,
     };
     let resolved = resolve_against_row(
         site,
@@ -709,7 +717,7 @@ pub(super) fn typecheck_parsed_program(
     } else {
         BodyReads::default()
     };
-    let refused = reads.refused(schema, node, span);
+    let refused = reads.refused(schema, node, span, body_file);
     if !refused.is_empty() {
         return Err(refused);
     }
@@ -821,7 +829,12 @@ impl FailedProgram<'_> {
         };
         if recheck.row.in_body_scope()
             && !BodyReads::collect(&resolved)
-                .refused(recheck.row, recheck.site.node, recheck.site.span)
+                .refused(
+                    recheck.row,
+                    recheck.site.node,
+                    recheck.site.span,
+                    recheck.site.body_file,
+                )
                 .is_empty()
         {
             return false;
@@ -1187,6 +1200,7 @@ fn possibly_empty_type_error(
         call,
         port,
         body_file,
+        ..
     } = column.port.as_ref();
     let name = field.name.as_ref();
     let declared = port_column_type(at.declared);
@@ -1284,6 +1298,7 @@ fn caller_typed_type_error(
         call,
         port,
         body_file,
+        ..
     } = errors.column.port.as_ref();
     let node = failed.recheck.site.node;
     let span = failed.recheck.site.span;

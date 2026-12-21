@@ -45,6 +45,7 @@ pub(super) fn compile_envelope_synthesis(
     body_row: &Row,
     span: Span,
     scoped_vars: &cxl::resolve::ScopedVarsRegistry,
+    body_file: Option<&str>,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<crate::plan::envelope_synthesis::EnvelopeSynthesis> {
     use crate::plan::envelope_synthesis::{
@@ -53,18 +54,32 @@ pub(super) fn compile_envelope_synthesis(
 
     let mut header_sections: Vec<SynthesizedHeaderSection> = Vec::new();
     for (section, fields) in &config.header {
-        if let Some(compiled) =
-            compile_header_section(name, section, fields, body_row, span, scoped_vars, diags)
-        {
+        if let Some(compiled) = compile_header_section(
+            name,
+            section,
+            fields,
+            body_row,
+            span,
+            scoped_vars,
+            body_file,
+            diags,
+        ) {
             header_sections.push(compiled);
         }
     }
 
     let mut footer_sections: Vec<SynthesizedFooterSection> = Vec::new();
     for (section, fields) in &config.footer {
-        if let Some(compiled) =
-            compile_footer_section(name, section, fields, body_row, span, scoped_vars, diags)
-        {
+        if let Some(compiled) = compile_footer_section(
+            name,
+            section,
+            fields,
+            body_row,
+            span,
+            scoped_vars,
+            body_file,
+            diags,
+        ) {
             footer_sections.push(compiled);
         }
     }
@@ -83,7 +98,7 @@ pub(super) fn compile_envelope_synthesis(
 /// Compile one header section: typecheck all its fields together as a `Row`-mode
 /// program, then reject any body-column reference with E353. Returns `None` (and
 /// pushes a diagnostic) on a typecheck failure or an E353 rejection.
-#[allow(clippy::result_large_err)]
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
 fn compile_header_section(
     name: &str,
     section: &str,
@@ -91,6 +106,7 @@ fn compile_header_section(
     body_row: &Row,
     span: Span,
     scoped_vars: &cxl::resolve::ScopedVarsRegistry,
+    body_file: Option<&str>,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<crate::plan::envelope_synthesis::SynthesizedHeaderSection> {
     use crate::plan::envelope_synthesis::SynthesizedHeaderSection;
@@ -113,6 +129,7 @@ fn compile_header_section(
             text: &program,
 
             authored: Authored::Synthesized,
+            body_file,
         },
         body_row,
         AggregateMode::Row,
@@ -244,7 +261,7 @@ fn first_body_field_ref(expr: &Expr) -> Option<String> {
 /// with an empty group_by, extract the aggregates, then reject any binding
 /// outside the streaming allow-list (or with a composed argument) with E354.
 /// Returns `None` (and pushes a diagnostic) on any failure.
-#[allow(clippy::result_large_err)]
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
 fn compile_footer_section(
     name: &str,
     section: &str,
@@ -252,6 +269,7 @@ fn compile_footer_section(
     body_row: &Row,
     span: Span,
     scoped_vars: &cxl::resolve::ScopedVarsRegistry,
+    body_file: Option<&str>,
     diags: &mut Vec<Diagnostic>,
 ) -> Option<crate::plan::envelope_synthesis::SynthesizedFooterSection> {
     use clinker_record::accumulator::AggregateType;
@@ -275,6 +293,7 @@ fn compile_footer_section(
             text: &program,
 
             authored: Authored::Synthesized,
+            body_file,
         },
         body_row,
         AggregateMode::GroupBy {

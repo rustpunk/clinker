@@ -3,7 +3,7 @@
 use super::combine::{CombineNodeBinding, bind_combine};
 use super::composition::{
     BodyInputFix, BodyInputs, bind_order, body_input_diagnostics, check_body_input_fixes,
-    node_input_names, refuse_undeclared, refuse_undeclared_names,
+    current_body_file, node_input_names, refuse_undeclared, refuse_undeclared_names,
 };
 use super::composition::{CompositionBindParams, bind_composition};
 use super::envelope_and_propagate::{
@@ -62,6 +62,8 @@ pub(super) fn bind_schema_inner(
             Span::SYNTHETIC
         }
     };
+    let active_body_file = current_body_file(bind_ctx);
+    let body_file = active_body_file.as_deref();
 
     // Per-node set of upstream-reachable Source names, plus a flag per
     // Source recording whether it declared `watermark.column`. Populated
@@ -411,7 +413,7 @@ pub(super) fn bind_schema_inner(
                 for validation in config.validations.iter().flatten() {
                     named.extend(validation.field.iter().map(String::as_str));
                 }
-                if refuse_undeclared_names(&upstream, &name, named, span, diags) {
+                if refuse_undeclared_names(&upstream, &name, named, span, body_file, diags) {
                     continue;
                 }
                 match typecheck_cxl(
@@ -421,6 +423,7 @@ pub(super) fn bind_schema_inner(
                         text: &config.cxl.source,
 
                         authored: Authored::Program,
+                        body_file,
                     },
                     &upstream,
                     AggregateMode::Row,
@@ -453,7 +456,9 @@ pub(super) fn bind_schema_inner(
                 // non-boolean gate a normal type error instead of a runtime
                 // surprise.
                 if let Some(directives) = &config.log {
-                    diags.extend(log_field_diagnostics(&name, directives, &upstream, span));
+                    diags.extend(log_field_diagnostics(
+                        &name, directives, &upstream, span, body_file,
+                    ));
                     // A gate is compiled as its own program, so a module alias
                     // the transform declared is not in scope for it. Module-root
                     // discovery already walks conditions, so the closure is
@@ -479,6 +484,7 @@ pub(super) fn bind_schema_inner(
                                     text: &condition.source,
                                     at: use_prelude.source.len() + "filter ".len(),
                                 },
+                                body_file,
                             },
                             &upstream,
                             AggregateMode::Row,
@@ -577,7 +583,7 @@ pub(super) fn bind_schema_inner(
                 let refused: Vec<Diagnostic> = config
                     .group_by
                     .iter()
-                    .filter_map(|gb| refuse_undeclared(&upstream, &name, gb, span))
+                    .filter_map(|gb| refuse_undeclared(&upstream, &name, gb, span, body_file))
                     .collect();
                 if !refused.is_empty() {
                     diags.extend(refused);
@@ -617,6 +623,7 @@ pub(super) fn bind_schema_inner(
                         text: &config.cxl.source,
 
                         authored: Authored::Program,
+                        body_file,
                     },
                     &upstream,
                     agg_mode,
@@ -656,6 +663,7 @@ pub(super) fn bind_schema_inner(
                             text: "",
 
                             authored: Authored::Synthesized,
+                            body_file,
                         },
                         &cloned,
                         AggregateMode::Row,
@@ -697,6 +705,7 @@ pub(super) fn bind_schema_inner(
                                     text: &cond.source,
                                     at: "filter ".len(),
                                 },
+                                body_file,
                             },
                             &cloned,
                             AggregateMode::Row,
@@ -917,6 +926,7 @@ pub(super) fn bind_schema_inner(
                         &name,
                         named.iter().map(String::as_str),
                         span,
+                        body_file,
                         diags,
                     ) {
                         continue;
@@ -945,6 +955,7 @@ pub(super) fn bind_schema_inner(
                             span,
                             scoped_vars: &bind_ctx.scoped_vars,
                             id: node_id,
+                            body_file,
                         },
                         diags,
                         artifacts,
@@ -971,6 +982,7 @@ pub(super) fn bind_schema_inner(
                             span,
                             scoped_vars: &bind_ctx.scoped_vars,
                             id: node_id,
+                            body_file,
                         },
                         diags,
                         artifacts,
@@ -1010,6 +1022,7 @@ pub(super) fn bind_schema_inner(
                             &row,
                             span,
                             &bind_ctx.scoped_vars,
+                            body_file,
                             diags,
                         )
                     {
@@ -1037,6 +1050,7 @@ pub(super) fn bind_schema_inner(
                         span,
                         scoped_vars: &bind_ctx.scoped_vars,
                         id: node_id,
+                        body_file,
                     },
                     diags,
                     artifacts,

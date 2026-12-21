@@ -195,6 +195,9 @@ pub struct ScopedVarsSchema {
 pub struct PortDecl {
     /// Minimum-required typed columns. `None` = accept any row shape.
     pub schema: Option<Vec<Column>>,
+    /// 1-based line of this port's `schema:` block (or the port key when it
+    /// has no `schema:`) inside the owning `.comp.yaml` file.
+    pub schema_line: Option<u32>,
     pub description: Option<String>,
     pub required: bool,
 }
@@ -684,7 +687,8 @@ pub fn validate_signatures(table: &CompositionSymbolTable) -> Vec<Diagnostic> {
                         ),
                         LabeledSpan::new(decl.span, Some("declared here".to_string())),
                     )
-                    .with_help("remove `required: true` if the default is the fallback, or drop the default if the value must always be supplied by the caller"),
+                    .with_help("remove `required: true` if the default is the fallback, or drop the default if the value must always be supplied by the caller")
+                    .with_source_file(&signature.source_path),
                 );
             }
         }
@@ -692,14 +696,20 @@ pub fn validate_signatures(table: &CompositionSymbolTable) -> Vec<Diagnostic> {
         // call-site binding cannot verify shape in its absence.
         for (port_name, decl) in &signature.inputs {
             if !decl.required && decl.schema.is_none() {
-                out.push(Diagnostic::warning(
-                    "W102",
-                    format!(
-                        "input port `{}` in composition `{}` is optional and has no declared schema — call sites cannot verify shape",
-                        port_name, signature.name
-                    ),
-                    LabeledSpan::new(Span::point(synthetic, 0), Some("consider `required: true` or adding a `schema:` block".to_string())),
-                ));
+                out.push(
+                    Diagnostic::warning(
+                        "W102",
+                        format!(
+                            "input port `{}` in composition `{}` is optional and has no declared schema — call sites cannot verify shape",
+                            port_name, signature.name
+                        ),
+                        LabeledSpan::new(
+                            Span::point(synthetic, 0),
+                            Some("consider `required: true` or adding a `schema:` block".to_string()),
+                        ),
+                    )
+                    .with_source_file(&signature.source_path),
+                );
             }
         }
     }
@@ -756,4 +766,5 @@ fn parse_error_diagnostic(file_id: FileId, path: &Path, err: &YamlError) -> Diag
         ),
         LabeledSpan::new(Span::point(file_id, 0), None),
     )
+    .with_source_file(path)
 }

@@ -1860,6 +1860,7 @@ fn a_bare_name_with_one_nameable_match_is_told_the_name_to_write() {
         call: Arc::from("call"),
         port: Arc::from("pa"),
         body_file: Arc::from("c.comp.yaml"),
+        schema_line: None,
     });
     schema.mark(
         QualifiedField::qualified("a", "wt"),

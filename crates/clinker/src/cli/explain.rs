@@ -2,7 +2,8 @@ use super::args::ExplainArgs;
 use super::channels::catalog_pipeline_id;
 use super::diagnostics::{
     AlreadyReported, abort_on_overlay_errors, overlay_contributed, plan_diagnostics,
-    plan_line_anchors_trusted, render_pipeline_error, resolve_overlay_config_before_compile,
+    plan_line_anchors_trusted, render_pipeline_error, render_plan_diagnostics,
+    resolve_overlay_config_before_compile,
 };
 
 /// Render a "Resolved Outputs" block listing each output's expanded
@@ -481,14 +482,17 @@ pub(crate) fn run_explain(args: &ExplainArgs) -> Result<(), Box<dyn std::error::
     // Compile failures render through the same path `clinker run` uses, so a
     // user who hits a gate here gets the code, help and source line rather
     // than a bare message with no way to reach `clinker explain --code`.
-    let anchors_trusted = plan_line_anchors_trusted(
-        &pipeline_config,
-        overlay_contributed(overlay_resolution.as_ref()),
-    );
-    let mut compiled_plan = pipeline_config.compile(&compile_ctx).map_err(|diags| {
-        render_pipeline_error(&plan_diagnostics(diags, anchors_trusted), config_path, &[]);
-        AlreadyReported
-    })?;
+    let anchors_trusted =
+        plan_line_anchors_trusted(overlay_contributed(overlay_resolution.as_ref()));
+    let (mut compiled_plan, warnings) = pipeline_config
+        .compile_with_diagnostics(&compile_ctx)
+        .map_err(|diags| {
+            render_pipeline_error(&plan_diagnostics(diags, anchors_trusted), config_path, &[]);
+            AlreadyReported
+        })?;
+    if !warnings.is_empty() {
+        render_plan_diagnostics(&warnings, config_path, &[], anchors_trusted);
+    }
 
     if let Some(res) = &overlay_resolution {
         let overlay = res.apply_config_and_vars(&mut compiled_plan, &pipeline_config);

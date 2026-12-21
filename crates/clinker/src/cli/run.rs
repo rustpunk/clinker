@@ -22,9 +22,9 @@ use super::diagnostics::{
     lifecycle_admission_error, lifecycle_error, normalize_cancelled_run_error,
     observability_configuration_error, overlay_contributed, plan_diagnostics,
     plan_line_anchors_trusted, publication_error_category, publication_failure_diagnostic,
-    resolve_compile_anchor, resolve_overlay_config_before_compile, run_terminal_outcome,
-    run_unix_ms, staging_error, storage_config_error, storage_validation_error,
-    unreportable_outcome_error,
+    render_plan_diagnostics, resolve_compile_anchor, resolve_overlay_config_before_compile,
+    run_terminal_outcome, run_unix_ms, staging_error, storage_config_error,
+    storage_validation_error, unreportable_outcome_error,
 };
 use super::explain::{
     build_storage_summary_json, cap_headroom_explain, overlay_summary, print_resolved_outputs,
@@ -442,17 +442,14 @@ pub(crate) fn run(args: &RunArgs, machine: Option<&MachineEmitter>) -> Result<u8
                 res,
             )?;
         }
-        let mut compiled_plan = pipeline_config
-            .compile(&effective_compile_ctx)
-            .map_err(|d| {
-                plan_diagnostics(
-                    d,
-                    plan_line_anchors_trusted(
-                        &pipeline_config,
-                        overlay_contributed(overlay_resolution.as_ref()),
-                    ),
-                )
-            })?;
+        let anchors_trusted =
+            plan_line_anchors_trusted(overlay_contributed(overlay_resolution.as_ref()));
+        let (mut compiled_plan, warnings) = pipeline_config
+            .compile_with_diagnostics(&effective_compile_ctx)
+            .map_err(|d| plan_diagnostics(d, anchors_trusted))?;
+        if !warnings.is_empty() {
+            render_plan_diagnostics(&warnings, &args.config, &extra_vars, anchors_trusted);
+        }
         let effective_runtime_variables = if let Some(res) = &overlay_resolution {
             let overlay = res.apply_config_and_vars(&mut compiled_plan, &pipeline_config);
             abort_on_overlay_errors(&overlay)?;
@@ -603,12 +600,14 @@ pub(crate) fn run(args: &RunArgs, machine: Option<&MachineEmitter>) -> Result<u8
         if let Some(res) = &overlay_resolution {
             resolve_overlay_config_before_compile(cfg, &mut effective_compile_ctx, res)?;
         }
-        let mut compiled_plan = cfg.compile(&effective_compile_ctx).map_err(|d| {
-            plan_diagnostics(
-                d,
-                plan_line_anchors_trusted(cfg, overlay_contributed(overlay_resolution.as_ref())),
-            )
-        })?;
+        let anchors_trusted =
+            plan_line_anchors_trusted(overlay_contributed(overlay_resolution.as_ref()));
+        let (mut compiled_plan, warnings) = cfg
+            .compile_with_diagnostics(&effective_compile_ctx)
+            .map_err(|d| plan_diagnostics(d, anchors_trusted))?;
+        if !warnings.is_empty() {
+            render_plan_diagnostics(&warnings, &args.config, &extra_vars, anchors_trusted);
+        }
         let effective_runtime_variables = if let Some(res) = &overlay_resolution {
             let overlay = res.apply_config_and_vars(&mut compiled_plan, cfg);
             abort_on_overlay_errors(&overlay)?;
@@ -774,15 +773,14 @@ pub(crate) fn run(args: &RunArgs, machine: Option<&MachineEmitter>) -> Result<u8
     if let Some(res) = &overlay_resolution {
         resolve_overlay_config_before_compile(&pipeline_config, &mut compile_ctx, res)?;
     }
-    let mut compiled_plan = pipeline_config.compile(&compile_ctx).map_err(|d| {
-        plan_diagnostics(
-            d,
-            plan_line_anchors_trusted(
-                &pipeline_config,
-                overlay_contributed(overlay_resolution.as_ref()),
-            ),
-        )
-    })?;
+    let anchors_trusted =
+        plan_line_anchors_trusted(overlay_contributed(overlay_resolution.as_ref()));
+    let (mut compiled_plan, warnings) = pipeline_config
+        .compile_with_diagnostics(&compile_ctx)
+        .map_err(|d| plan_diagnostics(d, anchors_trusted))?;
+    if !warnings.is_empty() {
+        render_plan_diagnostics(&warnings, &args.config, &extra_vars, anchors_trusted);
+    }
     // Channel/group overlay: config/vars clobber over the compiled plan's
     // provenance, resolving the four scoped var registries into the runtime
     // values the executor layers atop Transform-declared defaults at init.

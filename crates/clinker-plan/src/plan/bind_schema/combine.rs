@@ -42,6 +42,8 @@ pub(super) struct CombineNodeBinding<'a> {
     /// `combine_resolved_columns`, `typed`) so a combine named the same in
     /// two composition scopes does not collide.
     pub(super) id: PlanNodeId,
+    /// Workspace-relative author path of the composition body being bound.
+    pub(super) body_file: Option<&'a str>,
 }
 
 /// Bind a `PipelineNode::Combine` node in one bottom-up traversal.
@@ -81,6 +83,7 @@ pub(super) fn bind_combine(
         span,
         scoped_vars,
         id,
+        body_file,
     } = node;
     // E300: combine requires at least 2 inputs.
     if header.input.len() < 2 {
@@ -196,6 +199,7 @@ pub(super) fn bind_combine(
         &merged_row,
         span,
         scoped_vars,
+        body_file,
     ) {
         Ok(t) => Arc::new(t),
         Err(mut new_diags) => {
@@ -220,6 +224,7 @@ pub(super) fn bind_combine(
                 err_code: "E304",
                 context: "where-clause",
                 combine_span: span,
+                body_file,
             },
             diags,
         );
@@ -395,6 +400,7 @@ pub(super) fn bind_combine(
             text: &config.cxl.source,
 
             authored: Authored::Program,
+            body_file,
         },
         &merged_row,
         AggregateMode::Row,
@@ -415,6 +421,7 @@ pub(super) fn bind_combine(
         err_code: "E308",
         context: "cxl body",
         combine_span: span,
+        body_file,
     };
     for stmt in &body_typed.program.statements {
         walk_statement_exprs(stmt, body_walk_cx, diags);
@@ -673,6 +680,7 @@ fn typecheck_combine_where(
     merged_row: &Row,
     span: Span,
     scoped_vars: &cxl::resolve::ScopedVarsRegistry,
+    body_file: Option<&str>,
 ) -> Result<TypedProgram, Vec<Diagnostic>> {
     let wrapped = format!("filter {where_src}");
     let parse_result = cxl::parser::Parser::parse(&wrapped);
@@ -695,6 +703,7 @@ fn typecheck_combine_where(
         node: combine_name,
         context: &context,
         span,
+        body_file,
     };
     let no_modules = std::collections::HashMap::new();
     let resolved = resolve_against_row(
@@ -799,6 +808,7 @@ struct CombineWalkContext<'a> {
     err_code: &'a str,
     context: &'a str,
     combine_span: Span,
+    body_file: Option<&'a str>,
 }
 
 /// Emit E304/E308 for `QualifiedFieldRef`s that don't match the merged
@@ -843,6 +853,7 @@ fn walk_for_unknown_refs(expr: &Expr, cx: CombineWalkContext<'_>, diags: &mut Ve
                     &parts[1],
                     carried,
                     cx.combine_span,
+                    cx.body_file,
                 );
                 if !diags
                     .iter()

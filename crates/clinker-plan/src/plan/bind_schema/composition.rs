@@ -543,6 +543,7 @@ fn bind_call(
         }
     };
     let mut scope_fixes: Vec<ScopeFix> = Vec::new();
+    let caller_body_file = current_body_file(bind_ctx);
     let admitted = build_input_port_rows(
         &PortAdmission {
             call: node_name,
@@ -553,6 +554,7 @@ fn bind_call(
             scope,
             failed_nodes,
             body_file: &resolved_path,
+            caller_body_file: caller_body_file.as_deref(),
             first_output_of: &first_output_of,
             in_body: bind_ctx.depth > 0,
             span,
@@ -666,17 +668,22 @@ fn bind_call(
     // slot before the ordinary body bind. Synthetic input-port Sources are
     // introduced later and deliberately do not appear in this inventory:
     // they receive parent records and do not open an external dataset.
-    let pending_source_requirements = match compile_body_source_requirements(
-        &body_file.nodes,
-        signature,
-        call_resources,
-        bind_ctx.resource_catalog,
-        node_name,
-        &resolved_path,
-        diags,
-    ) {
-        Some(requirements) => requirements,
-        None => return,
+    let pending_source_requirements = {
+        let from = diags.len();
+        let reqs = compile_body_source_requirements(
+            &body_file.nodes,
+            signature,
+            call_resources,
+            bind_ctx.resource_catalog,
+            node_name,
+            &resolved_path,
+            diags,
+        );
+        stamp_body_source_file(&mut diags[from..], &signature.source_path);
+        match reqs {
+            Some(requirements) => requirements,
+            None => return,
+        }
     };
 
     // 7c. Body nodes never flow through top-level config validation
@@ -692,18 +699,21 @@ fn bind_call(
         let violations = crate::config::pipeline::validate_node_configs(&body_file.nodes);
         if !violations.is_empty() {
             for violation in violations {
-                diags.push(Diagnostic::error(
-                    "E115",
-                    format!(
-                        "composition node {node_name:?}: body file {}: {}",
-                        author_path(&resolved_path),
-                        violation.message
-                    ),
-                    LabeledSpan::primary(
-                        span_for_node(&body_file.nodes[violation.node_index]),
-                        String::new(),
-                    ),
-                ));
+                diags.push(
+                    Diagnostic::error(
+                        "E115",
+                        format!(
+                            "composition node {node_name:?}: body file {}: {}",
+                            author_path(&resolved_path),
+                            violation.message
+                        ),
+                        LabeledSpan::primary(
+                            span_for_node(&body_file.nodes[violation.node_index]),
+                            String::new(),
+                        ),
+                    )
+                    .with_source_file(&signature.source_path),
+                );
             }
             return;
         }
@@ -727,14 +737,17 @@ fn bind_call(
                         crate::config::ConfigError::Validation(m) => m,
                         other => other.to_string(),
                     };
-                    diags.push(Diagnostic::error(
-                        "E115",
-                        format!(
-                            "composition node {node_name:?}: body file {}: {raw}",
-                            author_path(&resolved_path)
-                        ),
-                        LabeledSpan::primary(node_span, String::new()),
-                    ));
+                    diags.push(
+                        Diagnostic::error(
+                            "E115",
+                            format!(
+                                "composition node {node_name:?}: body file {}: {raw}",
+                                author_path(&resolved_path)
+                            ),
+                            LabeledSpan::primary(node_span, String::new()),
+                        )
+                        .with_source_file(&signature.source_path),
+                    );
                     has_csv_violation = true;
                 }
             };
@@ -819,15 +832,18 @@ fn bind_call(
             match crate::schema::load_source_schema(&path) {
                 Ok(inline) => resolved.push((idx, inline)),
                 Err(e) => {
-                    diags.push(Diagnostic::error(
-                        "E157",
-                        format!(
-                            "composition node {node_name:?}: body file {}: {node_label} declares \
-                             an external schema file {rel:?} that failed to load: {e}",
-                            author_path(&resolved_path)
-                        ),
-                        LabeledSpan::primary(span_for_node(spanned), String::new()),
-                    ));
+                    diags.push(
+                        Diagnostic::error(
+                            "E157",
+                            format!(
+                                "composition node {node_name:?}: body file {}: {node_label} declares \
+                                 an external schema file {rel:?} that failed to load: {e}",
+                                author_path(&resolved_path)
+                            ),
+                            LabeledSpan::primary(span_for_node(spanned), String::new()),
+                        )
+                        .with_source_file(&signature.source_path),
+                    );
                     return;
                 }
             }
@@ -879,7 +895,8 @@ fn bind_call(
                         String::new(),
                     ),
                 )
-                .with_help(fault.help),
+                .with_help(fault.help)
+                .with_source_file(&signature.source_path),
             );
             has_node_config_violation = true;
         }
@@ -901,7 +918,8 @@ fn bind_call(
                         String::new(),
                     ),
                 )
-                .with_help(fault.help),
+                .with_help(fault.help)
+                .with_source_file(&signature.source_path),
             );
             has_node_config_violation = true;
         }
@@ -1051,10 +1069,15 @@ fn bind_call(
         else {
             continue; // build_input_port_rows already diagnosed it
         };
+        let schema_line = signature
+            .inputs
+            .get(port_name)
+            .and_then(|decl| decl.schema_line);
         let origin = Arc::new(PortOrigin {
             call: Arc::from(node_name),
             port: Arc::from(port_name.as_str()),
             body_file: Arc::clone(&body_file_label),
+            schema_line,
         });
         let declared = signature
             .inputs
@@ -1094,15 +1117,18 @@ fn bind_call(
             let n_name = spanned.value.name();
             if !seen.insert(n_name) {
                 has_duplicate = true;
-                diags.push(Diagnostic::error(
-                    "E001",
-                    format!(
-                        "composition node {node_name:?}: body file {} declares \
-                         duplicate node name: {n_name:?}",
-                        author_path(&resolved_path)
-                    ),
-                    LabeledSpan::primary(span_for_node(spanned), String::new()),
-                ));
+                diags.push(
+                    Diagnostic::error(
+                        "E001",
+                        format!(
+                            "composition node {node_name:?}: body file {} declares \
+                             duplicate node name: {n_name:?}",
+                            author_path(&resolved_path)
+                        ),
+                        LabeledSpan::primary(span_for_node(spanned), String::new()),
+                    )
+                    .with_source_file(&signature.source_path),
+                );
             }
         }
         if has_duplicate {
@@ -1117,11 +1143,12 @@ fn bind_call(
     {
         let mut has_dotted = false;
         for spanned in &body_file.nodes {
-            if let Some(diag) = crate::config::pipeline::dotted_node_name_diagnostic(
+            if let Some(mut diag) = crate::config::pipeline::dotted_node_name_diagnostic(
                 spanned.value.name(),
                 LabeledSpan::primary(span_for_node(spanned), String::new()),
             ) {
                 has_dotted = true;
+                diag.set_source_file_if_unset(&signature.source_path);
                 diags.push(diag);
             }
         }
@@ -1179,6 +1206,7 @@ fn bind_call(
             &BodyBind {
                 call: node_name,
                 body_file: &resolved_path,
+                source_file: &signature.source_path,
                 shared_body,
                 nodes: &body_file.nodes,
                 node_ids: &body_node_ids,
@@ -1247,25 +1275,28 @@ fn bind_call(
                 output_node,
                 column,
             );
-            let (writer_span, writer_label) = match writer {
+            let (writer_span, writer_label, writer_file) = match writer {
                 Some(spanned) => (
                     span_for_node(spanned),
                     format!("node {:?} writes `{column}`", spanned.value.name()),
+                    Some(&signature.source_path),
                 ),
-                None => (span, "body creates this column".to_string()),
+                None => (span, "body creates this column".to_string(), None),
             };
-            diags.push(
-                Diagnostic::warning(
-                    "W101",
-                    format!(
-                        "composition {node_name:?} writes column `{column}` to output port \
-                         {port_name:?}, replacing the caller's `{column}`, which input port \
-                         {input:?} passes through undeclared"
-                    ),
-                    LabeledSpan::primary(writer_span, writer_label),
-                )
-                .with_help(w101_help(column, input, &author_path(&resolved_path))),
-            );
+            let mut warning = Diagnostic::warning(
+                "W101",
+                format!(
+                    "composition {node_name:?} writes column `{column}` to output port \
+                     {port_name:?}, replacing the caller's `{column}`, which input port \
+                     {input:?} passes through undeclared"
+                ),
+                LabeledSpan::primary(writer_span, writer_label),
+            )
+            .with_help(w101_help(column, input, &author_path(&resolved_path)));
+            if let Some(file) = writer_file {
+                warning.set_source_file_if_unset(file);
+            }
+            diags.push(warning);
         }
     }
 
@@ -1382,9 +1413,12 @@ fn bind_call(
         // re-mint), so the typed/combine entries the bind walk keyed by
         // this id resolve to the node lowered here.
         let node_id = body_node_ids[&n_name];
-        if let Some(mut plan_node) = crate::config::lower_node_to_plan_node(
+        let lower_from = diags.len();
+        let lowered = crate::config::lower_node_to_plan_node(
             n, node_id, body_span, artifacts, &lower_ctx, diags,
-        ) {
+        );
+        stamp_body_source_file(&mut diags[lower_from..], &signature.source_path);
+        if let Some(mut plan_node) = lowered {
             if let crate::plan::execution::PlanNode::Source {
                 resolved: Some(payload),
                 ..
@@ -2154,6 +2188,8 @@ pub(super) struct PortAdmission<'a> {
     pub(super) failed_nodes: &'a HashSet<String>,
     /// The composition file, as the author refers to it.
     pub(super) body_file: &'a Path,
+    /// The calling scope's composition file, if this call sits inside one.
+    pub(super) caller_body_file: Option<&'a str>,
     /// The first output port of the composition a `use:` path names.
     pub(super) first_output_of: &'a dyn Fn(&Path) -> Option<String>,
     /// Whether the calling scope is a composition body rather than the
@@ -2337,6 +2373,7 @@ pub(super) fn build_input_port_rows(
         source_nodes,
         scope,
         failed_nodes,
+        caller_body_file,
         span,
         ..
     } = admission;
@@ -2367,7 +2404,9 @@ pub(super) fn build_input_port_rows(
             let col_str = col_name.name.as_ref();
             // A nested call inside a body names each column its port
             // declares: one the enclosing port carries undeclared is E169.
-            if let Some(refused) = refuse_undeclared(upstream_row, call, col_str, span) {
+            if let Some(refused) =
+                refuse_undeclared(upstream_row, call, col_str, span, caller_body_file)
+            {
                 diags.push(refused);
                 has_errors = true;
                 continue;
@@ -3076,6 +3115,7 @@ fn enclosing_port_may_be_empty(
         call: outer,
         port: outer_port,
         body_file: outer_file,
+        ..
     } = carried.port.as_ref();
     let needed = port_column_type(declared);
     let possibly_empty = port_column_type(provided);
@@ -3793,6 +3833,8 @@ struct BodyBind<'a> {
     call: &'a str,
     /// The composition file, workspace-relative: which body this is.
     body_file: &'a Path,
+    /// On-disk path to the composition file whose lines body diagnostics index.
+    source_file: &'a Path,
     /// Whether `nodes` is the composition file as every call reads it, so a
     /// check of it can stand for another call's (no channel patch rewrote
     /// it for this call).
@@ -4028,6 +4070,7 @@ fn bind_body(
             body_schema_by_name,
             body_declared_multiple_by_name,
         );
+        stamp_body_source_file(&mut diags[checked_from..], bind.source_file);
         if !bind_ctx.in_provided_pass {
             record_passed(bind_ctx, check, &diags[checked_from..]);
         }
@@ -4057,6 +4100,7 @@ fn bind_body(
             &mut contract_rows,
             &mut contract_multiple,
         );
+        stamp_body_source_file(&mut diags[checked_from..], bind.source_file);
         artifacts.body_binds += scratch.body_binds;
         record_passed(bind_ctx, check, &diags[checked_from..]);
         diags[checked_from..]
@@ -4311,6 +4355,19 @@ pub(super) fn carry_into_caller_scope(
     out
 }
 
+/// Workspace-relative author path of the composition body currently being bound.
+pub(super) fn current_body_file(bind_ctx: &BindContext<'_>) -> Option<String> {
+    bind_ctx.use_path_stack.last().map(|p| author_path(p))
+}
+
+/// Stamp `source_file` onto any newly emitted body diagnostic that an inner
+/// scope has not already attributed to a more specific file.
+fn stamp_body_source_file(diags: &mut [Diagnostic], source_file: &Path) {
+    for diag in diags {
+        diag.set_source_file_if_unset(source_file);
+    }
+}
+
 /// E169 for `column` when `row` carries it through a composition port that
 /// does not declare it; `None` for any other name.
 ///
@@ -4322,9 +4379,16 @@ pub(super) fn refuse_undeclared(
     node: &str,
     column: &str,
     span: Span,
+    current_body_file: Option<&str>,
 ) -> Option<Diagnostic> {
     let (_, carried) = row.undeclared_carried(column)?;
-    Some(undeclared_column_diagnostic(node, column, carried, span))
+    Some(undeclared_column_diagnostic(
+        node,
+        column,
+        carried,
+        span,
+        current_body_file,
+    ))
 }
 
 /// [`refuse_undeclared`] for each of `names`, once per column. Returns
@@ -4334,6 +4398,7 @@ pub(super) fn refuse_undeclared_names<'a>(
     node: &str,
     names: impl IntoIterator<Item = &'a str>,
     span: Span,
+    current_body_file: Option<&str>,
     diags: &mut Vec<Diagnostic>,
 ) -> bool {
     let mut refused: Vec<&str> = Vec::new();
@@ -4341,7 +4406,7 @@ pub(super) fn refuse_undeclared_names<'a>(
         if refused.contains(&column) {
             continue;
         }
-        if let Some(d) = refuse_undeclared(row, node, column, span) {
+        if let Some(d) = refuse_undeclared(row, node, column, span, current_body_file) {
             refused.push(column);
             diags.push(d);
         }
@@ -4360,13 +4425,15 @@ pub(super) fn undeclared_column_diagnostic(
     column: &str,
     carried: &CarriedColumn,
     span: Span,
+    current_body_file: Option<&str>,
 ) -> Diagnostic {
     let PortOrigin {
         call,
         port,
         body_file,
+        schema_line,
     } = carried.port.as_ref();
-    Diagnostic::error(
+    let mut diag = Diagnostic::error(
         "E169",
         format!(
             "composition {call:?} uses column `{column}` in node {node:?}, but its input \
@@ -4376,7 +4443,17 @@ pub(super) fn undeclared_column_diagnostic(
         ),
         LabeledSpan::primary(span, format!("uses `{column}`")),
     )
-    .with_help(e169_help(column, port, body_file))
+    .with_help(e169_help(column, port, body_file));
+    if let Some(line) = *schema_line
+        && line > 0
+        && current_body_file.is_some_and(|current| current == body_file.as_ref())
+    {
+        diag = diag.with_secondary(LabeledSpan::new(
+            Span::line_only(line),
+            Some(format!("input port `{port}` schema declared here")),
+        ));
+    }
+    diag
 }
 
 /// The help E169 gives for `column` of input port `port` of the
@@ -4442,6 +4519,9 @@ pub(super) struct ResolveSite<'a> {
     pub(super) node: &'a str,
     pub(super) context: &'a str,
     pub(super) span: Span,
+    /// Workspace-relative author path of the composition body being bound,
+    /// used to guard E169 secondary spans against cross-file mismatches.
+    pub(super) body_file: Option<&'a str>,
 }
 
 /// Resolve `program`'s names against `row`, as [`cxl::resolve`] does, with
@@ -4464,6 +4544,7 @@ pub(super) fn resolve_against_row(
         node,
         context,
         span,
+        body_file,
     } = site;
     struct FieldRefs(Vec<(cxl::lexer::Span, Box<str>)>);
     impl cxl::analyzer::visitor::Visitor for FieldRefs {
@@ -4504,7 +4585,7 @@ pub(super) fn resolve_against_row(
                 Some(name) => {
                     if !refused.contains(&name.as_ref()) {
                         refused.push(name);
-                        out.extend(refuse_undeclared(row, node, name, span));
+                        out.extend(refuse_undeclared(row, node, name, span, body_file));
                     }
                 }
                 None => other.push(failure),
@@ -4664,7 +4745,13 @@ impl BodyReads {
     /// undeclared. A qualified reference is checked against the input its
     /// qualifier names when the row has one, and by its bare name otherwise,
     /// which is the column the runtime reads.
-    pub(super) fn refused(&self, row: &Row, node: &str, span: Span) -> Vec<Diagnostic> {
+    pub(super) fn refused(
+        &self,
+        row: &Row,
+        node: &str,
+        span: Span,
+        current_body_file: Option<&str>,
+    ) -> Vec<Diagnostic> {
         let mut seen: Vec<(Option<&str>, &str)> = Vec::new();
         let mut out = Vec::new();
         for (qualifier, name) in &self.unresolved {
@@ -4677,10 +4764,19 @@ impl BodyReads {
                 continue;
             }
             let refused = match qualified_input {
-                Some(qualifier) => row
-                    .undeclared_carried_qualified(qualifier, name)
-                    .map(|(_, carried)| undeclared_column_diagnostic(node, name, carried, span)),
-                None => refuse_undeclared(row, node, name, span),
+                Some(qualifier) => {
+                    row.undeclared_carried_qualified(qualifier, name)
+                        .map(|(_, carried)| {
+                            undeclared_column_diagnostic(
+                                node,
+                                name,
+                                carried,
+                                span,
+                                current_body_file,
+                            )
+                        })
+                }
+                None => refuse_undeclared(row, node, name, span, current_body_file),
             };
             if let Some(diag) = refused {
                 seen.push(key);

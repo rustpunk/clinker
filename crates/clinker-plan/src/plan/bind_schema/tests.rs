@@ -111,7 +111,7 @@ fn a_field_request_is_refused_against_a_closed_row_and_left_to_run_time_on_an_op
     let cxl_span = cxl::lexer::Span::new(0, 0);
 
     let closed = Row::closed(columns.clone(), cxl_span);
-    let refused = log_field_diagnostics("observe", &directives, &closed, Span::line_only(1));
+    let refused = log_field_diagnostics("observe", &directives, &closed, Span::line_only(1), None);
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert_eq!(refused[0].code, "E374");
     assert!(
@@ -122,7 +122,7 @@ fn a_field_request_is_refused_against_a_closed_row_and_left_to_run_time_on_an_op
 
     let open = Row::open(columns, cxl_span, cxl::typecheck::row::TailVarId(0));
     assert!(
-        log_field_diagnostics("observe", &directives, &open, Span::line_only(1)).is_empty(),
+        log_field_diagnostics("observe", &directives, &open, Span::line_only(1), None).is_empty(),
         "a column arriving through an open port is not the planner's to refuse"
     );
 }
@@ -283,6 +283,7 @@ nodes:
                 text: "emit q = v",
 
                 authored: Authored::Program,
+                body_file: None,
             },
             row,
             AggregateMode::Row,
@@ -344,6 +345,7 @@ fn a_carried_column_whose_port_was_not_fed_is_an_internal_error() {
         call: Arc::from("inner"),
         port: Arc::from("pb"),
         body_file: Arc::from("inner.comp.yaml"),
+        schema_line: None,
     });
     let columns: IndexMap<QualifiedField, Type> = [
         (QualifiedField::bare("v"), Type::Int),
@@ -441,6 +443,7 @@ fn a_port_reading_a_rowless_node_that_did_not_fail_is_still_refused() {
                 scope: &config.nodes,
                 failed_nodes,
                 body_file: Path::new("compositions/c.comp.yaml"),
+                caller_body_file: None,
                 first_output_of: &|_| None,
                 in_body: false,
                 span: Span::SYNTHETIC,
@@ -504,6 +507,7 @@ fn a_port_column_the_upstream_holds_twice_is_told_what_to_change() {
             scope: &config.nodes,
             failed_nodes: &HashSet::new(),
             body_file: Path::new("compositions/c.comp.yaml"),
+            caller_body_file: None,
             first_output_of: &|_| None,
             in_body: false,
             span: Span::SYNTHETIC,
@@ -527,6 +531,7 @@ fn a_read_names_only_the_column_the_type_checker_reads_it_as() {
         call: Arc::from("call"),
         port: Arc::from("pa"),
         body_file: Arc::from("c.comp.yaml"),
+        schema_line: None,
     });
     let carried = |access| ColumnMark::Carried(CarriedColumn::new(Arc::clone(&origin), access));
     let read = |qualifier: Option<&str>, name: &str| FieldRead {
