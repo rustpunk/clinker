@@ -15,18 +15,19 @@ A configured input, output, schema, or module path failed Clinker's filesystem c
 # Rejected: parent-directory traversal escapes the base directory
 nodes:
   - type: source
-    id: src
+    name: src
     config:
       name: orders
       type: csv
       path: ../outside/orders.csv
       schema:
         - name: id
-          type: integer
+          type: int
   - type: sink
-    id: out
-    inputs: [src]
+    name: out
+    input: src
     config:
+      name: out
       type: csv
       path: out/orders.csv
 ```
@@ -37,18 +38,19 @@ Corrected:
 ```yaml
 nodes:
   - type: source
-    id: src
+    name: src
     config:
       name: orders
       type: csv
       path: ./orders.csv
       schema:
         - name: id
-          type: integer
+          type: int
   - type: sink
-    id: out
-    inputs: [src]
+    name: out
+    input: src
     config:
+      name: out
       type: csv
       path: ./out/orders.csv
 ```
