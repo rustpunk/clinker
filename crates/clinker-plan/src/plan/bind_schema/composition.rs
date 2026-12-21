@@ -3310,7 +3310,7 @@ pub(super) struct BodyInputFaults {
 /// A fix one of [`body_input_diagnostics`]' errors would print: node
 /// `node` reading one of `candidates` through its `input:` line. It is
 /// printed only when the body, edited so, binds `targets` without the error
-/// (see [`check_body_input_fix`]).
+/// (see [`check_body_input_fixes`]).
 pub(super) struct BodyInputFix {
     /// The diagnostic's index in the diagnostics list.
     diag: usize,
@@ -3566,56 +3566,66 @@ fn reads_through_one_input_line_or_is(
             .is_some_and(|spanned| reads_through_one_input_line(&spanned.value))
 }
 
-/// Show the `input:` line of `fix` in place of its diagnostic's sentence
-/// when the body, edited so, binds the nodes the fix is for without the
-/// error and without an error the bind did not already raise.
-pub(super) fn check_body_input_fix(
-    fix: BodyInputFix,
+/// Show the `input:` line of each fix in `fixes` in place of its diagnostic's
+/// sentence when the body, edited so, binds the nodes the fix is for without
+/// the error and without an error the bind did not already raise.
+///
+/// Shares a single [`MAX_FIX_TRIALS`] budget across all fixes in the list.
+pub(super) fn check_body_input_fixes(
+    fixes: Vec<BodyInputFix>,
     nodes: &[Spanned<PipelineNode>],
     diags: &mut [Diagnostic],
     bind_ctx: &mut BindContext<'_>,
     artifacts: &CompileArtifacts,
     schema_by_name: &HashMap<String, Row>,
     declared_multiple_by_name: &HashMap<String, BTreeSet<String>>,
-    remaining_trials: &mut usize,
 ) {
-    let BodyInputFix {
-        diag,
-        node,
-        candidates,
-        targets,
-        lead,
-    } = fix;
-    let targets: Vec<&str> = targets.iter().map(String::as_str).collect();
-    let Some(plain) = diags[diag].help.clone() else {
-        return;
-    };
-    let offered = candidates
-        .into_iter()
-        .take(*remaining_trials)
-        .filter_map(|candidate| {
-            let edited = with_single_input(&nodes[node], &candidate)?;
-            Some((
-                crate::plan::fix_offer::PasteFix::new(lead.clone(), format!("input: {candidate}")),
-                edited,
-            ))
+    let mut remaining_trials = MAX_FIX_TRIALS;
+    for fix in fixes {
+        if remaining_trials == 0 {
+            break;
+        }
+        let BodyInputFix {
+            diag,
+            node,
+            candidates,
+            targets,
+            lead,
+        } = fix;
+        let targets: Vec<&str> = targets.iter().map(String::as_str).collect();
+        let Some(plain) = diags[diag].help.clone() else {
+            continue;
+        };
+        let offered = candidates
+            .into_iter()
+            .take(remaining_trials)
+            .filter_map(|candidate| {
+                let edited = with_single_input(&nodes[node], &candidate)?;
+                Some((
+                    crate::plan::fix_offer::PasteFix::new(
+                        lead.clone(),
+                        format!("input: {candidate}"),
+                    ),
+                    edited,
+                ))
+            });
+        let help = crate::plan::fix_offer::offer_fix(plain, "", offered, |edited| {
+            remaining_trials = remaining_trials.saturating_sub(1);
+            let tried = trial_scope(
+                &ScopeTrial {
+                    scope: nodes,
+                    edits: std::slice::from_ref(edited),
+                    targets: &targets,
+                },
+                bind_ctx,
+                artifacts,
+                schema_by_name,
+                declared_multiple_by_name,
+            );
+            crate::plan::fix_offer::fix_resolves(&diags[diag], diags, &tried)
         });
-    let help = crate::plan::fix_offer::offer_fix(plain, "", offered, |edited| {
-        *remaining_trials = remaining_trials.saturating_sub(1);
-        let tried = trial_scope(
-            &ScopeTrial {
-                scope: nodes,
-                edits: std::slice::from_ref(edited),
-                targets: &targets,
-            },
-            bind_ctx,
-            artifacts,
-            schema_by_name,
-            declared_multiple_by_name,
-        );
-        crate::plan::fix_offer::fix_resolves(&diags[diag], diags, &tried)
-    });
-    diags[diag].help = Some(help);
+        diags[diag].help = Some(help);
+    }
 }
 
 /// Pick a relay node name starting from `base` that does not collide with

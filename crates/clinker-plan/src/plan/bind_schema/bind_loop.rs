@@ -2,8 +2,8 @@
 
 use super::combine::{CombineNodeBinding, bind_combine};
 use super::composition::{
-    BodyInputFix, BodyInputs, MAX_FIX_TRIALS, bind_order, body_input_diagnostics,
-    check_body_input_fix, node_input_names, refuse_undeclared, refuse_undeclared_names,
+    BodyInputFix, BodyInputs, bind_order, body_input_diagnostics, check_body_input_fixes,
+    node_input_names, refuse_undeclared, refuse_undeclared_names,
 };
 use super::composition::{CompositionBindParams, bind_composition};
 use super::envelope_and_propagate::{
@@ -1098,22 +1098,15 @@ pub(super) fn bind_schema_inner(
     // Each fix a body input diagnostic would print is shown only once the
     // body, edited as it says, binds without the error.
     if !bind_ctx.verifying {
-        let mut remaining_trials = MAX_FIX_TRIALS;
-        for fix in body_fixes {
-            if remaining_trials == 0 {
-                break;
-            }
-            check_body_input_fix(
-                fix,
-                nodes,
-                diags,
-                bind_ctx,
-                artifacts,
-                schema_by_name,
-                declared_multiple_by_name,
-                &mut remaining_trials,
-            );
-        }
+        check_body_input_fixes(
+            body_fixes,
+            nodes,
+            diags,
+            bind_ctx,
+            artifacts,
+            schema_by_name,
+            declared_multiple_by_name,
+        );
     }
 
     // Inside a composition body every bound row must carry its marks: a
