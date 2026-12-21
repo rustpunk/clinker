@@ -515,6 +515,12 @@ fn windows_argument_quoting_round_trips_through_cmd() {
     ];
     let output_dir = tempfile::tempdir().expect("temporary output directory");
     let output_path = output_dir.path().join("argv.json");
+    let probe_name = format!(
+        "{}::windows_argument_probe",
+        module_path!()
+            .strip_prefix("clinker::")
+            .unwrap_or(module_path!())
+    );
     let mut argv = vec![
         std::env::current_exe()
             .expect("current test executable")
@@ -522,7 +528,7 @@ fn windows_argument_quoting_round_trips_through_cmd() {
             .into_string()
             .expect("test executable path should be Unicode"),
         "--exact".to_owned(),
-        "tests::windows_argument_probe".to_owned(),
+        probe_name.clone(),
         "--ignored".to_owned(),
         "--".to_owned(),
     ];
@@ -539,10 +545,12 @@ fn windows_argument_quoting_round_trips_through_cmd() {
         .env("CLINKER_ARGV_PROBE_OUTPUT", &output_path)
         .output()
         .expect("cmd.exe should launch the argv probe");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "argv probe failed: {stderr}");
     assert!(
-        output.status.success(),
-        "argv probe failed: {}",
-        String::from_utf8_lossy(&output.stderr)
+        stdout.contains("1 passed"),
+        "expected exact filter `{probe_name}` to run 1 test, stdout was: {stdout}"
     );
     let actual: Vec<String> = serde_json::from_slice(
         &std::fs::read(output_path).expect("argv probe should write its captured arguments"),

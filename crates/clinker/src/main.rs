@@ -29,13 +29,15 @@ use cli::attempts::run_attempts;
 pub(crate) use cli::channels::{catalog_pipeline_id, diag_message, run_channels_lint};
 use cli::channels::{run_channels_group_members, run_channels_label_set, run_channels_resolve};
 use cli::config_cmd::run_config;
+#[cfg(any(not(feature = "otlp"), feature = "lineage"))]
+pub(crate) use cli::diagnostics::observability_configuration_error;
 #[cfg(feature = "lineage")]
 use cli::diagnostics::observability_delivery_error;
+pub(crate) use cli::diagnostics::resolve_compile_anchor;
 use cli::diagnostics::{
     AlreadyReported, classify_pipeline_error, is_explicit_cancellation, pipeline_error_exit_code,
     render_pipeline_error,
 };
-pub(crate) use cli::diagnostics::{observability_configuration_error, resolve_compile_anchor};
 use cli::explain::run_explain;
 use cli::run::{run, run_metrics};
 

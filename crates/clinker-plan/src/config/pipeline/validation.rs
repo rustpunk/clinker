@@ -10,6 +10,9 @@ use super::lineage_and_doc::{
 use super::{PipelineConfig, reserved_names_for};
 use crate::yaml::Spanned;
 use clinker_core_types::QuoteName;
+// Default `fNN`/`eNN` ceilings each reader enforces, referenced by the HL7
+// split-field reachability check and the `$doc` positional-bound validation
+// so the planner's bounds cannot drift from the reader's own constants.
 use clinker_format::HL7_DEFAULT_MAX_FIELDS;
 use std::collections::HashMap;
 
