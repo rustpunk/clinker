@@ -123,6 +123,13 @@ pub(crate) fn orchestrate(
         ctx.commit_step_path = CommitStepPath::FastPath;
         commit_correlation_buffers(ctx, current_dag)
     };
+    match &result {
+        Ok(()) => ctx.operator_signal_carry.close_converged(),
+        Err(err) if crate::executor::preparation::is_explicit_cancellation(err) => {
+            ctx.operator_signal_carry.close_interrupted();
+        }
+        Err(_) => ctx.operator_signal_carry.close_failed(),
+    }
     ctx.parked_generations.borrow_mut().release_all();
     #[cfg(test)]
     COMMIT_OBSERVATION.with(|observed| {

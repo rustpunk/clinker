@@ -449,7 +449,7 @@ fn deliveries_match_across_resident_and_forced_spill_fanout() {
 #[test]
 fn deliveries_state_retains_row_and_terminal_consumer_identity() {
     let compact = |source: &str| source.split_whitespace().collect::<String>();
-    let dispatch = compact(include_str!("../src/executor/dispatch.rs"));
+    let dispatch = compact(include_str!("../src/executor/dispatch/context.rs"));
     let streaming = compact(include_str!("../src/executor/streaming.rs"));
     let output = compact(include_str!("../src/executor/sink_dispatch.rs"));
     let correlation = compact(include_str!("../src/executor/correlation_dispatch.rs"));

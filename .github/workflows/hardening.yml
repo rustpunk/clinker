@@ -1,0 +1,94 @@
+name: Hardening
+
+on:
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  miri:
+    name: Miri
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
+        with:
+          toolchain: nightly-2026-12-01
+          components: miri
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Run Miri on clinker-record and clinker-format reserved tests
+        run: |
+          cargo +nightly-2026-12-01 miri test --locked -p clinker-record --lib
+          cargo +nightly-2026-12-01 miri test --locked -p clinker-format --lib reserved
+
+  fuzz-smoke:
+    name: Fuzz smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
+        with:
+          toolchain: "1.91"
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
+        with:
+          toolchain: nightly-2026-12-01
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: |
+            fuzz
+            fuzz/cargo-fuzz
+      - name: Run offline corpus and mutation smoke tests
+        run: |
+          cargo +1.91 fetch --manifest-path fuzz/Cargo.toml --locked
+          cargo +1.91 test --manifest-path fuzz/Cargo.toml --locked --offline
+      - name: Install cargo-fuzz
+        run: cargo +nightly-2026-12-01 install cargo-fuzz --version 0.13.2 --locked
+      - name: Fetch locked cargo-fuzz dependencies
+        run: cargo +nightly-2026-12-01 fetch --manifest-path fuzz/cargo-fuzz/Cargo.toml --locked
+      - name: Run bounded libFuzzer smoke on yaml_config
+        run: cargo +nightly-2026-12-01 fuzz run --fuzz-dir fuzz/cargo-fuzz yaml_config fuzz/corpus/yaml -- -max_total_time=30
+      - name: Run bounded libFuzzer smoke on cxl_pipeline
+        run: cargo +nightly-2026-12-01 fuzz run --fuzz-dir fuzz/cargo-fuzz cxl_pipeline fuzz/corpus/cxl -- -max_total_time=30
+      - name: Run bounded libFuzzer smoke on edi_readers
+        run: cargo +nightly-2026-12-01 fuzz run --fuzz-dir fuzz/cargo-fuzz edi_readers fuzz/corpus/edi -- -max_total_time=30
+      - name: Run bounded libFuzzer smoke on tabular_readers
+        run: cargo +nightly-2026-12-01 fuzz run --fuzz-dir fuzz/cargo-fuzz tabular_readers fuzz/corpus/tabular -- -max_total_time=30
+      - name: Upload fuzz artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: fuzz-artifacts
+          path: fuzz/cargo-fuzz/artifacts/
+          if-no-files-found: ignore
+
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # v1
+        with:
+          toolchain: "1.91"
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - name: Install cargo-llvm-cov
+        run: cargo install cargo-llvm-cov --version 0.9.4 --locked
+      - name: Generate workspace library coverage summary
+        run: cargo llvm-cov --locked --workspace --lib --summary-only

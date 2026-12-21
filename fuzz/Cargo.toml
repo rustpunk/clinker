@@ -1,0 +1,20 @@
+[package]
+name = "clinker-fuzz"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Detached offline fuzzing targets and corpus smoke tests for Clinker"
+publish = false
+
+# Standalone workspace root so this crate and its lockfile stay isolated from
+# the main Clinker workspace graph and pure-Rust Cargo.lock.
+[workspace]
+
+[dependencies]
+clinker-core-types = { path = "../crates/clinker-core-types" }
+clinker-format = { path = "../crates/clinker-format" }
+clinker-plan = { path = "../crates/clinker-plan" }
+clinker-record = { path = "../crates/clinker-record" }
+cxl = { path = "../crates/cxl" }
+indexmap = { version = "2", features = ["serde"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }

@@ -6,6 +6,11 @@ exclude = [
     # Compiles C on purpose, as the negative control for the no-C-toolchain gate.
     # Excluded so it never enters this workspace's graph, lockfile, or `cargo tree`.
     "tools/no-c-gate-fixture",
+    # Detached fuzzing harness and its libFuzzer entrypoint. Excluded so
+    # `libfuzzer-sys`'s C++ runtime never touches Clinker's pure-Rust workspace
+    # graph, `Cargo.lock`, or `no-c-toolchain` gate.
+    "fuzz",
+    "fuzz/cargo-fuzz",
 ]
 members = [
     "crates/clinker-record",

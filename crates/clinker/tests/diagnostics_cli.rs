@@ -170,10 +170,12 @@ fn unknown_codes_and_conflicting_or_absent_modes_fail() {
 }
 
 #[test]
-fn registered_code_without_detail_page_still_succeeds() {
+fn retired_code_e376_serves_its_detail_page() {
     let output = success(&["explain", "--code", "E376"]);
     assert!(output.contains("Code: E376"));
-    assert!(output.contains("Detail page: none"));
+    assert!(output.contains("Status: retired-reserved"));
+    assert!(output.contains("Detail page:"));
+    assert!(!output.contains("Detail page: none"));
     assert!(!output.contains("unknown diagnostic"));
 }
 

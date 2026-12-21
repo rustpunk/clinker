@@ -22,7 +22,6 @@ use clinker_format::traits::FormatReader;
 use clinker_format::x12::reader::{X12Reader, X12ReaderConfig};
 use clinker_format::xml::reader::{NamespaceMode, XmlReader, XmlReaderConfig};
 use clinker_format::{Column, NumericObserver, SourceSchema};
-use clinker_plan::config::PipelineConfig;
 use clinker_plan::error::PipelineError;
 
 use super::context::SourceRuntimePolicy;
@@ -797,72 +796,24 @@ pub(super) fn join_source_workers_after_failure(workers: impl IntoIterator<Item 
     }
 }
 
-/// Ingest a Source's records into a bounded
+/// Ingest one retained Source body into a bounded
 /// [`SourceIngestChannel`](crate::executor::source_stream::SourceIngestChannel)
-/// so the dispatch loop drains the paired crossbeam `Receiver` via
-/// `recv`. Used uniformly by every declared Source — no primary
-/// asymmetry.
+/// through the common finite reader path so the dispatch loop drains the paired
+/// crossbeam `Receiver` via `recv`. Used uniformly by top-level and
+/// composition-body Sources — no primary asymmetry.
 ///
-/// Each ingested record is widened with two tail engine-stamped
-/// columns:
+/// Each ingested record is widened with two tail engine-stamped columns:
 ///
-/// - `$source.file` (`FieldMetadata::SourceFile`) — per-record
-///   originating file `Arc<str>` from
-///   `MultiFileFormatReader::current_source_file()`.
-/// - `$source.name` (`FieldMetadata::SourceName`) — per-record
-///   originating Source-node name as a shared `Arc<str>`. One Arc per
-///   Source, cloned by every record from that Source — the runtime
-///   cost is one Arc bump per ingested row.
+/// - `$source.file` (`FieldMetadata::SourceFile`) — per-record originating
+///   file `Arc<str>` from `MultiFileFormatReader::current_source_file()`.
+/// - `$source.name` (`FieldMetadata::SourceName`) — per-record originating
+///   Source-node name as a shared `Arc<str>`.
 ///
-/// Stamping at ingest lets `$source.file` / `$source.path` /
-/// `$source.name` resolution survive Merge / Combine downstream
-/// without external row-keyed arrays. `counters.total_count`
-/// increments per record so every source contributes to the
-/// pipeline-wide total.
-pub(super) fn ingest_source(
-    src_cfg: clinker_plan::config::SourceConfig,
-    input: crate::source::SourceInput,
-    config: PipelineConfig,
-    stream: crate::executor::source_stream::SourceIngestChannel,
-    shutdown_token: Option<crate::pipeline::shutdown::ShutdownToken>,
-    progress: Option<crate::progress::RunProgress>,
-    source_runtime: SourceRuntimePolicy,
-) -> Result<IngestTaskOutcome, PipelineError> {
-    use clinker_plan::config::PipelineNode;
-
-    let body = config
-        .nodes
-        .iter()
-        .find_map(|node| match &node.value {
-            PipelineNode::Source { header, config } if header.name == src_cfg.name => {
-                Some(config.clone())
-            }
-            _ => None,
-        })
-        .ok_or_else(|| {
-            PipelineError::Config(clinker_plan::config::ConfigError::Validation(format!(
-                "source {} not found in the compiled plan while building its reader",
-                src_cfg.name.quoted_name()
-            )))
-        })?;
-    ingest_source_body(
-        body,
-        input,
-        stream,
-        shutdown_token,
-        progress,
-        source_runtime,
-    )
-}
-
-/// Ingest one retained Source body through the common finite reader path.
-///
-/// Composition bodies call this entry because their Sources do not appear in
-/// the top-level [`PipelineConfig`]. The caller must supply the planner-retained
-/// resolved body; this function never reconstructs schema or reader policy.
-/// Explicit reader cancellation becomes an interrupted outcome retaining progress,
-/// before either caller observes the Source lifecycle. Other failures retain
-/// their original evidence even when shutdown has also been requested.
+/// The caller must supply the planner-retained resolved body; this function
+/// never reconstructs schema or reader policy. Explicit reader cancellation
+/// becomes an interrupted outcome retaining progress, before either caller
+/// observes the Source lifecycle. Other failures retain their original
+/// evidence even when shutdown has also been requested.
 pub(super) fn ingest_source_body(
     body: clinker_plan::config::pipeline_node::SourceBody,
     input: crate::source::SourceInput,
@@ -978,7 +929,7 @@ fn ingest_source_body_inner(
 /// completion, widening every record with the `$source.*` engine-stamped
 /// tail columns, emitting document-boundary punctuation, observing
 /// event-time watermarks, and pushing into `stream`. Shared by both the
-/// file and non-file ingest arms — see [`ingest_source`].
+/// file and non-file ingest arms — see [`ingest_source_body`].
 ///
 /// `stream` is dropped last, on every return: the reader and everything else
 /// this body holds in the Source's name are released before its sender. The

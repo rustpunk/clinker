@@ -1,0 +1,24 @@
+pipeline:
+  name: sample
+nodes:
+  - type: source
+    name: in
+    config:
+      name: in
+      type: csv
+      path: input.csv
+      schema:
+        - { name: id, type: int }
+  - type: transform
+    name: pass
+    input: in
+    config:
+      cxl: |
+        emit id = id
+  - type: sink
+    name: out
+    input: pass
+    config:
+      name: out
+      type: csv
+      path: output.csv

@@ -70,19 +70,14 @@ distortion checks above. Phase 5 / PERF-07 owns the repair and evidence. See
 
 `CompiledPlan` currently retains an `ExecutionPlanDag`, bound composition
 bodies, statistics, provenance, hashes, and resolved schemas, and public
-executor methods accept `&CompiledPlan`. The main run entry point nevertheless
-passes `plan.config()` into the shared execution path and recompiles before
-dispatch. A borrowed plan survives the call, but that is not sequential
-no-recompile reuse.
+executor methods accept `&CompiledPlan` and execute those stored artifacts
+directly without recompiling (D-01, D-02, D-05, D-06), supporting sequential
+in-process reuse.
 
-D-01 through D-11 lock the supplied compiled artifacts as the future
-authoritative runtime input, permit only an enumerated runtime envelope to
-refresh, and assign direct execution plus sequential in-process reuse to
-Phase 5 / PERF-01. No versioned persistent compiled-plan cache, semantic input
-fingerprint, pre-effect lookup, integrity envelope, or source-map refresh path
-exists today. Persistent caching remains deferred until direct stored-plan
-execution is correct; missing, stale, incompatible, or corrupt entries must
-eventually safe-miss rather than execute.
+No versioned persistent compiled-plan cache, pre-effect lookup, integrity
+envelope, or source-map refresh path exists yet (D-07 through D-11 remain
+deferred to Phase 5 / PERF-01). Missing, stale, incompatible, or corrupt
+persistent entries must eventually safe-miss rather than execute.
 
 The in-memory CXL, benchmark-data, staging, and window caches described below
 are current local caches. None is evidence that the D-01 through D-11
@@ -327,6 +322,7 @@ Do not edit unsafe performance code without reading the local safety comments, s
 
 - This page did not run Criterion measurements; it documents available benchmark entry points and source-level performance assumptions.
 - Existing allocation measurements remain untrusted under D-21, and direct or
-  persistent compiled-plan reuse remains Phase 5 work under D-01 through D-11.
+  persistent compiled-plan caching (D-07 through D-11) remains Phase 5 work
+  (direct in-process execution under D-01, D-02, D-05, and D-06 has landed).
 - Existing docs under `docs/user` and `docs/engine` contain useful context, but source comments, manifests, benches, and tests were treated as primary evidence.
 - Future agents should profile before changing algorithms or memory models, especially in transform/CXL eval, record/value storage, combine joins, memory arbitration, spill, and format IO.

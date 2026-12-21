@@ -101,166 +101,170 @@ where
     };
     #[cfg(not(any(test, feature = "test-utils")))]
     let RouteDispatchContext::Live(ctx) = ctx.into();
-    // Body-context Routes that consume an input port have no
-    // predecessor in the body's mini-DAG — the records are
-    // seeded into this node's own buffer at composition entry.
-    // Check own buffer first, fall back to predecessor.
-    let predecessors: Vec<NodeIndex> = current_dag
-        .graph
-        .neighbors_directed(node_idx, Direction::Incoming)
-        .collect();
-    let authored_input = ctx
-        .current_body_node_input_refs
-        .as_ref()
-        .and_then(|refs| refs.get(name.as_str()))
-        .and_then(|refs| refs.first())
-        .map(String::as_str);
-    let own_key = NodeBufferKey::from(node_idx);
-    let (input_key, producer_name, producer_port): (NodeBufferKey, String, Option<String>) =
-        if ctx.walk_reclaim.borrow().slots().contains_buffer(&own_key) {
-            let (producer, port) = authored_input
-                .and_then(|input| input.split_once('.'))
-                .map_or(
-                    (authored_input.unwrap_or("composition input"), None),
-                    |(p, port)| (p, Some(port)),
-                );
-            (own_key, producer.to_string(), port.map(str::to_string))
-        } else if let Some(&pred) = predecessors.first() {
-            let port = current_dag
-                .graph
-                .find_edge(pred, node_idx)
-                .and_then(|edge| current_dag.graph.edge_weight(edge))
-                .and_then(|edge| edge.producer_port.as_deref());
-            (
-                NodeBufferKey::with_port(pred, port),
-                current_dag.graph[pred].name().to_string(),
-                port.map(str::to_string),
-            )
-        } else {
-            (
-                own_key,
-                authored_input.unwrap_or("composition input").to_string(),
-                None,
-            )
-        };
-    let input_buffer = require_node_buffer_input(
-        ctx,
-        input_key,
-        name,
-        &producer_name,
-        producer_port.as_deref(),
-    )?;
-    let (input_buffer, _input_reservation) =
-        input_buffer.into_materialized_parts(&ctx.memory_budget, name)?;
-    let (input_records, input_puncts): (
-        Vec<(Record, crate::executor::stream_event::SourceRowId)>,
-        Vec<crate::executor::stream_event::Punctuation>,
-    ) = input_buffer.drain_split()?;
-
-    if let Some(expected) = current_dag.graph[node_idx]
-        .expected_input_schema_in(current_dag)
-        .cloned()
-    {
-        let upstream_name = predecessors
-            .first()
-            .map(|&i| current_dag.graph[i].name().to_string())
-            .unwrap_or_default();
-        for (record, _) in &input_records {
-            check_input_schema(&expected, record.schema(), name, "route", &upstream_name)?;
-        }
-    }
-
-    // Map each branch output port to the successor(s) that draw from it.
-    //
-    // The producer-port tag on each outgoing edge is the single source
-    // of truth: the planner stamps `PlanEdge.producer_port` with the
-    // branch (or `default`) name the consumer referenced as
-    // `<route>.<branch>`, so resolution is a direct walk of the live
-    // edge graph — no re-parsing of `config.nodes` input refs and no
-    // dependence on the route-name spelling. A branch may fan to more
-    // than one consumer, so each port maps to a `Vec` of successors.
-    use petgraph::visit::EdgeRef;
-    let mut branch_to_succ: HashMap<&str, Vec<NodeIndex>> = HashMap::new();
-    for edge in current_dag
-        .graph
-        .edges_directed(node_idx, Direction::Outgoing)
-    {
-        if let Some(port) = edge.weight().producer_port.as_deref() {
-            branch_to_succ.entry(port).or_default().push(edge.target());
-        }
-    }
-
-    // Records matched to each consumer-bearing branch (producer output port),
-    // keyed by branch name. Keeping records per port — rather than unioned per
-    // successor — lets a predecessor-slot reader (Merge / Combine) that draws
-    // several branches of this Route drain each port's slot separately.
-    let mut branch_records: HashMap<
-        String,
-        Vec<(Record, crate::executor::stream_event::SourceRowId)>,
-    > = HashMap::new();
-    for branch in branch_to_succ.keys() {
-        branch_records.insert((*branch).to_string(), Vec::new());
-    }
-
-    // Build the per-record evaluator bundle off the node's own typed branch
-    // programs. Each Route node carries its own conditions, so a body Route and
-    // a same-named top-level Route resolve independently — there is no shared
-    // by-name lookup to collide in. Owning `route` locally for the record loop
-    // keeps its `&mut`-mutated state (regex caches, evaluator counters)
-    // consistent across records without a take/restore against shared context.
-    let mut route = CompiledRoute::from_node(name, branches, branch_programs, default, mode)?;
-    for (i, (record, rn)) in input_records.into_iter().enumerate() {
-        // Poll the shutdown flag every 1024 records so a long
-        // Route chain terminates promptly on SIGINT. Same
-        // chunk-boundary cadence the Transform arm uses.
-        if i > 0 && i.is_multiple_of(1024) {
-            ctx.check_shutdown()?;
-        }
-        let source_file_arc = source_file_arc_of(&record);
-        let source_name_arc = source_name_arc_of(&record);
-        let eval_ctx =
-            ctx.eval_ctx_for_record(&source_file_arc, &source_name_arc, rn, record.doc_ctx());
-
-        let route_result = {
-            let _guard = ctx.route_timer.guard();
-            route.evaluate(&record, &eval_ctx)
-        };
-        match route_result {
-            Ok(targets) => {
-                for target in &targets {
-                    if let Some(buf) = branch_records.get_mut(target.as_str()) {
-                        buf.push((record.clone(), rn));
-                    }
-                    // Exclusive mode: stop after first match
-                    if mode == clinker_plan::config::RouteMode::Exclusive {
-                        break;
-                    }
-                }
-                advance_cursor(ctx, &source_name_arc, rn);
-            }
-            Err(route_err) => {
-                if ctx.strategy == ErrorStrategy::FailFast {
-                    return Err(route_err.into());
-                }
-                let failure = crate::executor::held_failure::HeldFailure::new(
-                    rn,
-                    record,
-                    clinker_core_types::dlq::DlqErrorCategory::TypeCoercionFailure,
-                    route_err.to_string(),
-                    Some(DlqEntry::stage_route_eval()),
+    let op_signal = ctx.start_operator_signal(crate::telemetry::OperatorKind::Route, name);
+    let result: Result<u64, PipelineError> = (|| {
+        // Body-context Routes that consume an input port have no
+        // predecessor in the body's mini-DAG — the records are
+        // seeded into this node's own buffer at composition entry.
+        // Check own buffer first, fall back to predecessor.
+        let predecessors: Vec<NodeIndex> = current_dag
+            .graph
+            .neighbors_directed(node_idx, Direction::Incoming)
+            .collect();
+        let authored_input = ctx
+            .current_body_node_input_refs
+            .as_ref()
+            .and_then(|refs| refs.get(name.as_str()))
+            .and_then(|refs| refs.first())
+            .map(String::as_str);
+        let own_key = NodeBufferKey::from(node_idx);
+        let (input_key, producer_name, producer_port): (NodeBufferKey, String, Option<String>) =
+            if ctx.walk_reclaim.borrow().slots().contains_buffer(&own_key) {
+                let (producer, port) = authored_input
+                    .and_then(|input| input.split_once('.'))
+                    .map_or(
+                        (authored_input.unwrap_or("composition input"), None),
+                        |(p, port)| (p, Some(port)),
+                    );
+                (own_key, producer.to_string(), port.map(str::to_string))
+            } else if let Some(&pred) = predecessors.first() {
+                let port = current_dag
+                    .graph
+                    .find_edge(pred, node_idx)
+                    .and_then(|edge| current_dag.graph.edge_weight(edge))
+                    .and_then(|edge| edge.producer_port.as_deref());
+                (
+                    NodeBufferKey::with_port(pred, port),
+                    current_dag.graph[pred].name().to_string(),
+                    port.map(str::to_string),
+                )
+            } else {
+                (
+                    own_key,
+                    authored_input.unwrap_or("composition input").to_string(),
                     None,
-                    route_err.triggering_field.clone(),
-                    route_err.triggering_value(),
-                    DlqFailureStamp::now(),
-                );
-                if let Some(failure) =
-                    crate::executor::held_failure::hold_failure_if_grouped(ctx, failure)
-                {
-                    // Under `dlq_granularity: document`, a route-eval failure
-                    // condemns the whole document — mark it failed (capturing
-                    // this record as the root cause) so the Output emits the
-                    // trigger + collateral entries at the document's close.
-                    let marked =
+                )
+            };
+        let input_buffer = require_node_buffer_input(
+            ctx,
+            input_key,
+            name,
+            &producer_name,
+            producer_port.as_deref(),
+        )?;
+        let (input_buffer, _input_reservation) =
+            input_buffer.into_materialized_parts(&ctx.memory_budget, name)?;
+        let (input_records, input_puncts): (
+            Vec<(Record, crate::executor::stream_event::SourceRowId)>,
+            Vec<crate::executor::stream_event::Punctuation>,
+        ) = input_buffer.drain_split()?;
+
+        if let Some(expected) = current_dag.graph[node_idx]
+            .expected_input_schema_in(current_dag)
+            .cloned()
+        {
+            let upstream_name = predecessors
+                .first()
+                .map(|&i| current_dag.graph[i].name().to_string())
+                .unwrap_or_default();
+            for (record, _) in &input_records {
+                check_input_schema(&expected, record.schema(), name, "route", &upstream_name)?;
+            }
+        }
+
+        // Map each branch output port to the successor(s) that draw from it.
+        //
+        // The producer-port tag on each outgoing edge is the single source
+        // of truth: the planner stamps `PlanEdge.producer_port` with the
+        // branch (or `default`) name the consumer referenced as
+        // `<route>.<branch>`, so resolution is a direct walk of the live
+        // edge graph — no re-parsing of `config.nodes` input refs and no
+        // dependence on the route-name spelling. A branch may fan to more
+        // than one consumer, so each port maps to a `Vec` of successors.
+        use petgraph::visit::EdgeRef;
+        let mut branch_to_succ: HashMap<&str, Vec<NodeIndex>> = HashMap::new();
+        for edge in current_dag
+            .graph
+            .edges_directed(node_idx, Direction::Outgoing)
+        {
+            if let Some(port) = edge.weight().producer_port.as_deref() {
+                branch_to_succ.entry(port).or_default().push(edge.target());
+            }
+        }
+
+        // Records matched to each consumer-bearing branch (producer output port),
+        // keyed by branch name. Keeping records per port — rather than unioned per
+        // successor — lets a predecessor-slot reader (Merge / Combine) that draws
+        // several branches of this Route drain each port's slot separately.
+        let mut branch_records: HashMap<
+            String,
+            Vec<(Record, crate::executor::stream_event::SourceRowId)>,
+        > = HashMap::new();
+        for branch in branch_to_succ.keys() {
+            branch_records.insert((*branch).to_string(), Vec::new());
+        }
+
+        // Build the per-record evaluator bundle off the node's own typed branch
+        // programs. Each Route node carries its own conditions, so a body Route and
+        // a same-named top-level Route resolve independently — there is no shared
+        // by-name lookup to collide in. Owning `route` locally for the record loop
+        // keeps its `&mut`-mutated state (regex caches, evaluator counters)
+        // consistent across records without a take/restore against shared context.
+        let mut route = CompiledRoute::from_node(name, branches, branch_programs, default, mode)?;
+        let mut records_out: u64 = 0;
+        for (i, (record, rn)) in input_records.into_iter().enumerate() {
+            // Poll the shutdown flag every 1024 records so a long
+            // Route chain terminates promptly on SIGINT. Same
+            // chunk-boundary cadence the Transform arm uses.
+            if i > 0 && i.is_multiple_of(1024) {
+                ctx.check_shutdown()?;
+            }
+            let source_file_arc = source_file_arc_of(&record);
+            let source_name_arc = source_name_arc_of(&record);
+            let eval_ctx =
+                ctx.eval_ctx_for_record(&source_file_arc, &source_name_arc, rn, record.doc_ctx());
+
+            let route_result = {
+                let _guard = ctx.route_timer.guard();
+                route.evaluate(&record, &eval_ctx)
+            };
+            match route_result {
+                Ok(targets) => {
+                    for target in &targets {
+                        if let Some(buf) = branch_records.get_mut(target.as_str()) {
+                            buf.push((record.clone(), rn));
+                            records_out = records_out.saturating_add(1);
+                        }
+                        // Exclusive mode: stop after first match
+                        if mode == clinker_plan::config::RouteMode::Exclusive {
+                            break;
+                        }
+                    }
+                    advance_cursor(ctx, &source_name_arc, rn);
+                }
+                Err(route_err) => {
+                    if ctx.strategy == ErrorStrategy::FailFast {
+                        return Err(route_err.into());
+                    }
+                    let failure = crate::executor::held_failure::HeldFailure::new(
+                        rn,
+                        record,
+                        clinker_core_types::dlq::DlqErrorCategory::TypeCoercionFailure,
+                        route_err.to_string(),
+                        Some(DlqEntry::stage_route_eval()),
+                        None,
+                        route_err.triggering_field.clone(),
+                        route_err.triggering_value(),
+                        DlqFailureStamp::now(),
+                    );
+                    if let Some(failure) =
+                        crate::executor::held_failure::hold_failure_if_grouped(ctx, failure)
+                    {
+                        // Under `dlq_granularity: document`, a route-eval failure
+                        // condemns the whole document — mark it failed (capturing
+                        // this record as the root cause) so the Output emits the
+                        // trigger + collateral entries at the document's close.
+                        let marked =
                         crate::executor::document_dlq::record_error_to_document_buffer_if_doc_dlq(
                             ctx,
                             &failure.original_record,
@@ -274,111 +278,114 @@ where
                             failure.failed_at,
                             name,
                         )?;
-                    if !marked {
-                        crate::executor::held_failure::write_failure(ctx, failure)?;
+                        if !marked {
+                            crate::executor::held_failure::write_failure(ctx, failure)?;
+                        }
                     }
                 }
             }
         }
-    }
 
-    // Streaming-Output handoff: a single-branch Route whose sole
-    // successor is a streaming-eligible Output installed its
-    // sender under our `node_idx` at executor entry. The one
-    // branch's records are already collected into `merged`, so
-    // this does not shrink the Route's own working set; what it
-    // saves is the second copy — the records stream straight to
-    // the writer thread rather than crossing a charged
-    // `node_buffers` slot the Output would re-drain, and the
-    // writer overlaps with the next topo node. The eligibility
-    // predicate certified the single outgoing edge, so
-    // `branch_buffers` holds exactly the one successor here, and a
-    // streaming Route → terminal Output crosses no deferred
-    // region, so the cross-region tee below is correctly skipped.
-    // The writer closes its output only on the hop's End, which the walk
-    // sends once this arm returns `Ok`.
-    if let Some((sender, charge)) = ctx.take_streaming_hop(current_dag, node_idx, name)? {
-        let batch_size = ctx.batch_size;
-        let merged: Vec<(Record, crate::executor::stream_event::SourceRowId)> =
-            branch_records.into_values().flatten().collect();
-        stream_linear_producer_emit(&sender, batch_size, name, merged, input_puncts, &charge)?;
-        return Ok(());
-    }
-
-    // Deliver each branch's records to its consumers.
-    //
-    // An own-slot reader (Transform / Output / Reshape / …) checks its own
-    // slot first, so its branch's records go into the successor's own slot
-    // `(succ, None)`. A predecessor-slot reader (Merge / Combine) drains by
-    // incoming edge, so each branch it draws lands in this Route's own slot
-    // keyed `(node_idx, Some(branch))` — a Merge or Combine drawing several
-    // branches of this Route keeps them separate rather than unioned.
-    //
-    // For successors that fall inside a deferred region while this Route does
-    // not, also park the branch's records on the matching outgoing edge so the
-    // commit-time deferred dispatcher receives the same records the forward
-    // assignment selected. Internal-region edges and edges between two
-    // non-deferred operators skip the tee — the `node_buffers` entry already
-    // covers them.
-    // Collect outgoing (branch, successor, edge) triples before the mutable
-    // admissions below so the immutable graph borrow does not overlap them.
-    let outgoing: Vec<(String, NodeIndex, petgraph::graph::EdgeIndex)> = current_dag
-        .graph
-        .edges_directed(node_idx, Direction::Outgoing)
-        .filter_map(|edge| {
-            edge.weight()
-                .producer_port
-                .as_deref()
-                .map(|branch| (branch.to_string(), edge.target(), edge.id()))
-        })
-        .collect();
-
-    // Distinct branches whose records feed a predecessor-slot reader, admitted
-    // last into this Route's own per-branch slots.
-    let mut pred_branches: Vec<String> = Vec::new();
-    for (branch, succ_idx, edge_id) in outgoing {
-        // Borrow the branch's record set; it is cloned only at the own-slot
-        // admit below (a predecessor-slot reader re-reads it in the second loop
-        // instead), so a non-crossing Merge/Combine branch costs no clone here.
-        let records: &[(Record, crate::executor::stream_event::SourceRowId)] =
-            branch_records.get(&branch).map_or(&[], |v| v.as_slice());
-        if crosses_into_deferred_consumer(current_dag, node_idx, succ_idx) {
-            park_cross_region(ctx, current_dag, node_idx, edge_id, records)?;
-            continue;
+        // Streaming-Output handoff: a single-branch Route whose sole
+        // successor is a streaming-eligible Output installed its
+        // sender under our `node_idx` at executor entry. The one
+        // branch's records are already collected into `merged`, so
+        // this does not shrink the Route's own working set; what it
+        // saves is the second copy — the records stream straight to
+        // the writer thread rather than crossing a charged
+        // `node_buffers` slot the Output would re-drain, and the
+        // writer overlaps with the next topo node. The eligibility
+        // predicate certified the single outgoing edge, so
+        // `branch_buffers` holds exactly the one successor here, and a
+        // streaming Route → terminal Output crosses no deferred
+        // region, so the cross-region tee below is correctly skipped.
+        // The writer closes its output only on the hop's End, which the walk
+        // sends once this arm returns `Ok`.
+        if let Some((sender, charge)) = ctx.take_streaming_hop(current_dag, node_idx, name)? {
+            let batch_size = ctx.batch_size;
+            let merged: Vec<(Record, crate::executor::stream_event::SourceRowId)> =
+                branch_records.into_values().flatten().collect();
+            stream_linear_producer_emit(&sender, batch_size, name, merged, input_puncts, &charge)?;
+            return Ok(records_out);
         }
-        // Route broadcasts punctuations to every branch — each downstream
-        // subgraph needs the same document-boundary signal to drive its own
-        // per-document accumulators and writers.
-        if reads_predecessor_slot(&current_dag.graph[succ_idx]) {
-            if !pred_branches.contains(&branch) {
-                pred_branches.push(branch);
+
+        // Deliver each branch's records to its consumers.
+        //
+        // An own-slot reader (Transform / Output / Reshape / …) checks its own
+        // slot first, so its branch's records go into the successor's own slot
+        // `(succ, None)`. A predecessor-slot reader (Merge / Combine) drains by
+        // incoming edge, so each branch it draws lands in this Route's own slot
+        // keyed `(node_idx, Some(branch))` — a Merge or Combine drawing several
+        // branches of this Route keeps them separate rather than unioned.
+        //
+        // For successors that fall inside a deferred region while this Route does
+        // not, also park the branch's records on the matching outgoing edge so the
+        // commit-time deferred dispatcher receives the same records the forward
+        // assignment selected. Internal-region edges and edges between two
+        // non-deferred operators skip the tee — the `node_buffers` entry already
+        // covers them.
+        // Collect outgoing (branch, successor, edge) triples before the mutable
+        // admissions below so the immutable graph borrow does not overlap them.
+        let outgoing: Vec<(String, NodeIndex, petgraph::graph::EdgeIndex)> = current_dag
+            .graph
+            .edges_directed(node_idx, Direction::Outgoing)
+            .filter_map(|edge| {
+                edge.weight()
+                    .producer_port
+                    .as_deref()
+                    .map(|branch| (branch.to_string(), edge.target(), edge.id()))
+            })
+            .collect();
+
+        // Distinct branches whose records feed a predecessor-slot reader, admitted
+        // last into this Route's own per-branch slots.
+        let mut pred_branches: Vec<String> = Vec::new();
+        for (branch, succ_idx, edge_id) in outgoing {
+            // Borrow the branch's record set; it is cloned only at the own-slot
+            // admit below (a predecessor-slot reader re-reads it in the second loop
+            // instead), so a non-crossing Merge/Combine branch costs no clone here.
+            let records: &[(Record, crate::executor::stream_event::SourceRowId)] =
+                branch_records.get(&branch).map_or(&[], |v| v.as_slice());
+            if crosses_into_deferred_consumer(current_dag, node_idx, succ_idx) {
+                park_cross_region(ctx, current_dag, node_idx, edge_id, records)?;
+                continue;
             }
-        } else {
-            admit_node_buffer_with_readers(
+            // Route broadcasts punctuations to every branch — each downstream
+            // subgraph needs the same document-boundary signal to drive its own
+            // per-document accumulators and writers.
+            if reads_predecessor_slot(&current_dag.graph[succ_idx]) {
+                if !pred_branches.contains(&branch) {
+                    pred_branches.push(branch);
+                }
+            } else {
+                admit_node_buffer_with_readers(
+                    ctx,
+                    name,
+                    succ_idx,
+                    records.to_vec(),
+                    input_puncts.clone(),
+                    node_buffer_spill_allowed(current_dag, succ_idx),
+                    1,
+                )?;
+            }
+        }
+        let spill_allowed = node_buffer_spill_allowed(current_dag, node_idx);
+        for branch in pred_branches {
+            let records = branch_records.get(&branch).cloned().unwrap_or_default();
+            let key = NodeBufferKey::with_port(node_idx, Some(branch.as_str()));
+            admit_node_buffer(
                 ctx,
+                current_dag,
                 name,
-                succ_idx,
-                records.to_vec(),
+                key.clone(),
+                records,
                 input_puncts.clone(),
-                node_buffer_spill_allowed(current_dag, succ_idx),
-                1,
+                spill_allowed,
             )?;
         }
-    }
-    let spill_allowed = node_buffer_spill_allowed(current_dag, node_idx);
-    for branch in pred_branches {
-        let records = branch_records.get(&branch).cloned().unwrap_or_default();
-        let key = NodeBufferKey::with_port(node_idx, Some(branch.as_str()));
-        admit_node_buffer(
-            ctx,
-            current_dag,
-            name,
-            key.clone(),
-            records,
-            input_puncts.clone(),
-            spill_allowed,
-        )?;
-    }
 
-    Ok(())
+        Ok(records_out)
+    })();
+    ctx.finish_operator_signal(op_signal, &result);
+    result.map(|_| ())
 }
