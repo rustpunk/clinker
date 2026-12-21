@@ -751,6 +751,15 @@ fn cull_decision_state_fails_loud_when_group_cardinality_exceeds_budget() {
                 report.requested_bytes,
                 report.limit.bytes()
             );
+            assert!(
+                report.reclaim.is_some(),
+                "Cull decision-state refusal must attempt a walk reclaim round before failing: {report:?}",
+            );
+            let rendered = err.to_string();
+            assert!(
+                !rendered.contains("reclaim: none attempted"),
+                "E310 message must not say reclaim was skipped:\n{rendered}",
+            );
         }
         other => panic!("expected MemoryBudgetExceeded for the decision state; got {other:?}"),
     }

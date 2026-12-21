@@ -50,8 +50,9 @@
 //! only the raw buffered records (which dominate the footprint) spill. The
 //! decision state cannot spill either (Cull has no upstream channel to gate,
 //! so it can neither back-pressure nor evict this state), so its live
-//! footprint is instead read against the hard budget on every admission and
-//! fails loud with [`PipelineError::MemoryBudgetExceeded`] once the group
+//! footprint is instead checked against the hard budget via
+//! `reclaim_before_abort` on the walk — spilling other walk-owned state before
+//! failing loud with [`PipelineError::MemoryBudgetExceeded`] once the group
 //! cardinality would carry it past the ceiling — the many-distinct-groups
 //! analogue of the single-giant-group finalize failure below.
 //!
@@ -82,6 +83,7 @@ use crate::executor::node_buffer::{
     resident_record_reclaimable_bytes, unaccounted_record_byte_cost,
 };
 use crate::executor::stream_event::SourceRowId;
+use crate::pipeline::memory::ledger::{Requester, Shortfall};
 use crate::pipeline::memory::walk::{
     OwnedSpillResult, WalkOwnedRegistration, WalkOwnedSpill, register_walk_owned,
 };
@@ -372,7 +374,8 @@ fn run_cull_grouped(
     // footprint) spill, below. That unspilled O(groups) state is instead
     // bounded by a hard-limit gate inside `compute_drop_decisions`: an
     // unbounded group cardinality fails loud rather than growing it uncounted.
-    let drop_decisions = compute_drop_decisions(ctx, name, config, compiled, typed, &input)?;
+    let drop_decisions =
+        compute_drop_decisions(ctx, name, config, compiled, typed, &input, consumer_id)?;
 
     let spill_compress = ctx
         .spill_compress
@@ -490,11 +493,12 @@ fn run_cull_grouped(
 /// run fully in memory (`budget: 0`, `spill_dir: None`) — the raw-record
 /// dispatch buffer carries the spill burden, this state does not. Because Cull
 /// cannot back-pressure or spill this state, the aggregate's live footprint is
-/// added to the run's existing charged memory on every admission, and the
-/// decision map's projected footprint is checked the same way before it is
-/// built. Either combined allocation overflowing the budget returns
-/// [`PipelineError::MemoryBudgetExceeded`] rather than growing the state
-/// uncounted toward an out-of-memory crash.
+/// checked via [`MemoryArbitrator::reclaim_before_abort`] whenever its estimate
+/// grows, and the decision map's projected footprint is checked the same way
+/// after `finalize` consumes the aggregate and before allocating the map. On the
+/// walk, either check triggers a reclaim round to spill other walk-owned state
+/// before refusing with [`PipelineError::MemoryBudgetExceeded`] rather than
+/// growing the state uncounted toward an out-of-memory crash.
 fn compute_drop_decisions(
     ctx: &mut ExecutorContext<'_>,
     name: &str,
@@ -502,6 +506,7 @@ fn compute_drop_decisions(
     compiled: &Arc<cxl::plan::CompiledAggregate>,
     typed: &Arc<cxl::typecheck::TypedProgram>,
     input: &[(Record, crate::executor::stream_event::SourceRowId)],
+    consumer_id: ConsumerId,
 ) -> Result<HashMap<Vec<GroupByKey>, bool>, PipelineError> {
     use crate::aggregation::{AggregatorConfig, HashAggregator, SortRow};
 
@@ -554,11 +559,14 @@ fn compute_drop_decisions(
     // back-pressure, so its O(groups) accumulator state is arbitrator-invisible
     // and grows with the group cardinality. Gate its allocated table, its
     // per-group key/accumulator heap and its variable value heap against the
-    // run's hard limit on every admission and fail loud once it and the
-    // already charged input would carry the scope past the ceiling. A
-    // `hard_limit` of 0 means "no limit" (matching the finalize giant-group
-    // gate in `take_group`), so the read is skipped.
+    // run's hard limit via `reclaim_before_abort` whenever the estimate grows
+    // (skipping the ledger lock when `live` did not increase), so other
+    // walk-owned state spills before failing loud. A `hard_limit` of 0 means
+    // "no limit" (matching the finalize giant-group gate in `take_group`), so
+    // the check is skipped.
     let hard_limit = ctx.memory_budget.hard_limit();
+    let requester = Requester::for_consumer(consumer_id);
+    let mut last_checked_live = 0u64;
     let mut emitted: Vec<SortRow> = Vec::new();
     for (record, row_num) in input {
         let source_file = source_file_arc_of(record);
@@ -569,9 +577,13 @@ fn compute_drop_decisions(
             .add_record(record, *row_num, &eval_ctx)
             .map_err(|e| cull_predicate_error(name, e))?;
         let live = stream.estimated_memory_bytes();
-        let projected = ctx.memory_budget.sum_consumer_usage().saturating_add(live);
-        if hard_limit > 0 && projected > hard_limit {
-            return Err(cull_decision_budget_error(&ctx.memory_budget, name, live));
+        if hard_limit > 0 && live > last_checked_live {
+            last_checked_live = live;
+            ctx.memory_budget
+                .reclaim_before_abort(requester, live)
+                .map_err(|shortfall| {
+                    cull_decision_shortfall_error(&ctx.memory_budget, name, shortfall)
+                })?;
         }
     }
     let finalize_ctx = ctx.merged_eval_ctx();
@@ -588,10 +600,10 @@ fn compute_drop_decisions(
     //
     // The decisions map is a second O(groups) structure — one entry per
     // emitted group, each a `Vec<GroupByKey>` key plus a bool in a hash slot.
-    // The ingest gate above bounds the aggregate's own state; estimate this
-    // derived map's resident footprint and fail loud before allocating it when
-    // the map, finalized aggregate state, and already charged input would
-    // overflow the budget together.
+    // The ingest gate above bounds the aggregate's own state; `finalize` has
+    // consumed the aggregate above, so check the emitted rows plus this derived
+    // map via `reclaim_before_abort` before allocating it so other walk-owned
+    // state spills before refusing.
     let per_entry = std::mem::size_of::<(Vec<GroupByKey>, bool)>()
         + config.partition_by.len() * std::mem::size_of::<GroupByKey>();
     let decisions_bytes = (emitted.len() as u64).saturating_mul(per_entry as u64);
@@ -601,17 +613,13 @@ fn compute_drop_decisions(
             &ctx.allocation_resources,
         ))
     });
-    let projected = ctx
-        .memory_budget
-        .sum_consumer_usage()
-        .saturating_add(emitted_bytes)
-        .saturating_add(decisions_bytes);
-    if hard_limit > 0 && projected > hard_limit {
-        return Err(cull_decision_budget_error(
-            &ctx.memory_budget,
-            name,
-            emitted_bytes.saturating_add(decisions_bytes),
-        ));
+    let needed = emitted_bytes.saturating_add(decisions_bytes);
+    if hard_limit > 0 {
+        ctx.memory_budget
+            .reclaim_before_abort(requester, needed)
+            .map_err(|shortfall| {
+                cull_decision_shortfall_error(&ctx.memory_budget, name, shortfall)
+            })?;
     }
     let mut decisions: HashMap<Vec<GroupByKey>, bool> = HashMap::with_capacity(emitted.len());
     for (record, _) in emitted {
@@ -1481,20 +1489,20 @@ fn cull_predicate_error(node_name: &str, e: crate::aggregation::HashAggError) ->
 }
 
 /// Hard error (E310) for the Cull drop-decision aggregate outgrowing the
-/// memory budget. The decision aggregate and the per-group decision map it
-/// feeds are both O(distinct groups) and run in-memory: the raw-record buffer
-/// carries the spill burden, this state does not, and Cull cannot
-/// back-pressure. So a group cardinality whose decision state plus the other
-/// live charged memory exceeds the budget has no in-budget representation —
-/// fail loud rather than grow it uncounted toward an out-of-memory crash.
-/// `requested` is the decision state's live or estimated footprint, the bytes
-/// it would hold beside what is already charged.
-fn cull_decision_budget_error(
-    budget: &crate::pipeline::memory::MemoryArbitrator,
+/// memory budget after a walk reclaim round failed to make room. Preserves
+/// `report.reclaim` from the [`Shortfall`] and stamps the requester as the
+/// Cull node's [`MemorySurface::DecisionState`].
+fn cull_decision_shortfall_error(
+    budget: &MemoryArbitrator,
     node_name: &str,
-    requested: u64,
+    shortfall: Shortfall,
 ) -> PipelineError {
-    budget.refusal(node_name, MemorySurface::DecisionState, requested)
+    let mut report = shortfall.into_report(budget);
+    report.requester = Some(ConsumerLabel {
+        node: node_name.to_string(),
+        surface: MemorySurface::DecisionState,
+    });
+    PipelineError::MemoryBudgetExceeded { report }
 }
 
 #[cfg(test)]
