@@ -71,6 +71,14 @@ fn span_family(span: SpanName) -> (&'static str, &'static [&'static str]) {
         SpanName::WriterSpill => ("clinker.writer.spill", TERMINALS),
         SpanName::WriterCleanup => ("clinker.writer.cleanup", TERMINALS),
         SpanName::DeadLetter => ("clinker.dead_letter", TERMINALS),
+        SpanName::Aggregate => ("clinker.aggregate", TERMINALS),
+        SpanName::Combine => ("clinker.combine", TERMINALS),
+        SpanName::Reshape => ("clinker.reshape", TERMINALS),
+        SpanName::Cull => ("clinker.cull", TERMINALS),
+        SpanName::Sort => ("clinker.sort", TERMINALS),
+        SpanName::Route => ("clinker.route", TERMINALS),
+        SpanName::Merge => ("clinker.merge", TERMINALS),
+        SpanName::Envelope => ("clinker.envelope", TERMINALS),
     }
 }
 

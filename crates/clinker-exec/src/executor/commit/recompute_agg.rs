@@ -105,6 +105,13 @@ pub(crate) fn recompute_aggregates(
         }
     }
 
+    for &agg_idx in &degraded {
+        let logical_node = ctx
+            .qualified_node_name(current_dag.graph[agg_idx].name())
+            .into_owned();
+        ctx.operator_signal_carry
+            .close_failed_one(crate::telemetry::OperatorKind::Aggregate, &logical_node);
+    }
     ctx.counters.retraction.degrade_fallback_count += degraded.len() as u64;
     ctx.relaxed_aggregator_degrade.extend(degraded);
     Ok(())
@@ -265,5 +272,11 @@ pub(crate) fn emit_post_recompute(
         // aggregate output.
         HashAggError::Spill(format!("post-recompute node-buffer admission: {e}"))
     })?;
+    let logical_node = ctx.qualified_node_name(&agg_name).into_owned();
+    ctx.operator_signal_carry.update_records(
+        crate::telemetry::OperatorKind::Aggregate,
+        &logical_node,
+        emitted as u64,
+    );
     Ok(emitted)
 }

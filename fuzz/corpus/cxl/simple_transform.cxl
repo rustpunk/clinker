@@ -1,0 +1,5 @@
+let doubled = id * 2
+let label = if flag then name else "none"
+emit doubled = doubled
+emit label = label
+emit total = amount

@@ -213,6 +213,23 @@ pub fn parse_config(yaml: &str) -> Result<PipelineConfig, ConfigError> {
     Ok(config)
 }
 
+/// Parse and validate a pipeline config from a YAML string without reading
+/// host environment variables.
+///
+/// Any `${VAR}` placeholder without an inline default fails with
+/// [`ConfigError::EnvVar`] instead of consulting `std::env::var`, keeping
+/// fuzzing and other untrusted-input callers deterministic and free of host
+/// secret exposure.
+pub fn parse_config_without_env(yaml: &str) -> Result<PipelineConfig, ConfigError> {
+    let interpolated = interpolate_env_vars_with_metadata_using(yaml, &[], |_| {
+        Err(std::env::VarError::NotPresent)
+    })?
+    .text;
+    let config: PipelineConfig = crate::yaml::from_str(&interpolated)?;
+    validate_config(&config)?;
+    Ok(config)
+}
+
 /// Read, interpolate, and parse a pipeline config from a YAML file path
 /// **without** running `validate_config`.
 ///
@@ -487,6 +504,29 @@ mod interpolation_tests {
         let yaml = "a: $${VAR}\nb: $$${VAR}\nc: ${MISSING:-a$$b}\n";
         let out = interpolate_env_vars(yaml, &[("VAR", "val")]).unwrap();
         assert_eq!(out, "a: ${VAR}\nb: $val\nc: a$b\n");
+    }
+
+    #[test]
+    fn parse_config_without_env_ignores_host_environment() {
+        assert!(
+            std::env::var_os("PATH").is_some(),
+            "test precondition: PATH should be set in host environment"
+        );
+        let yaml = "pipeline:\n  name: ${PATH}\nnodes: []\n";
+        let err = parse_config_without_env(yaml).expect_err("must not read host PATH");
+        assert!(
+            matches!(err, ConfigError::EnvVar { ref var_name, .. } if var_name == "PATH"),
+            "expected ConfigError::EnvVar(PATH), got: {err:?}"
+        );
+
+        let with_default = "pipeline:\n  name: ${PATH:-fallback}\n\
+            nodes:\n  - type: source\n    name: src\n    config:\n      \
+            name: src\n      type: csv\n      path: input.csv\n      \
+            schema:\n        - { name: id, type: int }\n  - type: sink\n    \
+            name: out\n    input: src\n    config:\n      name: out\n      \
+            type: csv\n      path: output.csv\n";
+        let parsed = parse_config_without_env(with_default).expect("inline default should apply");
+        assert_eq!(parsed.pipeline.name, "fallback");
     }
 }
 
