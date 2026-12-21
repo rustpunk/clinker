@@ -172,3 +172,57 @@ fn tabular_structured_readers_corpus_and_mutations() {
         fuzz_tabular_structured_readers,
     );
 }
+
+#[test]
+fn positive_yaml_seeds_parse_without_env() {
+    let corpus_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("corpus")
+        .join("yaml");
+    for name in ["minimal_pipeline.yaml", "anchors_and_merge.yaml"] {
+        let path = corpus_dir.join(name);
+        let text = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let config = clinker_plan::config::parse_config_without_env(&text)
+            .unwrap_or_else(|e| panic!("positive YAML seed {name} failed to parse/validate: {e}"));
+        assert!(
+            !config.nodes.is_empty(),
+            "positive YAML seed {name} must define at least one node"
+        );
+    }
+}
+
+#[test]
+fn positive_cxl_seeds_parse_and_resolve() {
+    use cxl::parser::Parser;
+    use cxl::resolve::pass::resolve_program;
+
+    const SAMPLE_FIELDS: &[&str] = &["id", "name", "amount", "flag", "date", "items"];
+    let corpus_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("corpus")
+        .join("cxl");
+
+    let module_src =
+        fs::read_to_string(corpus_dir.join("module_fn.cxl")).expect("read module_fn.cxl");
+    let module_parsed = Parser::parse_module(&module_src);
+    assert!(
+        module_parsed.errors.is_empty(),
+        "module_fn.cxl parse errors: {:?}",
+        module_parsed.errors
+    );
+    assert_eq!(module_parsed.module.functions.len(), 1);
+    assert_eq!(module_parsed.module.constants.len(), 1);
+
+    for name in ["simple_transform.cxl", "nested_exprs.cxl"] {
+        let path = corpus_dir.join(name);
+        let src = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let parsed = Parser::parse(&src);
+        assert!(
+            parsed.errors.is_empty(),
+            "positive CXL seed {name} parse errors: {:?}",
+            parsed.errors
+        );
+        resolve_program(parsed.ast, SAMPLE_FIELDS, parsed.node_count)
+            .unwrap_or_else(|e| panic!("positive CXL seed {name} failed to resolve: {e:?}"));
+    }
+}

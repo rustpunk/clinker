@@ -1,4 +1,2 @@
-fn clamp_non_neg(v) {
-  if v < 0 { 0 } else { v }
-}
-let k = 42
+fn clamp_non_neg(v) = if v < 0 then 0 else v
+let MAX_LIMIT = 42

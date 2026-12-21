@@ -1,11 +1,26 @@
-defaults: &base
-  type: csv
-  options: &opts
-    delimiter: ","
-    has_header: true
 pipeline:
-  a:
-    <<: *base
-    options: *opts
-  b: *base
-  c: [*base, *opts]
+  name: anchored_sample
+nodes:
+  - type: source
+    name: in
+    config:
+      name: in
+      type: csv
+      path: input.csv
+      options: &csv_opts
+        delimiter: ","
+        encoding: utf-8
+      schema: &base_schema
+        - { name: id, type: int }
+        - { name: name, type: string }
+  - type: sink
+    name: out
+    input: in
+    config:
+      name: out
+      type: csv
+      path: output.csv
+      options:
+        <<: *csv_opts
+        delimiter: ";"
+      schema: *base_schema

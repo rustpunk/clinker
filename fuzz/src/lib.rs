@@ -60,7 +60,7 @@ pub fn fuzz_yaml_config(data: &[u8]) {
         return;
     };
     let _ = clinker_plan::yaml::from_str::<serde_json::Value>(text);
-    let _ = clinker_plan::config::parse_config(text);
+    let _ = clinker_plan::config::parse_config_without_env(text);
 }
 
 /// Fuzz the CXL lexer, parser, AST builder, resolver, and type checker.

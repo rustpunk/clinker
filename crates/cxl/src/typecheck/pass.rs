@@ -1637,6 +1637,16 @@ impl<'a> TypeChecker<'a> {
 
     /// Walk with full two-direction enforcement. Used for emit/let RHS.
     fn walk_agg_ctx(&mut self, expr: &Expr, let_exprs: &[Expr]) {
+        let mut visited_lets = Vec::new();
+        self.walk_agg_ctx_inner(expr, let_exprs, &mut visited_lets);
+    }
+
+    fn walk_agg_ctx_inner(
+        &mut self,
+        expr: &Expr,
+        let_exprs: &[Expr],
+        visited_lets: &mut Vec<usize>,
+    ) {
         match expr {
             Expr::AggCall {
                 name, args, span, ..
@@ -1668,7 +1678,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 self.agg_function_depth += 1;
                 for arg in args {
-                    self.walk_agg_ctx(arg, let_exprs);
+                    self.walk_agg_ctx_inner(arg, let_exprs, visited_lets);
                 }
                 self.agg_function_depth -= 1;
             }
@@ -1678,14 +1688,26 @@ impl<'a> TypeChecker<'a> {
                 name,
                 span,
             } => {
+                // Lexical bindings (comprehension vars, closure params) shadow
+                // resolver `LetVar(i)` slots — never expand them through
+                // `let_exprs` or treat them as ungrouped columns.
+                if self.lexical_type(name).is_some() {
+                    return;
+                }
+
                 // Let-binding transparency: if this FieldRef resolves to a
                 // LetVar, recurse into the binding expression instead of
-                // treating it as a bare column reference.
+                // treating it as a bare column reference. Guard against cycles
+                // so a colliding or recursive binding cannot overflow the stack.
                 if let Some(Some(ResolvedBinding::LetVar(i))) =
                     self.bindings.get(node_id.0 as usize)
                     && let Some(def_expr) = let_exprs.get(*i)
                 {
-                    self.walk_agg_ctx(def_expr, let_exprs);
+                    if !visited_lets.contains(i) {
+                        visited_lets.push(*i);
+                        self.walk_agg_ctx_inner(def_expr, let_exprs, visited_lets);
+                        visited_lets.pop();
+                    }
                     return;
                 }
 
@@ -1736,38 +1758,44 @@ impl<'a> TypeChecker<'a> {
             // Recurse into children. Literals, $pipeline.*, now,
             // qualified field refs, and wildcards are all exempt.
             Expr::Binary { lhs, rhs, .. } => {
-                self.walk_agg_ctx(lhs, let_exprs);
-                self.walk_agg_ctx(rhs, let_exprs);
+                self.walk_agg_ctx_inner(lhs, let_exprs, visited_lets);
+                self.walk_agg_ctx_inner(rhs, let_exprs, visited_lets);
             }
-            Expr::Unary { operand, .. } => self.walk_agg_ctx(operand, let_exprs),
+            Expr::Unary { operand, .. } => {
+                self.walk_agg_ctx_inner(operand, let_exprs, visited_lets);
+            }
             Expr::ArrayLiteral { elements, .. } => {
                 for element in elements {
-                    self.walk_agg_ctx(element, let_exprs);
+                    self.walk_agg_ctx_inner(element, let_exprs, visited_lets);
                 }
             }
             Expr::MapLiteral { entries, .. } => {
                 for entry in entries {
                     if let crate::ast::MapKey::Computed(key) = &entry.key {
-                        self.walk_agg_ctx(key, let_exprs);
+                        self.walk_agg_ctx_inner(key, let_exprs, visited_lets);
                     }
-                    self.walk_agg_ctx(&entry.value, let_exprs);
+                    self.walk_agg_ctx_inner(&entry.value, let_exprs, visited_lets);
                 }
             }
             Expr::ArrayComprehension {
                 item,
+                binding,
                 source,
                 predicate,
                 ..
             } => {
-                self.walk_agg_ctx(source, let_exprs);
-                self.walk_agg_ctx(item, let_exprs);
+                self.walk_agg_ctx_inner(source, let_exprs, visited_lets);
+                self.lexical_types
+                    .push(HashMap::from([(binding.clone(), Type::Any)]));
+                self.walk_agg_ctx_inner(item, let_exprs, visited_lets);
                 if let Some(predicate) = predicate {
-                    self.walk_agg_ctx(predicate, let_exprs);
+                    self.walk_agg_ctx_inner(predicate, let_exprs, visited_lets);
                 }
+                self.lexical_types.pop();
             }
             Expr::Coalesce { lhs, rhs, .. } => {
-                self.walk_agg_ctx(lhs, let_exprs);
-                self.walk_agg_ctx(rhs, let_exprs);
+                self.walk_agg_ctx_inner(lhs, let_exprs, visited_lets);
+                self.walk_agg_ctx_inner(rhs, let_exprs, visited_lets);
             }
             Expr::IfThenElse {
                 condition,
@@ -1775,40 +1803,43 @@ impl<'a> TypeChecker<'a> {
                 else_branch,
                 ..
             } => {
-                self.walk_agg_ctx(condition, let_exprs);
-                self.walk_agg_ctx(then_branch, let_exprs);
+                self.walk_agg_ctx_inner(condition, let_exprs, visited_lets);
+                self.walk_agg_ctx_inner(then_branch, let_exprs, visited_lets);
                 if let Some(eb) = else_branch {
-                    self.walk_agg_ctx(eb, let_exprs);
+                    self.walk_agg_ctx_inner(eb, let_exprs, visited_lets);
                 }
             }
             Expr::Match { subject, arms, .. } => {
                 if let Some(s) = subject {
-                    self.walk_agg_ctx(s, let_exprs);
+                    self.walk_agg_ctx_inner(s, let_exprs, visited_lets);
                 }
                 for arm in arms {
-                    self.walk_agg_ctx(&arm.pattern, let_exprs);
-                    self.walk_agg_ctx(&arm.body, let_exprs);
+                    self.walk_agg_ctx_inner(&arm.pattern, let_exprs, visited_lets);
+                    self.walk_agg_ctx_inner(&arm.body, let_exprs, visited_lets);
                 }
             }
             Expr::MethodCall { receiver, args, .. } => {
-                self.walk_agg_ctx(receiver, let_exprs);
+                self.walk_agg_ctx_inner(receiver, let_exprs, visited_lets);
                 for arg in args {
-                    self.walk_agg_ctx(arg, let_exprs);
+                    self.walk_agg_ctx_inner(arg, let_exprs, visited_lets);
                 }
             }
             Expr::WindowCall { args, .. } => {
                 for arg in args {
-                    self.walk_agg_ctx(arg, let_exprs);
+                    self.walk_agg_ctx_inner(arg, let_exprs, visited_lets);
                 }
             }
             Expr::IndexAccess {
                 receiver, index, ..
             } => {
-                self.walk_agg_ctx(receiver, let_exprs);
-                self.walk_agg_ctx(index, let_exprs);
+                self.walk_agg_ctx_inner(receiver, let_exprs, visited_lets);
+                self.walk_agg_ctx_inner(index, let_exprs, visited_lets);
             }
-            Expr::Closure { body, .. } => {
-                self.walk_agg_ctx(body, let_exprs);
+            Expr::Closure { param, body, .. } => {
+                self.lexical_types
+                    .push(HashMap::from([(param.clone(), Type::Any)]));
+                self.walk_agg_ctx_inner(body, let_exprs, visited_lets);
+                self.lexical_types.pop();
             }
             Expr::Literal { .. }
             | Expr::QualifiedFieldRef { .. }
@@ -4233,5 +4264,33 @@ mod tests {
             agg_mode(&[]),
         )
         .unwrap_or_else(|d| panic!("{:?}", d.iter().map(|e| &e.message).collect::<Vec<_>>()));
+    }
+
+    #[test]
+    fn walk_agg_ctx_handles_comprehension_and_closure_bindings_in_let() {
+        let mut fields = IndexMap::new();
+        fields.insert(QualifiedField::bare("items"), Type::Array);
+        let row = Row::closed(fields, Span::new(0, 0));
+
+        for src in [
+            "let y = [item + 1 for item in items if item > 0]\nemit y = y",
+            "let y = items.filter(it => it > 0)\nemit y = y",
+        ] {
+            let parsed = crate::parser::Parser::parse(src);
+            assert!(
+                parsed.errors.is_empty(),
+                "unexpected parse errors for {src:?}: {:?}",
+                parsed.errors
+            );
+            let resolved =
+                crate::resolve::pass::resolve_program(parsed.ast, &["items"], parsed.node_count)
+                    .unwrap_or_else(|e| panic!("resolve failed for {src:?}: {e:?}"));
+            let result = type_check_with_mode(resolved, &row, agg_mode(&["items"]));
+            assert!(
+                result.is_ok(),
+                "expected {src:?} to typecheck cleanly in GroupBy without overflowing, got: {:?}",
+                result.err()
+            );
+        }
     }
 }
