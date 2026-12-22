@@ -165,3 +165,63 @@ nodes:
             .contains("changed after module-closure discovery")
     );
 }
+
+#[test]
+fn cull_aliases_retain_distinct_references_on_the_same_terminal() {
+    let (workspace, config) = workspace_with_use("../compositions/passthrough.comp.yaml");
+    let file = workspace.path().join("compositions/passthrough.comp.yaml");
+    let original = std::fs::read_to_string(&file).unwrap();
+    let body = original.replace(
+        "out: shape",
+        "review: screen.rejected\n    kept: screen.main\n    implicit: screen",
+    );
+    std::fs::write(
+        &file,
+        body + r#"
+  - type: cull
+    name: screen
+    input: shape
+    config:
+      partition_by: [id]
+      removed_to: rejected
+      rules:
+        - name: drop_group
+          drop_group_when: "sum(if id == 'skip' then 1 else 0) > 0"
+"#,
+    )
+    .unwrap();
+    let plan = config
+        .compile(&CompileContext::with_pipeline_dir(
+            workspace.path(),
+            "pipelines",
+        ))
+        .unwrap();
+    let body = plan
+        .dag()
+        .graph
+        .node_weights()
+        .find_map(|node| match node {
+            crate::plan::execution::PlanNode::Composition { body, .. } => plan.body_of(*body),
+            _ => None,
+        })
+        .unwrap();
+    let refs: Vec<_> = body
+        .output_port_refs
+        .iter()
+        .map(|(port, reference)| (port.as_str(), reference.as_str()))
+        .collect();
+    assert_eq!(
+        refs,
+        [
+            ("review", "screen.rejected"),
+            ("kept", "screen.main"),
+            ("implicit", "screen")
+        ]
+    );
+    for (port, _) in refs {
+        assert_eq!(
+            body.output_port_to_node_idx[port],
+            body.name_to_idx["screen"]
+        );
+    }
+}

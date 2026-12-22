@@ -191,6 +191,21 @@ stale-user-docs sweep.)
 - Implementation owner: AUTH-04
 - Verified: 2026-07-29
 
+### 96. How should a composition deliver rows directly from a Cull terminal?
+
+- Filed: 2026-12-21.
+- Status: Open. A local two-row execution with `partition_by: [k]`,
+  `removed_to: excluded` and a rule dropping groups with amount above five
+  compiled all three aliases `screen`, `screen.main` and `screen.excluded`.
+  Each run stopped because the planned producer input was unavailable.
+  A Transform consuming the selected branch inside the composition returned
+  only the expected kept or removed row.
+- Evidence: `clinker-exec/src/executor/cull_dispatch.rs` materializes
+  outgoing edges. `composition_dispatch.rs` requests an unqualified
+  terminal buffer. Retaining the selector in `BoundBody` for static
+  lineage does not reserve a runtime reader. Qualify buffer ownership,
+  spill and deferred execution before promising delivery of either group.
+
 ## Medium Priority
 
 ### 8. Is `clinker-format -> cxl` a permanent layering rule?
@@ -399,6 +414,24 @@ stale-user-docs sweep.)
 - Evidence: `docs/ai/15_PRODUCTION_CONTRACTS.md` locks the per-format charset matrix. CSV supports UTF-8/true Latin-1; native JSON/XML use strict UTF-8. Fixed-width validates selected physical cells as UTF-8 without decoding ignored gaps/tails, and SWIFT validates blocks strictly while preserving continuation bytes and discarding failed initialization state. Format, runtime and compiled-CLI tests cover these paths. EDIFACT, X12 and HL7 integration and the complete matrix remain partial. See the [fixed-width](../user/src/formats/fixed-width.md#strict-selected-cell-input) and [SWIFT](../user/src/formats/swift.md#malformed-message-handling) contracts.
 - Implementation owner: AUTH-06
 - Verified: 2026-09-18
+
+### Why can the fused Merge telemetry inventory miss its closing span?
+
+- Filed: 2026-12-21.
+- Status: Open.
+- Evidence: `operator_telemetry_inventory` intermittently observed zero
+  closed spans for `Merge (interleaved)` after successful execution. Across
+  two builds (workspace and package), the single test passed 40 of 40
+  isolated runs. Running the five tests together reproduced the failure in
+  7 of 40 runs. The fixture contains two sources, one Merge and one sink.
+- Hypothesis: Telemetry admission can drop a signal when the arena lock is
+  busy. The failed assertion alone cannot identify the cause.
+- Files/modules involved: `crates/clinker-exec/tests/operator_telemetry_inventory.rs`
+  and `crates/clinker-exec/src/telemetry.rs`.
+- Suggested way to resolve it: Collect admission outcomes and drop counters
+  alongside the failed span assertion. Distinguish a missing emission from
+  delivery loss before changing the test or the runtime.
+- Implementation owner: Executor telemetry maintainers.
 
 ## Low Priority
 
@@ -879,6 +912,13 @@ landed. Runtime admission still rejects unresolved `numeric` with E158.)
 
 ## Language surface findings
 
+### 97. How should CXL preserve non-ASCII string literal values?
+
+- Filed: 2026-12-21.
+- Status: Open.
+- Evidence: `lex_string` in `crates/cxl/src/lexer.rs` appends individual bytes as characters. The compiled literal in `region.pad_left(3, "😀")` contained four characters. Production padding consumes the first character. The debugger refuses non-ASCII padding literals and leaves ordinary execution unchanged.
+- Follow-up: Check quoted and escaped UTF-8 strings, span offsets and compatibility for authored expressions before changing the shared lexer.
+
 ### 89. CXL cannot name a field whose name is not a plain identifier, so some suggested fixes do not paste
 
 - Filed: 2026-09-29.
@@ -943,6 +983,25 @@ landed. Runtime admission still rejects unresolved `numeric` with E158.)
   then delete or wire the legacy `RouteConfig` validation so one rule set
   exists, and update the Route page's Constraints section.
 - Implementation owner: Planner maintainers.
+
+### Should an empty inner expansion materialize new output fields?
+
+- Filed: 2026-12-21.
+- Status: Open.
+- Priority: Medium.
+- Evidence: With a CSV source containing one string field `label` and one
+  row, a Transform using `emit each it in [] { emit item = it }` followed
+  by a CSV sink fails with E314. The sink expects six columns including
+  `item` and receives five. Replacing `item` with `label` gives one
+  written row and zero filtered rows. The compiled evaluator returns an
+  ordinary emission when there are no leaf emissions.
+- Files/modules involved: `crates/cxl/src/eval/compiled.rs`,
+  `crates/clinker-exec/src/executor/transform.rs` and
+  `crates/clinker-exec/tests/debugger_outcomes.rs`.
+- Suggested way to resolve it: Decide the empty expansion contract and
+  align compiled schema and runtime materialization for new fields. Keep
+  incomplete records out of debugger evidence.
+- Implementation owner: CXL and executor maintainers.
 
 ## Memory attribution findings
 

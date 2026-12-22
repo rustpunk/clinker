@@ -186,6 +186,12 @@ pub struct BoundBody {
     /// drives runtime record movement.
     pub output_port_to_node_idx: IndexMap<String, NodeIndex>,
 
+    /// Original internal reference for each bound output in declaration order.
+    /// Two aliases can share a producer and row type but select different
+    /// groups (for example, `screen.main` and `screen.excluded`). This is
+    /// authoring evidence, not a guarantee of runtime port delivery.
+    pub output_port_refs: IndexMap<String, String>,
+
     /// Each input port's vocabulary: the columns its `schema:` declares,
     /// with their declared types, as `tail: Open(fresh_tail)`. Nothing binds
     /// against these rows; the body binds against the row its call feeds
@@ -274,6 +280,7 @@ impl BoundBody {
             node_input_refs: HashMap::new(),
             output_port_rows: IndexMap::new(),
             output_port_to_node_idx: IndexMap::new(),
+            output_port_refs: IndexMap::new(),
             input_port_rows: IndexMap::new(),
             nested_body_ids: Vec::new(),
             body_indices_to_build: Vec::new(),

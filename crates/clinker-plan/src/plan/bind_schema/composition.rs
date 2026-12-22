@@ -1588,9 +1588,11 @@ fn bind_call(
     // node name; the executor harvests records from this index at
     // end of the body walk.
     let mut output_port_to_node_idx: IndexMap<String, petgraph::graph::NodeIndex> = IndexMap::new();
+    let mut output_port_refs = IndexMap::new();
     for (port_name, alias) in &signature.outputs {
         if let Some(&idx) = body_name_to_idx.get(output_node(alias)) {
             output_port_to_node_idx.insert(port_name.clone(), idx);
+            output_port_refs.insert(port_name.clone(), alias.internal_ref.value.clone());
         }
     }
 
@@ -1690,6 +1692,7 @@ fn bind_call(
     bound_body.node_input_refs = node_input_refs;
     bound_body.output_port_rows = output_port_rows.clone();
     bound_body.output_port_to_node_idx = output_port_to_node_idx;
+    bound_body.output_port_refs = output_port_refs;
     bound_body.input_port_rows = input_port_rows;
     bound_body.nested_body_ids = nested_body_ids;
     bound_body.body_window_configs = body_window_configs;

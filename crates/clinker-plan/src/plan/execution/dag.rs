@@ -1278,6 +1278,7 @@ mod port_tag_guard_tests {
             node_input_refs: HashMap::new(),
             output_port_rows: indexmap::IndexMap::new(),
             output_port_to_node_idx: indexmap::IndexMap::new(),
+            output_port_refs: indexmap::IndexMap::new(),
             input_port_rows: indexmap::IndexMap::new(),
             nested_body_ids: Vec::new(),
             body_indices_to_build: Vec::new(),
