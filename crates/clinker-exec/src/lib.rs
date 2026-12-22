@@ -22,3 +22,6 @@ pub use executor::stage_metrics::{StageCollector, StageMetrics, StageName};
 
 #[cfg(test)]
 mod test_support;
+
+#[cfg(feature = "debugger")]
+pub mod preview;
