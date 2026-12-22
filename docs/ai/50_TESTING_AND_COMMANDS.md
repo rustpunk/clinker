@@ -1010,7 +1010,7 @@ Check the optional executor and lineage integrations independently.
 
 ```sh
 cargo test --offline --locked -p clinker-exec --features debugger --test debugger_admission
-cargo test --offline --locked -p clinker-lineage --features debugger --test debugger_isolation
+cargo test --offline --locked -p clinker --no-default-features --features lineage,clinker-plan/debugger --test debugger_isolation
 ```
 
 A standalone executor consumer importing `executor::debugger` and referencing `RunPolicy::admit_debug_cut` must fail with the feature disabled and compile with it enabled. These checks establish API exclusion and logical admission only.
@@ -1067,7 +1067,7 @@ Run `cargo test -p clinker-exec --locked --offline --features debugger --test de
 
 Run `cargo test --offline --locked -p clinker-exec --features debugger --test debugger_dispatch inspection::baseline` for private reconstruction, including empty inputs, logical limits, exact nested values, spill, cancellation, before-stage capture and repeated composition calls. The library test `reconstruction_requires_exact_layout_and_synthetic_context` checks invalid field names, metadata and document context.
 
-The debugger admission, store and dispatch integration tests pin the display, ingress and observation seals. Each fixture checks the actual seal independently before fixing the package version for the golden comparison. Investigate a changed digest against the format and plan identity before updating fixtures. Run `cargo test --locked --offline -p clinker-exec --features debugger --doc debugger::sample` for the display type boundary and `cargo test --locked --offline -p clinker-lineage --features debugger --test debugger_isolation` for lineage invariance.
+The debugger admission, store and dispatch integration tests pin the display, ingress and observation seals. Each fixture checks the actual seal independently before fixing the package version for the golden comparison. Investigate a changed digest against the format and plan identity before updating fixtures. Run `cargo test --locked --offline -p clinker-exec --features debugger --doc debugger::sample` for the display type boundary and `cargo test --locked --offline -p clinker --no-default-features --features lineage,clinker-plan/debugger --test debugger_isolation` for lineage invariance.
 
 Run `cargo test --offline --locked -p clinker-exec --features debugger --test debugger_dispatch inspection::baseline::edit` for edited Transform and Route evidence, baseline precedence, fresh output order, grant boundaries, cancellation and quota refusal.
 

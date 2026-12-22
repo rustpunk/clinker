@@ -55,3 +55,8 @@ clinker-exec = { workspace = true, features = ["test-utils"] }
 clinker-scenarios = { workspace = true }
 tempfile = { workspace = true }
 insta = "1"
+
+# Exercise both public APIs together without enabling either for normal builds.
+[[test]]
+name = "debugger_isolation"
+required-features = ["lineage", "clinker-plan/debugger"]

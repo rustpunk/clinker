@@ -1,6 +1,6 @@
 # Preview breakpoints and replay
 
-**Accepted design.** Enable the optional `debugger` Cargo feature on `clinker-plan` for selector discovery, local replay requirements and finite preview selection. The same opt-in on `clinker-exec` exposes bounded admission and enables the planner and record features. The record feature exposes borrowed scoped variables for private event encoding. The `clinker-lineage` opt-in forwards it for isolation checks. These features do not activate network transports. The default library builds omit debugger APIs. The executor supports finite virtual capture and verification of an unchanged baseline. Edits on supported row-local paths can run locally. Rust hosts can use the synchronous preview API described below.
+**Accepted design.** Enable the optional `debugger` Cargo feature on `clinker-plan` for selector discovery, local replay requirements and finite preview selection. The same opt-in on `clinker-exec` exposes bounded admission and enables the planner and record features. The record feature exposes borrowed scoped variables for private event encoding. The CLI integration test combines lineage with the planner feature for isolation checks. The lineage crate stays featureless. These features do not activate network transports. The default library builds omit debugger APIs. The executor supports finite virtual capture and verification of an unchanged baseline. Edits on supported row-local paths can run locally. Rust hosts can use the synchronous preview API described below.
 
 ### Current artifact compatibility
 

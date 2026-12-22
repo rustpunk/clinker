@@ -534,3 +534,9 @@ Variable lineage now separates aggregate grouping and filter decisions from fiel
 Configuration variables that feed deduplication keys now appear as step
 controls. An implicit same-input window records grouping and ordering
 controls. Window attribution remains incomplete, including named lookups.
+
+## Preview and lineage isolation
+
+The CLI integration test uses its existing lineage dependency with the
+planner debugger feature to check authored provenance before and after
+preview selection. The lineage manifest adds no feature or dependency.

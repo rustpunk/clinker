@@ -1,5 +1,3 @@
-#![cfg(feature = "debugger")]
-
 use clinker_lineage::{column_lineage_local_diagnostic_paths, variable_lineage};
 use clinker_plan::config::{CompileContext, composition::AuthoredNodeAddress, parse_config};
 use clinker_plan::plan::EffectiveRuntimeVariables;
