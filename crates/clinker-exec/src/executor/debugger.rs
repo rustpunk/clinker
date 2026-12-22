@@ -1,6 +1,7 @@
 //! Admission and per-run accounting for finite debugger selections.
 //! No production readers, writers or worker handles are accepted here.
 
+pub(crate) mod batch;
 pub mod display;
 pub mod ingress;
 pub mod outcomes;

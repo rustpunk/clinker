@@ -5,7 +5,7 @@ pub mod baseline;
 use super::{Error, Lease, Part, Scope, Session, ShutdownToken};
 use crate::executor::debugger::{
     DigestWriter,
-    display::{Cell, Grant},
+    display::{Cell, DisplayError, Grant},
     outcomes::{Execution, Operator},
     transcript::{self, Atom, Entries, Role, View},
 };
@@ -130,6 +130,12 @@ impl Execution {
     }
 }
 
+pub(crate) enum Association {
+    Default,
+    Only(NonZeroU64),
+    All,
+}
+
 impl RetainedExecution {
     /// Private host accounting for the entire execution, including hidden
     /// results. Authorize the complete capture before requesting this.
@@ -187,7 +193,7 @@ impl RetainedExecution {
         read: &mut [u8],
         output: &'a mut [u8],
     ) -> Result<Page<'a>, Error> {
-        self.inspect_for(request, None, cancel, read, output)
+        self.inspect_for(request, Association::Default, cancel, read, output)
     }
 
     // Only the single-source facade can request a separately authorized
@@ -196,7 +202,7 @@ impl RetainedExecution {
     pub(crate) fn inspect_for<'a>(
         &mut self,
         request: Request<'_>,
-        input: Option<NonZeroU64>,
+        association: Association,
         cancel: &ShutdownToken,
         read: &mut [u8],
         output: &'a mut [u8],
@@ -247,7 +253,7 @@ impl RetainedExecution {
                     return;
                 }
             };
-            if input.is_some_and(|id| origin.source != 0 || origin.ordinal != id.get()) {
+            if matches!(association,Association::Only(id) if origin.source != 0 || origin.ordinal != id.get()) {
                 return;
             }
             if events == limit {
@@ -257,13 +263,15 @@ impl RetainedExecution {
             let item = Event {
                 version: VERSION,
                 terminal: request.terminal,
+                source:None,lookup:None,
                 outcome,
-                input: self.show_origin.then_some(Ordinal(origin.ordinal)),
+                input: (self.show_origin || matches!(association,Association::All) && origin.source == 0).then_some(Ordinal(origin.ordinal)),
                 cells: fields.map(|fields| Cells {
                     fields,
                     row: point.row,
                     terminal: request.terminal,
                     grants: request.grants,
+                    reshape_audit: false,
                     masked: &masked,
                 }),
             };
@@ -310,10 +318,20 @@ impl Serialize for Ordinal {
 }
 
 #[derive(serde::Serialize)]
+struct Lookup<'a> {
+    source: &'a str,
+    input: Ordinal,
+}
+
+#[derive(serde::Serialize)]
 struct Event<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lookup: Option<Lookup<'a>>,
     version: u16,
     terminal: usize,
     outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     input: Option<Ordinal>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -325,6 +343,7 @@ struct Cells<'a> {
     fields: Entries<'a>,
     terminal: usize,
     grants: &'a [Grant<'a>],
+    reshape_audit: bool,
     masked: &'a std::cell::Cell<bool>,
 }
 
@@ -333,19 +352,34 @@ impl Serialize for Cells<'_> {
         let mut seq = s.serialize_seq(None)?;
         for mut field in self.fields.clone() {
             let name = field.name;
-            if field.role != Role::Plain
-                || name.starts_with('$')
-                || !self.row.field_names().any(|f| {
-                    f.qualifier.is_none() && f.name.as_ref() == name && self.row.is_nameable(f)
-                })
-            {
-                continue;
-            }
-            let cell = if !self
+            use clinker_plan::config::pipeline_node::{
+                RESHAPE_MUTATED_BY_COLUMN, RESHAPE_SYNTHESIZED_BY_COLUMN, RESHAPE_SYNTHETIC_COLUMN,
+            };
+            let granted = self
                 .grants
                 .iter()
-                .any(|g| g.terminal == self.terminal && g.field == name)
-            {
+                .any(|g| g.terminal == self.terminal && g.field == name);
+            // A granted name alone cannot turn a hidden engine column into
+            // an audit value. Keep all other system columns out of the page.
+            match field.role {
+                Role::Plain if !name.starts_with('$') => {}
+                Role::ReshapeAudit
+                    if self.reshape_audit
+                        && granted
+                        && matches!(
+                            name,
+                            RESHAPE_MUTATED_BY_COLUMN
+                                | RESHAPE_SYNTHESIZED_BY_COLUMN
+                                | RESHAPE_SYNTHETIC_COLUMN
+                        ) => {}
+                _ => continue,
+            }
+            if !self.row.field_names().any(|f| {
+                f.qualifier.is_none() && f.name.as_ref() == name && self.row.is_nameable(f)
+            }) {
+                continue;
+            }
+            let cell = if !granted {
                 self.masked.set(true);
                 Cell::Redacted { name }
             } else {
@@ -404,4 +438,61 @@ impl Serialize for Scalar<'_> {
             _ => Err(serde::ser::Error::custom("expected scalar")),
         }
     }
+}
+
+pub(crate) struct BatchDisplay<'a> {
+    pub terminal: usize,
+    pub grants: &'a [Grant<'a>],
+    pub reshape_audit: bool,
+}
+
+/// Project one terminal of a completed batch. Only the host with grants for
+/// every association may request the driving source and ordinal.
+pub(crate) fn batch_row(
+    row: &Row,
+    fields: Entries<'_>,
+    display: BatchDisplay<'_>,
+    origin: Option<(&str, u64)>,
+    lookup: Option<(&str, u64)>,
+    output: &mut [u8],
+) -> Result<(usize, bool), DisplayError> {
+    let BatchDisplay {
+        terminal,
+        grants,
+        reshape_audit,
+    } = display;
+    let restricted = std::cell::Cell::new(false);
+    let item = Event {
+        version: VERSION,
+        terminal,
+        outcome: "row",
+        lookup: lookup.map(|(source, n)| Lookup {
+            source,
+            input: Ordinal(n),
+        }),
+        source: origin.map(|(name, _)| name),
+        input: origin.map(|(_, i)| Ordinal(i)),
+        cells: Some(Cells {
+            row,
+            fields,
+            terminal,
+            grants,
+            reshape_audit,
+            masked: &restricted,
+        }),
+    };
+    let capacity = output.len();
+    let mut writer = &mut *output;
+    serde_json::to_writer(&mut writer, &item).map_err(|e| {
+        if e.is_io() {
+            DisplayError::Buffer
+        } else {
+            DisplayError::Unavailable
+        }
+    })?;
+    if writer.is_empty() {
+        return Err(DisplayError::Buffer);
+    }
+    writer[0] = b'\n';
+    Ok((capacity - writer.len() + 1, restricted.get()))
 }

@@ -427,19 +427,7 @@ fn run_cull_grouped(
     let mut order: Option<ResolvedSortKeys> = None;
     for key in group_order {
         let mut group = groups.take_group(&key, hard_limit, &budget)?;
-        if !order_fields.is_empty() && group.len() >= 2 {
-            // The Sort node's order, so a group's rows arrive in the same
-            // order a Sink `sort_order` would write them, with the authored
-            // `null_order`. Stable, so arrival order breaks ties.
-            // Resolved once per node, against the first sorted group's first
-            // row, and re-bound in place for a group whose rows sit behind
-            // another schema handle (one reloaded from a spill file).
-            let keys = order.get_or_insert_with(|| {
-                ResolvedSortKeys::for_sort_fields(order_fields, Some(group[0].0.schema()))
-            });
-            keys.bind_to(&group[0].0);
-            group.sort_by(|(a, _), (b, _)| keys.compare(a, b));
-        }
+        order_group(&mut group, order_fields, &mut order);
         // Every buffered group must have a computed decision: the decision
         // aggregate is keyed by the same `partition_key`, over the same
         // records, so a missing key is an internal invariant violation — fail
@@ -476,6 +464,86 @@ fn run_cull_grouped(
     )
 }
 
+fn order_group<I>(
+    group: &mut [(Record, I)],
+    order_fields: &[SortField],
+    order: &mut Option<ResolvedSortKeys>,
+) {
+    if !order_fields.is_empty() && group.len() >= 2 {
+        // The Sort node's order, so a group's rows arrive in the same
+        // order a Sink `sort_order` would write them, with the authored
+        // `null_order`. Stable, so arrival order breaks ties.
+        // Resolved once per node, against the first sorted group's first
+        // row, and re-bound in place for a group whose rows sit behind
+        // another schema handle (one reloaded from a spill file).
+        let keys = order.get_or_insert_with(|| {
+            ResolvedSortKeys::for_sort_fields(order_fields, Some(group[0].0.schema()))
+        });
+        keys.bind_to(&group[0].0);
+        group.sort_by(|(a, _), (b, _)| keys.compare(a, b));
+    }
+}
+
+#[cfg(feature = "debugger")]
+pub(crate) mod preview;
+
+// The live dispatcher and the private debugger use the same compiled
+// predicate, accumulator configuration and synthetic decision schema.
+fn decision_aggregate(
+    name: &str,
+    config: &CullBody,
+    compiled: &Arc<cxl::plan::CompiledAggregate>,
+    typed: &Arc<cxl::typecheck::TypedProgram>,
+    budget: &Arc<MemoryArbitrator>,
+) -> crate::aggregation::HashAggregator {
+    use crate::aggregation::{AggregatorConfig, HashAggregator};
+
+    let evaluator = ProgramEvaluator::new(Arc::clone(typed), false);
+
+    // Output schema = partition-by columns ++ the boolean decision column.
+    // Spill schema is unused (the predicate aggregate runs in-memory: budget
+    // 0 disables the group table's spill checks and `spill_dir: None` keeps
+    // every group resident), but `AggregatorConfig` still requires a value.
+    let drop_output_schema: SharedStorage<Schema> = config
+        .partition_by
+        .iter()
+        .map(|s| Box::<str>::from(s.as_str()))
+        .chain([Box::<str>::from(DROP_DECISION_COLUMN)])
+        .collect::<SchemaBuilder>()
+        .build();
+    let spill_schema: SharedStorage<Schema> = config
+        .partition_by
+        .iter()
+        .map(|s| Box::<str>::from(s.as_str()))
+        .chain([Box::<str>::from("__acc_state")])
+        .collect::<SchemaBuilder>()
+        .build();
+
+    let handle = ConsumerHandle::new();
+    HashAggregator::new(AggregatorConfig {
+        compiled: Arc::clone(compiled),
+        evaluator,
+        output_schema: drop_output_schema.clone(),
+        spill_schema,
+        // In-memory only: the raw-record buffer carries the spill burden,
+        // and the aggregate state is O(groups) — never spilled. The ingest
+        // loop below reads the hash aggregate's allocated group table, each
+        // group's key and accumulator heap, and its variable value heap
+        // before every admission; it can neither spill (`spill_dir: None`)
+        // nor back-pressure, so an unbounded group cardinality must fail
+        // loud rather than grow the state uncounted.
+        memory_budget: 0,
+        spill_dir: None,
+        spill_compress: false,
+        transform_name: format!("cull:{name}"),
+        consumer_handle: Arc::clone(&handle),
+        // The predicate aggregate runs in-memory (`budget: 0`,
+        // `spill_dir: None`) so it never spills, but `AggregatorConfig`
+        // requires an arbitrator; the run's shared one is the natural fit.
+        arbitrator: Arc::clone(budget),
+    })
+}
+
 /// Fold every input record through an in-memory aggregate over the OR of all
 /// rules' `drop_group_when` predicates and return a per-group removal
 /// decision keyed identically to the dispatch buffer.
@@ -508,52 +576,9 @@ fn compute_drop_decisions(
     input: &[(Record, crate::executor::stream_event::SourceRowId)],
     consumer_id: ConsumerId,
 ) -> Result<HashMap<Vec<GroupByKey>, bool>, PipelineError> {
-    use crate::aggregation::{AggregatorConfig, HashAggregator, SortRow};
+    use crate::aggregation::SortRow;
 
-    let evaluator = ProgramEvaluator::new(Arc::clone(typed), false);
-
-    // Output schema = partition-by columns ++ the boolean decision column.
-    // Spill schema is unused (the predicate aggregate runs in-memory: budget
-    // 0 disables the group table's spill checks and `spill_dir: None` keeps
-    // every group resident), but `AggregatorConfig` still requires a value.
-    let drop_output_schema: SharedStorage<Schema> = config
-        .partition_by
-        .iter()
-        .map(|s| Box::<str>::from(s.as_str()))
-        .chain([Box::<str>::from(DROP_DECISION_COLUMN)])
-        .collect::<SchemaBuilder>()
-        .build();
-    let spill_schema: SharedStorage<Schema> = config
-        .partition_by
-        .iter()
-        .map(|s| Box::<str>::from(s.as_str()))
-        .chain([Box::<str>::from("__acc_state")])
-        .collect::<SchemaBuilder>()
-        .build();
-
-    let handle = ConsumerHandle::new();
-    let mut stream = HashAggregator::new(AggregatorConfig {
-        compiled: Arc::clone(compiled),
-        evaluator,
-        output_schema: drop_output_schema.clone(),
-        spill_schema,
-        // In-memory only: the raw-record buffer carries the spill burden,
-        // and the aggregate state is O(groups) — never spilled. The ingest
-        // loop below reads the hash aggregate's allocated group table, each
-        // group's key and accumulator heap, and its variable value heap
-        // before every admission; it can neither spill (`spill_dir: None`)
-        // nor back-pressure, so an unbounded group cardinality must fail
-        // loud rather than grow the state uncounted.
-        memory_budget: 0,
-        spill_dir: None,
-        spill_compress: false,
-        transform_name: format!("cull:{name}"),
-        consumer_handle: Arc::clone(&handle),
-        // The predicate aggregate runs in-memory (`budget: 0`,
-        // `spill_dir: None`) so it never spills, but `AggregatorConfig`
-        // requires an arbitrator; the run's shared one is the natural fit.
-        arbitrator: Arc::clone(&ctx.memory_budget),
-    });
+    let mut stream = decision_aggregate(name, config, compiled, typed, &ctx.memory_budget);
 
     // The decision aggregate cannot spill (`budget: 0`, `spill_dir: None`) or
     // back-pressure, so its O(groups) accumulator state is arbitrator-invisible

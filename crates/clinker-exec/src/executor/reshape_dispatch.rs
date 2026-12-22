@@ -448,20 +448,12 @@ fn run_reshape_grouped(
     let mut order: Option<ResolvedSortKeys> = None;
     for key in group_order {
         let mut group = groups.take_group(&key, hard_limit, &budget)?;
-        if !order_fields.is_empty() && group.len() >= 2 {
-            // The Sort node's order, so each group's rows reach the rules in
-            // the order a Sink `sort_order` would write them, with the
-            // authored `null_order`. Stable, so arrival order breaks ties.
-            // Resolved once per node, against the first sorted group's first
-            // row, and re-bound in place for a group whose rows sit behind
-            // another schema handle (one reloaded from a spill file).
-            let keys = order.get_or_insert_with(|| {
-                ResolvedSortKeys::for_sort_fields(order_fields, Some(group[0].0.schema()))
-            });
-            keys.bind_to(&group[0].0);
-            group.sort_by(|(a, _), (b, _)| keys.compare(a, b));
+        order_group(&mut group, order_fields, &mut order);
+        if let Some(conflict) =
+            process_group(ctx, name, &mut rules, output_schema, group, &mut out)?
+        {
+            dlq_group_conflict(ctx, name, &conflict)?;
         }
-        process_group(ctx, name, &mut rules, output_schema, group, &mut out)?;
     }
     // Every group is taken: the buffer and its registration leave before
     // the output is emitted.
@@ -1189,21 +1181,93 @@ fn reshape_spill_error(node_name: &str, e: clinker_plan::SpillError) -> Pipeline
     }
 }
 
-/// Apply every rule to one group against its original snapshot, detect
-/// cross-rule mutation conflicts, and append the group's output rows.
-///
-/// On a mutation conflict the whole group rolls back: a `MutationConflict`
-/// DLQ entry is pushed for the colliding row and no output row from this
-/// group reaches the buffer (matching the correlation-group atomicity
-/// contract).
-fn process_group(
-    ctx: &mut ExecutorContext<'_>,
+// Keep identities attached to records across stable ordering, even when
+// several arrivals share a source ordinal and identical sort keys.
+fn order_group<I>(
+    group: &mut [(Record, I)],
+    order_fields: &[SortField],
+    order: &mut Option<ResolvedSortKeys>,
+) {
+    if !order_fields.is_empty() && group.len() >= 2 {
+        // The Sort node's order, so each group's rows reach the rules in
+        // the order a Sink `sort_order` would write them, with the
+        // authored `null_order`. Stable, so arrival order breaks ties.
+        // Resolved once per node, against the first sorted group's first
+        // row, and re-bound in place for a group whose rows sit behind
+        // another schema handle (one reloaded from a spill file).
+        let keys = order.get_or_insert_with(|| {
+            ResolvedSortKeys::for_sort_fields(order_fields, Some(group[0].0.schema()))
+        });
+        keys.bind_to(&group[0].0);
+        group.sort_by(|(a, _), (b, _)| keys.compare(a, b));
+    }
+}
+
+// Only a replay needs the trigger position. Keep live row storage unchanged,
+// including the temporary vector of synthesized records.
+trait GroupEvaluation {
+    type Identity: Copy;
+    fn context<'a>(
+        &'a self,
+        file: &'a Arc<str>,
+        name: &'a Arc<str>,
+        id: SourceRowId,
+        record: &'a Record,
+    ) -> EvalContext<'a>;
+    fn source(identity: Self::Identity) -> SourceRowId;
+}
+
+impl GroupEvaluation for ExecutorContext<'_> {
+    type Identity = SourceRowId;
+    fn context<'a>(
+        &'a self,
+        file: &'a Arc<str>,
+        name: &'a Arc<str>,
+        id: SourceRowId,
+        record: &'a Record,
+    ) -> EvalContext<'a> {
+        self.eval_ctx_for_record(file, name, id, record.doc_ctx())
+    }
+    fn source(identity: Self::Identity) -> SourceRowId {
+        identity
+    }
+}
+
+#[cfg(feature = "debugger")]
+impl GroupEvaluation for EvalContext<'_> {
+    // Keep the input event sequence attached through reordering and fan-out.
+    // A missing event link stays missing even when its source is known.
+    type Identity = (SourceRowId, Option<u64>);
+    fn context<'a>(
+        &'a self,
+        file: &'a Arc<str>,
+        name: &'a Arc<str>,
+        id: SourceRowId,
+        record: &'a Record,
+    ) -> EvalContext<'a> {
+        EvalContext {
+            source_file: file,
+            source_path: file,
+            source_name: name,
+            doc_ctx: record.doc_ctx(),
+            ..self.with_row(id.ordinal())
+        }
+    }
+    fn source(identity: Self::Identity) -> SourceRowId {
+        identity.0
+    }
+}
+
+/// Apply every rule to the original group. On conflict the caller owns
+/// rejection handling and no emission from this group reaches the output.
+fn process_group<C: GroupEvaluation>(
+    ctx: &C,
     node_name: &str,
     rules: &mut [CompiledRule],
     output_schema: &SharedStorage<clinker_record::Schema>,
-    group: Vec<(Record, crate::executor::stream_event::SourceRowId)>,
-    out: &mut Vec<(Record, crate::executor::stream_event::SourceRowId)>,
-) -> Result<(), PipelineError> {
+    group: Vec<(Record, C::Identity)>,
+    out: &mut Vec<(Record, C::Identity)>,
+) -> Result<Option<MutationConflict>, PipelineError> {
     // Per original row: accumulated field writes (field → (value, rule
     // name)). A second write to an already-written field by a different
     // rule is a conflict; the stored rule name names the prior writer.
@@ -1212,23 +1276,18 @@ fn process_group(
     // Per original row: the rule labels that mutated it, for the
     // `$meta.mutated_by` audit stamp.
     let mut mutated_by: Vec<Vec<String>> = (0..group.len()).map(|_| Vec::new()).collect();
-    // Synthesized rows accumulated across rules: `(record, source_row_num)`.
-    let mut synthesized: Vec<(Record, crate::executor::stream_event::SourceRowId)> = Vec::new();
-    // First detected cross-rule mutation conflict, captured as owned data
-    // so the whole group can roll back to the DLQ once the immutable
-    // `ctx` borrow held by the eval context is released.
-    let mut conflict: Option<MutationConflict> = None;
+    let mut synthesized = Vec::new();
 
-    'rules: for rule in rules.iter_mut() {
-        for (row_idx, (record, row_num)) in group.iter().enumerate() {
+    for rule in rules.iter_mut() {
+        for (row_idx, (record, identity)) in group.iter().enumerate() {
+            let row_num = C::source(*identity);
             // Per-record evaluation context carries the record's own
             // source attribution and envelope. The Arcs live for the
             // record's loop iteration so the borrowing `EvalContext` is
             // valid across every rule-program eval below.
             let source_file = source_file_arc_of(record);
             let source_name = source_name_arc_of(record);
-            let eval_ctx =
-                ctx.eval_ctx_for_record(&source_file, &source_name, *row_num, record.doc_ctx());
+            let eval_ctx = ctx.context(&source_file, &source_name, row_num, record);
 
             // `when` predicate: a trigger row emits.
             let triggered = matches!(
@@ -1250,15 +1309,14 @@ fn process_group(
                     // Content-dependent collision two rules could not be
                     // proven disjoint at compile time. Capture the conflict
                     // and stop — the whole group rolls back to the DLQ.
-                    conflict = Some(MutationConflict {
+                    return Ok(Some(MutationConflict {
                         rule_a: prior_rule.clone(),
                         rule_b: rule.name.clone(),
                         field: field.clone(),
                         record: record.clone(),
-                        row_num: *row_num,
+                        row_num,
                         failed_at: DlqFailureStamp::now(),
-                    });
-                    break 'rules;
+                    }));
                 }
                 mutations[row_idx].insert(field.clone(), (value, rule.name.clone()));
                 rule_mutated_this_row = true;
@@ -1284,29 +1342,23 @@ fn process_group(
                     new_row.set(field, value);
                 }
                 stamp_audit(&mut new_row, true, &rule_label(node_name, &rule.name), &[]);
-                synthesized.push((new_row, *row_num));
+                synthesized.push((new_row, *identity));
             }
         }
     }
 
-    // Conflict: the whole correlation group rolls back. No output row from
-    // this group reaches the buffer.
-    if let Some(c) = conflict {
-        return dlq_group_conflict(ctx, node_name, &c);
-    }
-
     // No conflict: emit originals (with staged mutations + audit stamps)
     // followed by synthesized rows, preserving within-group order.
-    for (row_idx, (record, row_num)) in group.into_iter().enumerate() {
+    for (row_idx, (record, identity)) in group.into_iter().enumerate() {
         let mut row = clone_into_schema(&record, output_schema);
         for (field, (value, _)) in mutations[row_idx].drain() {
             row.set(&field, value);
         }
         stamp_audit(&mut row, false, "", &mutated_by[row_idx]);
-        out.push((row, row_num));
+        out.push((row, identity));
     }
     out.append(&mut synthesized);
-    Ok(())
+    Ok(None)
 }
 
 /// Push a `MutationConflict` DLQ entry for the colliding row and roll the
@@ -2127,3 +2179,9 @@ mod tests {
         });
     }
 }
+
+#[cfg(feature = "debugger")]
+pub(crate) mod preview;
+
+#[cfg(all(test, feature = "debugger"))]
+mod preview_tests;

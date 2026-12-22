@@ -2,6 +2,8 @@
 //! bytes and ordering, not semantic completeness. A sealed stream must still
 //! pass capsule validation before any replay or session handoff.
 
+mod partition;
+
 use super::{
     Admission, CompiledSourceInstanceId, Stop,
     transcript::{self, View},
@@ -93,9 +95,11 @@ struct Buffer {
     handle: Arc<ConsumerHandle>,
     root: PathBuf,
     file: Option<File>,
+    partition: Option<partition::Stream>,
     disk: u64,
     offset: u64,
     pages: Option<Box<Page>>,
+    visited: Option<Box<Page>>,
     skip: usize,
     reading: bool,
     failure: Option<Error>,
@@ -118,18 +122,31 @@ impl Buffer {
         }
         self.skip = 0;
     }
+    // Repeated reads move complete pages to a reverse list without
+    // changing their charge. Reassemble before any spill or new scan.
+    fn rewind_pages(&mut self) {
+        while let Some(mut page) = self.visited.take() {
+            self.visited = page.next.take();
+            page.next = self.pages.take();
+            self.pages = Some(page);
+        }
+    }
     fn release(&mut self, budget: &MemoryArbitrator) {
+        self.rewind_pages();
         while self.pages.is_some() {
             self.pop();
         }
         // The anonymous file is unlinked by the OS on close.
         drop(self.file.take());
-        budget.release_spill_bytes(LABEL, std::mem::take(&mut self.disk));
+        if self.partition.is_none() {
+            budget.release_spill_bytes(LABEL, std::mem::take(&mut self.disk));
+        }
     }
     fn check(&self) -> Result<(), Error> {
         self.failure.map_or(Ok(()), Err)
     }
     fn spill(&mut self, budget: &MemoryArbitrator) -> Result<(), PipelineError> {
+        self.rewind_pages();
         if self.pages.is_none() {
             return Ok(());
         }
@@ -152,6 +169,22 @@ impl Buffer {
         result
     }
     fn write_pages(&mut self, budget: &MemoryArbitrator) -> Result<(), PipelineError> {
+        if self.partition.is_some() {
+            while let Some(page) = &self.pages {
+                if self.cancel.is_requested() {
+                    return Err(PipelineError::Interrupted);
+                }
+                let data = &page.bytes[self.skip..page.used];
+                if !data.is_empty() {
+                    if let Some(stream) = &mut self.partition {
+                        stream.append(&self.root, data)?;
+                    }
+                    self.disk += data.len() as u64;
+                }
+                self.pop();
+            }
+            return Ok(());
+        }
         if self.file.is_none() {
             self.file = Some(tempfile::tempfile_in(&self.root).map_err(PipelineError::Io)?);
         }
@@ -189,6 +222,21 @@ impl Buffer {
         self.reverse();
         self.reading = true;
         let mut hash = blake3::Hasher::new();
+        if let Some(stream) = &self.partition {
+            stream.check_size()?;
+            let mut reader = partition::Reader::default();
+            let mut scratch = [0; BLOCK];
+            let mut offset = 0;
+            while offset < self.disk {
+                if cancel.is_requested() {
+                    return Err(Error::Cancelled);
+                }
+                let n = (self.disk - offset).min(BLOCK as u64) as usize;
+                reader.read(stream, offset, &mut scratch[..n])?;
+                hash.update(&scratch[..n]);
+                offset += n as u64;
+            }
+        }
         if let Some(file) = &mut self.file {
             file.flush().map_err(|_| Error::Io)?;
             file.rewind().map_err(|_| Error::Io)?;
@@ -259,10 +307,22 @@ impl WalkOwnedSpill for Buffer {
     }
 }
 
-struct Storage {
+// The arbitrator publishes a new registry snapshot per consumer. Keep
+// that registration alive until its last walk-owned buffer is released.
+struct Registration {
     budget: Arc<MemoryArbitrator>,
-    handle: Arc<ConsumerHandle>,
     id: ConsumerId,
+    handle: Arc<ConsumerHandle>,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        self.budget.unregister_consumer(self.id);
+    }
+}
+
+struct Storage {
+    owner: Rc<Registration>,
     buffer: Rc<RefCell<Buffer>>,
     registration: Option<WalkOwnedRegistration>,
     cancel: ShutdownToken,
@@ -270,8 +330,7 @@ struct Storage {
 impl Drop for Storage {
     fn drop(&mut self) {
         drop(self.registration.take());
-        self.buffer.borrow_mut().release(&self.budget);
-        self.budget.unregister_consumer(self.id);
+        self.buffer.borrow_mut().release(&self.owner.budget);
     }
 }
 
@@ -292,29 +351,46 @@ impl Storage {
                 },
             )
             .map_err(|_| Error::Memory)?;
+        Self::with_owner(
+            Rc::new(Registration { budget, id, handle }),
+            spill_root,
+            cancel,
+        )
+    }
+
+    fn with_owner(
+        owner: Rc<Registration>,
+        spill_root: &Path,
+        cancel: ShutdownToken,
+    ) -> Result<Self, Error> {
         let buffer = Rc::new(RefCell::new(Buffer {
             cancel: cancel.clone(),
-            handle: handle.clone(),
+            handle: owner.handle.clone(),
             root: spill_root.to_owned(),
             file: None,
+            partition: None,
             disk: 0,
             offset: 0,
             pages: None,
+            visited: None,
             skip: 0,
             reading: false,
             failure: None,
         }));
         let mut storage = Storage {
-            budget,
-            handle,
-            id,
+            owner,
             buffer,
             registration: None,
             cancel,
         };
         storage.registration = Some(
-            register_walk_owned(&storage.budget, id, &storage.handle, &storage.buffer)
-                .map_err(|_| Error::Memory)?,
+            register_walk_owned(
+                &storage.owner.budget,
+                storage.owner.id,
+                &storage.owner.handle,
+                &storage.buffer,
+            )
+            .map_err(|_| Error::Memory)?,
         );
         Ok(storage)
     }
@@ -323,7 +399,7 @@ impl Storage {
             return Err(Error::Cancelled);
         }
         self.buffer.borrow().check()?;
-        if self.handle.take_spill_request() {
+        if self.owner.handle.take_spill_request() {
             self.spill()?;
         }
         Ok(())
@@ -331,20 +407,25 @@ impl Storage {
     fn spill(&self) -> Result<(), Error> {
         let mut buffer = self.buffer.borrow_mut();
         buffer
-            .spill(&self.budget)
+            .spill(&self.owner.budget)
             .map_err(|_| buffer.failure.unwrap_or(Error::Io))
     }
     fn grow(&self) -> Result<(), Error> {
         // Do not hold the walk cell while charging. This request may itself
         // elect and spill our previously filled pages.
-        if let Err(short) = self.handle.try_grow(CHARGE) {
+        if let Err(short) = self.owner.handle.try_grow(CHARGE) {
             self.buffer.borrow().check()?;
-            if short.is_closed() || short.oversized || thread_role(&self.budget) == ThreadRole::Walk
+            if short.is_closed()
+                || short.oversized
+                || thread_role(&self.owner.budget) == ThreadRole::Walk
             {
                 return Err(Error::Memory);
             }
             self.spill()?;
-            self.handle.try_grow(CHARGE).map_err(|_| Error::Memory)?;
+            self.owner
+                .handle
+                .try_grow(CHARGE)
+                .map_err(|_| Error::Memory)?;
         }
         let mut buffer = self.buffer.borrow_mut();
         buffer.pages = Some(Box::new(Page {
@@ -372,6 +453,227 @@ impl Storage {
             page.bytes[page.used..page.used + n].copy_from_slice(&data[..n]);
             page.used += n;
             data = &data[n..];
+        }
+        Ok(())
+    }
+}
+
+// No borrow of the walk-owned buffer may cross an operator callback.
+// A spill between frames moves all resident pages to the end of the
+// file. Resume at the absolute byte offset, including any partial page.
+struct Cursor<'a> {
+    buffer: &'a RefCell<Buffer>,
+    reader: partition::Reader,
+    offset: u64,
+    skip: usize,
+}
+
+impl Drop for Cursor<'_> {
+    fn drop(&mut self) {
+        self.buffer.borrow_mut().rewind_pages();
+    }
+}
+
+impl Cursor<'_> {
+    fn read(&mut self, mut dst: &mut [u8]) -> Result<(), Error> {
+        let mut buffer = self.buffer.borrow_mut();
+        buffer.check()?;
+        if self.offset < buffer.disk {
+            let count = (buffer.disk - self.offset).min(dst.len() as u64) as usize;
+            if let Some(stream) = &buffer.partition {
+                self.reader.read(stream, self.offset, &mut dst[..count])?;
+            } else {
+                let file = buffer.file.as_mut().ok_or(Error::Invalid)?;
+                file.seek(SeekFrom::Start(self.offset))
+                    .map_err(|_| Error::Io)?;
+                file.read_exact(&mut dst[..count]).map_err(|_| Error::Io)?;
+            }
+            self.offset += count as u64;
+            self.skip = 0;
+            dst = &mut dst[count..];
+        }
+        while !dst.is_empty() {
+            let page = buffer.pages.as_ref().ok_or(Error::Invalid)?;
+            if self.skip == page.used {
+                let mut old = buffer.pages.take().ok_or(Error::Invalid)?;
+                buffer.pages = old.next.take();
+                old.next = buffer.visited.take();
+                buffer.visited = Some(old);
+                self.skip = 0;
+                continue;
+            }
+            let count = (page.used - self.skip).min(dst.len());
+            dst[..count].copy_from_slice(&page.bytes[self.skip..self.skip + count]);
+            self.offset += count as u64;
+            self.skip += count;
+            dst = &mut dst[count..];
+        }
+        Ok(())
+    }
+}
+
+/// Repeatable private output for a finite multi-input selection. The same
+/// consumer, allocation path and spill quota apply as for one-pass frames.
+pub(super) struct BatchPages {
+    storage: Storage,
+    hash: blake3::Hasher,
+    count: u64,
+    max_frame: usize,
+}
+
+impl BatchPages {
+    // Bound the number of walk cells sharing one registration. The
+    // arbitrator copies the consumer list on registration, while the walk
+    // scans siblings on removal and can spill them together. Each group
+    // still owns its own seal, cursor and pages in the shared spill file.
+    pub(super) const PARTITION_FILE_BYTES: usize = partition::Stream::INDIRECT;
+    pub(super) const PARTITIONS_PER_CONSUMER: usize = 64;
+
+    pub(super) fn first_partition(
+        budget: Arc<MemoryArbitrator>,
+        root: &Path,
+        cancel: ShutdownToken,
+    ) -> Result<Self, Error> {
+        let pages = Self::new(budget.clone(), root, cancel)?;
+        pages.storage.buffer.borrow_mut().partition = Some(partition::Stream::new(budget));
+        Ok(pages)
+    }
+
+    pub(super) fn sibling_partition(&self, root: &Path, new_consumer: bool) -> Result<Self, Error> {
+        let previous = self.storage.buffer.borrow();
+        let stream = previous.partition.as_ref().ok_or(Error::Invalid)?.sibling();
+        drop(previous);
+        let storage = if new_consumer {
+            Storage::new(
+                self.storage.owner.budget.clone(),
+                root,
+                self.storage.cancel.clone(),
+            )?
+        } else {
+            Storage::with_owner(
+                self.storage.owner.clone(),
+                root,
+                self.storage.cancel.clone(),
+            )?
+        };
+        storage.buffer.borrow_mut().partition = Some(stream);
+        Ok(Self::empty(storage))
+    }
+
+    // Per-spool state outside the individually charged pages. Include the
+    // walk registration, shared handle and private spill root.
+    pub(super) fn indirect_bytes(root: &Path) -> usize {
+        size_of::<Buffer>()
+            + size_of::<Registration>()
+            + size_of::<ConsumerHandle>()
+            + size_of::<CaptureConsumer>()
+            + size_of::<WalkOwnedRegistration>()
+            + root.as_os_str().len()
+            + 16 * size_of::<usize>()
+    }
+
+    pub(super) fn new(
+        budget: Arc<MemoryArbitrator>,
+        root: &Path,
+        revoked: ShutdownToken,
+    ) -> Result<Self, Error> {
+        Ok(Self::empty(Storage::new(budget, root, revoked)?))
+    }
+    fn empty(storage: Storage) -> Self {
+        Self {
+            storage,
+            hash: blake3::Hasher::new(),
+            count: 0,
+            max_frame: 0,
+        }
+    }
+
+    pub(super) fn append(&mut self, frame: &[u8]) -> Result<(), Error> {
+        self.storage.append(frame)?;
+        self.hash.update(frame);
+        self.count += 1;
+        self.max_frame = self.max_frame.max(frame.len());
+        Ok(())
+    }
+
+    pub(super) fn seal(&self) -> Result<(), Error> {
+        self.storage.poll()?;
+        self.storage
+            .buffer
+            .borrow_mut()
+            .verify(self.hash.finalize(), &self.storage.cancel)
+    }
+
+    pub(super) fn len(&self) -> Result<usize, Error> {
+        usize::try_from(self.count).map_err(|_| Error::Capacity)
+    }
+
+    pub(super) fn usage(&self) -> crate::preview::MultiStorageReport {
+        crate::preview::MultiStorageReport {
+            limit_bytes: self.storage.owner.budget.limit(),
+            resident_bytes: self.storage.owner.handle.bytes(),
+            peak_page_bytes: self.storage.owner.handle.peak_bytes(),
+            spill_bytes: self.storage.buffer.borrow().disk,
+            charged_bytes: self.storage.owner.budget.charged_bytes(),
+            live_spill_bytes: self.storage.owner.budget.cumulative_spill_bytes(),
+            written_bytes: self
+                .storage
+                .owner
+                .budget
+                .per_stage_spill_bytes_written()
+                .get(LABEL)
+                .copied()
+                .unwrap_or(0),
+        }
+    }
+
+    // Reserve the read slot before borrowing pages. Reclaim can move any
+    // resident prefix to disk. Never pop pages on a repeated inspection.
+    pub(super) fn visit(
+        &self,
+        mut visit: impl FnMut(&[u8]) -> Result<(), crate::preview::Error>,
+    ) -> Result<(), crate::preview::Error> {
+        let _charge = self
+            .storage
+            .owner
+            .budget
+            .reserve(
+                self.max_frame as u64,
+                crate::pipeline::memory::ledger::Requester::governed(),
+            )
+            .map_err(|_| Error::Memory)?;
+        let mut scratch = vec![0u8; self.max_frame];
+        self.storage.poll()?;
+        {
+            let buffer = self.storage.buffer.borrow();
+            if let Some(stream) = &buffer.partition {
+                stream.check_size()?;
+            }
+            if let Some(file) = buffer.file.as_ref()
+                && file.metadata().map_err(|_| Error::Io)?.len() != buffer.disk
+            {
+                return Err(Error::Invalid.into());
+            }
+        }
+        let mut cursor = Cursor {
+            buffer: &self.storage.buffer,
+            reader: partition::Reader::default(),
+            offset: 0,
+            skip: 0,
+        };
+        let mut hash = blake3::Hasher::new();
+        for _ in 0..self.count {
+            self.storage.poll()?;
+            cursor.read(&mut scratch[..transcript::HEADER])?;
+            let size = transcript::frame_size(&scratch[..transcript::HEADER])
+                .map_err(|_| Error::Invalid)?;
+            let frame = scratch.get_mut(..size).ok_or(Error::Invalid)?;
+            cursor.read(&mut frame[transcript::HEADER..])?;
+            hash.update(frame);
+            visit(frame)?;
+        }
+        if hash.finalize() != self.hash.finalize() {
+            return Err(Error::Invalid.into());
         }
         Ok(())
     }
@@ -423,7 +725,9 @@ impl<'a> Store<'a> {
     }
     /// Highest resident page charge so far.
     pub fn peak_bytes(&self) -> u64 {
-        self.storage.as_ref().map_or(0, |s| s.handle.peak_bytes())
+        self.storage
+            .as_ref()
+            .map_or(0, |s| s.owner.handle.peak_bytes())
     }
     /// Charge and retain one complete frame, in sequence.
     pub fn push(&mut self, frame: &[u8]) -> Result<(), Error> {
@@ -530,7 +834,7 @@ impl Sealed {
             // this consumer at EOF before dropping its spill reservation.
             self.completed = Some(Usage {
                 spill_bytes: storage.buffer.borrow().disk,
-                peak_page_bytes: storage.handle.peak_bytes(),
+                peak_page_bytes: storage.owner.handle.peak_bytes(),
             });
             return Ok(None);
         }
@@ -554,6 +858,59 @@ impl Sealed {
     }
 }
 
+/// Exercise the same sealed pages with resident and forced-disk reads.
+/// The operator fixture supplies its own expected identities and values.
+#[cfg(test)]
+pub(in crate::executor) fn check_spilled_rows(
+    frames: &[Vec<u8>],
+    schema: &clinker_record::owned_storage::SharedStorage<clinker_record::Schema>,
+    mut check: impl FnMut(
+        usize,
+        transcript::Position,
+        transcript::Origin,
+        transcript::Entries<'_>,
+        clinker_record::Record,
+    ),
+) {
+    let root = tempfile::tempdir().unwrap();
+    let budget = tests::budget();
+    let mut pages =
+        BatchPages::new(budget.clone(), root.path(), ShutdownToken::detached()).unwrap();
+    for frame in frames {
+        pages.append(frame).unwrap();
+    }
+    pages.seal().unwrap();
+    assert_eq!(pages.usage().spill_bytes, 0);
+    for spill in [false, true] {
+        if spill {
+            pages.storage.owner.handle.request_spill();
+        }
+        let mut seen = 0;
+        pages
+            .visit(|frame| {
+                assert_eq!(frame, frames[seen]);
+                let (pos, View::Row(origin, row)) = transcript::decode(frame).unwrap() else {
+                    panic!()
+                };
+                let fields = row.fields.clone();
+                let record = transcript::restore_input(row, schema, 128).unwrap();
+                check(seen, pos, origin, fields, record);
+                seen += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seen, frames.len());
+    }
+    assert_eq!(
+        pages.usage().spill_bytes,
+        frames.iter().map(|v| v.len() as u64).sum::<u64>()
+    );
+    drop(pages);
+    assert_eq!(budget.charged_bytes(), 0);
+    assert_eq!(budget.cumulative_spill_bytes(), 0);
+    assert!(root.path().read_dir().unwrap().next().is_none());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -563,7 +920,7 @@ mod tests {
     };
     use clinker_plan::config::CompressMode;
 
-    fn budget() -> Arc<MemoryArbitrator> {
+    pub(super) fn budget() -> Arc<MemoryArbitrator> {
         Arc::new(MemoryArbitrator::with_policy(
             4 * CHARGE,
             0.8,
@@ -604,7 +961,7 @@ mod tests {
             .borrow_mut()
             .verify(digest, &storage.cancel)
             .unwrap();
-        let handle = storage.handle.clone();
+        let handle = storage.owner.handle.clone();
         let mut stream = Sealed {
             storage: Some(storage),
             count: 2,
@@ -646,7 +1003,7 @@ mod tests {
         let mut out = vec![0; data.len()];
         buffer.read(&mut out[..split]).unwrap();
         drop(buffer);
-        storage.handle.request_spill();
+        storage.owner.handle.request_spill();
         storage.poll().unwrap();
         assert_eq!(budget.sum_consumer_usage(), 0);
         assert_eq!(budget.cumulative_spill_bytes(), data.len() as u64 - 7);
@@ -671,7 +1028,7 @@ mod tests {
         cancel.request();
         let mut buffer = storage.buffer.borrow_mut();
         assert!(matches!(
-            buffer.spill_owned(storage.id, &budget),
+            buffer.spill_owned(storage.owner.id, &budget),
             Err(PipelineError::Interrupted)
         ));
         assert_eq!(buffer.check(), Err(Error::Cancelled));
@@ -705,6 +1062,178 @@ mod tests {
         assert_eq!(budget.sum_consumer_usage(), 0);
         assert_eq!(budget.cumulative_spill_bytes(), 0);
         assert!(root.path().read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
+    fn shared_partition_registration_outlives_first_spool_and_spills_remaining_cells() {
+        use crate::pipeline::memory::ledger::Requester;
+        use transcript::{Event, Origin, Position};
+        let root = tempfile::tempdir().unwrap();
+        let budget = budget();
+        let set = Rc::new(RefCell::new(WalkReclaimSet::new(WalkSpillSettings {
+            spill_root: Arc::from(root.path()),
+            spill_compress: CompressMode::Auto,
+            batch_size: 1,
+        })));
+        let _walk = WalkContextGuard::install(&budget, set.clone());
+        let first =
+            BatchPages::first_partition(budget.clone(), root.path(), ShutdownToken::detached())
+                .unwrap();
+        let id = first.storage.owner.id;
+        let second = first.sibling_partition(root.path(), false).unwrap();
+        let third = second.sibling_partition(root.path(), false).unwrap();
+        let mut streams = [first, second, third];
+        let mut scratch = [0; 512];
+        let mut expected = Vec::new();
+        for (i, pages) in streams.iter_mut().enumerate() {
+            let sequence = i as u64;
+            let n = transcript::encode(
+                &mut scratch,
+                Position {
+                    sequence,
+                    port: 0,
+                    parent: None,
+                },
+                Event::Dropped(Origin {
+                    source: 0,
+                    ordinal: sequence + 1,
+                }),
+            )
+            .unwrap();
+            expected.push(scratch[..n].to_vec());
+            pages.append(&scratch[..n]).unwrap();
+            pages.seal().unwrap();
+        }
+        assert_eq!(budget.consumer_count(), 1);
+        assert_eq!(set.borrow().owned_cell_count(id), 3);
+        assert_eq!(budget.sum_consumer_usage(), 3 * CHARGE);
+        let [first, second, third] = streams;
+        drop(first);
+        assert_eq!(set.borrow().owned_cell_count(id), 2);
+        assert_eq!(budget.sum_consumer_usage(), 2 * CHARGE);
+        let charge = budget.reserve(3 * CHARGE, Requester::governed()).unwrap();
+        assert_eq!(budget.charged_bytes(), charge.bytes());
+        assert_eq!(second.storage.owner.handle.bytes(), 0);
+        for (i, pages) in [(2, third), (1, second)] {
+            assert_eq!(pages.usage().spill_bytes, expected[i].len() as u64);
+            pages
+                .visit(|frame| {
+                    assert_eq!(frame, expected[i]);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        drop(charge);
+        assert_eq!(budget.consumer_count(), 0);
+        assert_eq!(set.borrow().owned_cell_count(id), 0);
+        assert_eq!(budget.charged_bytes(), 0);
+        assert_eq!(budget.cumulative_spill_bytes(), 0);
+        assert!(root.path().read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
+    fn active_input_can_spill_during_downstream_growth() {
+        use crate::pipeline::memory::ledger::Requester;
+        use transcript::{Event, Origin, Position};
+        let root = tempfile::tempdir().unwrap();
+        let budget = budget();
+        let set = Rc::new(RefCell::new(WalkReclaimSet::new(WalkSpillSettings {
+            spill_root: Arc::from(root.path()),
+            spill_compress: CompressMode::Auto,
+            batch_size: 1,
+        })));
+        let _walk = WalkContextGuard::install(&budget, set);
+        let mut pages =
+            BatchPages::new(budget.clone(), root.path(), ShutdownToken::detached()).unwrap();
+        let mut scratch = [0; 512];
+        let mut expected = Vec::new();
+        for sequence in 0..120 {
+            let n = transcript::encode(
+                &mut scratch,
+                Position {
+                    sequence,
+                    port: 0,
+                    parent: None,
+                },
+                Event::Dropped(Origin {
+                    source: 0,
+                    ordinal: sequence + 1,
+                }),
+            )
+            .unwrap();
+            pages.append(&scratch[..n]).unwrap();
+            expected.push(scratch[..n].to_vec());
+        }
+        pages.seal().unwrap();
+        assert_eq!(pages.usage().spill_bytes, 0);
+        let mut seen = 0;
+        for pass in 0..2 {
+            pages
+                .visit(|frame| {
+                    assert_eq!(frame, expected[seen % expected.len()]);
+                    if pass == 0 && seen == 90 {
+                        assert!(pages.storage.buffer.borrow().visited.is_some());
+                        let _downstream =
+                            budget.reserve(3 * CHARGE, Requester::governed()).unwrap();
+                        assert_eq!(pages.usage().resident_bytes, 0);
+                        assert!(pages.usage().spill_bytes > 0);
+                    }
+                    seen += 1;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(seen, 240);
+        drop(pages);
+        assert_eq!(budget.charged_bytes(), 0);
+        assert_eq!(budget.cumulative_spill_bytes(), 0);
+    }
+
+    #[test]
+    fn repeatable_pages_reject_modified_spill_and_release_all_charges() {
+        use transcript::{Event, Origin, Position};
+        let root = tempfile::tempdir().unwrap();
+        let budget = budget();
+        let mut pages =
+            BatchPages::new(budget.clone(), root.path(), ShutdownToken::detached()).unwrap();
+        let mut scratch = [0; 512];
+        let n = transcript::encode(
+            &mut scratch,
+            Position {
+                sequence: 0,
+                port: 0,
+                parent: None,
+            },
+            Event::Dropped(Origin {
+                source: 0,
+                ordinal: 1,
+            }),
+        )
+        .unwrap();
+        pages.append(&scratch[..n]).unwrap();
+        pages.seal().unwrap();
+        pages.storage.owner.handle.request_spill();
+        pages
+            .visit(|frame| {
+                assert_eq!(frame, &scratch[..n]);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(pages.usage().spill_bytes, n as u64);
+        {
+            let mut buffer = pages.storage.buffer.borrow_mut();
+            let file = buffer.file.as_mut().unwrap();
+            file.seek(SeekFrom::End(-1)).unwrap();
+            file.write_all(&[scratch[n - 1] ^ 1]).unwrap();
+        }
+        assert!(matches!(
+            pages.visit(|_| Ok(())),
+            Err(crate::preview::Error::Incompatible)
+        ));
+        drop(pages);
+        assert_eq!(budget.consumer_count(), 0);
+        assert_eq!(budget.charged_bytes(), 0);
+        assert_eq!(budget.cumulative_spill_bytes(), 0);
     }
 
     #[test]

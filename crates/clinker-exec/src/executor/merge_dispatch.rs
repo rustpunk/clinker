@@ -271,18 +271,7 @@ where
                         rn: crate::executor::stream_event::SourceRowId|
              -> Result<(), PipelineError> {
                 if let Some(canonical) = merge_output_schema.as_ref() {
-                    check_input_schema(canonical, record.schema(), name, "merge", upstream_name)?;
-                    // Rebuild record with the Merge's
-                    // `Arc<Schema>` so downstream operators hit
-                    // the ptr_eq fast path regardless of which
-                    // input the record originated from. Carry the
-                    // per-record envelope context across the
-                    // rebuild — each merged row keeps the document
-                    // it came from.
-                    let doc_ctx = record.doc_ctx().clone();
-                    let values = record.values().to_vec();
-                    record = Record::new(canonical.clone(), values);
-                    record.set_doc_ctx(doc_ctx);
+                    record = canonical_record(canonical, record, name, upstream_name)?;
                 }
                 merged.push((record, rn));
                 Ok(())
@@ -471,4 +460,17 @@ where
     })();
     ctx.finish_operator_signal(op_signal, &result);
     result.map(|_| ())
+}
+
+// Both production and finite virtual batches use this exact schema handoff.
+pub(crate) fn canonical_record(
+    canonical: &clinker_record::owned_storage::SharedStorage<clinker_record::Schema>,
+    record: Record,
+    name: &str,
+    upstream: &str,
+) -> Result<Record, PipelineError> {
+    check_input_schema(canonical, record.schema(), name, "merge", upstream)?;
+    let mut merged = Record::new(canonical.clone(), record.values().to_vec());
+    merged.set_doc_ctx(record.doc_ctx().clone());
+    Ok(merged)
 }

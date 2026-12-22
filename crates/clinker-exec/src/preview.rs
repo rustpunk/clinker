@@ -12,6 +12,7 @@
 #![doc = include_str!("preview/example.md")]
 
 mod error;
+mod multi;
 pub use crate::executor::debugger::{
     display::Grant,
     sample::{ReadFailure, Snapshot},
@@ -59,6 +60,7 @@ pub use clinker_plan::{
 };
 pub use clinker_record::{Record, Value};
 pub use error::Error;
+pub use multi::{Arm, InputSet, MultiCapture, MultiSelection, MultiStorageReport};
 use std::{
     num::{NonZeroU64, NonZeroUsize},
     path::Path,
@@ -423,7 +425,36 @@ impl Selection<'_> {
         read: &mut [u8],
         output: &'b mut [u8],
     ) -> Result<Page<'b>, Error> {
-        self.inspect_subset(capsule, access, display, None, read, output)
+        self.inspect_subset(
+            capsule,
+            access,
+            display,
+            inspection::Association::Default,
+            read,
+            output,
+        )
+    }
+
+    /// Include the original one-based source ordinal for each visible event.
+    /// Use only after authorizing every association for the sole virtual source
+    /// in this snapshot. An ordinal can repeat and is never a cross-source key.
+    /// This does not relax the terminal, field or display limits.
+    pub fn inspect_with_origins<'b>(
+        &self,
+        capsule: &mut Capsule,
+        access: &Access<'_>,
+        display: Display<'_>,
+        read: &mut [u8],
+        output: &'b mut [u8],
+    ) -> Result<Page<'b>, Error> {
+        self.inspect_subset(
+            capsule,
+            access,
+            display,
+            inspection::Association::All,
+            read,
+            output,
+        )
     }
 
     /// Return the visible events descending from one authorized, one-based
@@ -444,7 +475,7 @@ impl Selection<'_> {
             capsule,
             access,
             request.display,
-            Some(request.input),
+            inspection::Association::Only(request.input),
             read,
             output,
         )
@@ -455,7 +486,7 @@ impl Selection<'_> {
         capsule: &mut Capsule,
         access: &Access<'_>,
         display: Display<'_>,
-        input: Option<NonZeroU64>,
+        association: inspection::Association,
         read: &mut [u8],
         output: &'b mut [u8],
     ) -> Result<Page<'b>, Error> {
@@ -473,7 +504,7 @@ impl Selection<'_> {
                     grants: display.grants,
                     limit: display.limit,
                 },
-                input,
+                association,
                 &access.cancel.0,
                 read,
                 output,

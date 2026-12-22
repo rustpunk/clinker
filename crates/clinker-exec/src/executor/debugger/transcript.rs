@@ -57,6 +57,8 @@ pub struct Origin {
 pub enum Event<'a> {
     /// An input or emitted row.
     Row(Origin, &'a Record),
+    /// Direct join emission with driver and matched build source origins.
+    Joined(Origin, Origin, &'a Record),
     /// Document start.
     Open(&'a DocumentContext),
     /// Normal end.
@@ -125,6 +127,8 @@ pub struct Context<'a> {
 
 /// Logical row with all engine metadata and scoped variables.
 pub struct Row<'a> {
+    /// Source of the matched build row on a direct join emission only.
+    pub lookup: Option<Origin>,
     /// Inline document state.
     pub context: Context<'a>,
     /// Typed values in schema order, including engine fields.
@@ -265,6 +269,10 @@ impl<'a> Encoder<'a> {
                 self.write(&(Tag::Row, origin))?;
                 self.row(row)
             }
+            Event::Joined(driver, lookup, row) => {
+                self.write(&(Tag::Joined, driver, lookup))?;
+                self.row(row)
+            }
             Event::Open(ctx) => {
                 self.write(&Tag::Open)?;
                 self.context(ctx)
@@ -305,6 +313,7 @@ enum Tag {
     StructuralReject,
     Dropped,
     Rejected,
+    Joined,
 }
 
 fn take<'a, T: Deserialize<'a>>(bytes: &mut &'a [u8]) -> Result<T, Error> {
@@ -384,6 +393,7 @@ fn context<'a>(data: &mut &'a [u8]) -> Result<Context<'a>, Error> {
 }
 fn row<'a>(data: &mut &'a [u8]) -> Result<Row<'a>, Error> {
     Ok(Row {
+        lookup: None,
         context: context(data)?,
         fields: entries(data, true)?,
         variables: entries(data, false)?,
@@ -463,6 +473,13 @@ pub fn decode(frame: &[u8]) -> Result<(Position, View<'_>), Error> {
     }
     let view = match take(&mut data)? {
         Tag::Row => View::Row(origin(&mut data)?, row(&mut data)?),
+        Tag::Joined => {
+            let driver = origin(&mut data)?;
+            let lookup = origin(&mut data)?;
+            let mut record = row(&mut data)?;
+            record.lookup = Some(lookup);
+            View::Row(driver, record)
+        }
         Tag::Open => View::Open(context(&mut data)?),
         Tag::Close => View::Close(context(&mut data)?),
         Tag::StructuralReject => {
