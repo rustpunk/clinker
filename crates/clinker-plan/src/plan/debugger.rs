@@ -5,7 +5,7 @@
 
 pub mod cut;
 mod replay;
-pub use replay::{ReplayEligibility, ReplayRequirement};
+pub use replay::{ReplayEligibility, ReplayRequirement, check_combine};
 
 use super::execution::{DependencyType, PlanEdge, PlanNode};
 use super::{

@@ -177,6 +177,36 @@ pub(super) fn classify(
     ExactRecord
 }
 
+/// Check every expression evaluated by a binary hash Combine. This only
+/// establishes locality. It does not admit its inputs or enable record replay.
+pub fn check_combine(node: &PlanNode) -> Result<(), ReplayRequirement> {
+    use crate::config::pipeline_node::MatchMode;
+    use crate::plan::combine::CombineStrategy;
+    let PlanNode::Combine {
+        strategy: CombineStrategy::HashBuildProbe,
+        decomposed_predicate: Some(predicate),
+        typed: Some(body),
+        match_mode: MatchMode::First | MatchMode::All,
+        decomposed_from: None,
+        combine_inputs: Some(inputs),
+        ..
+    } = node
+    else {
+        return Err(ReplayRequirement::AllArms);
+    };
+    if inputs.len() != 2 || predicate.equalities.is_empty() || !predicate.ranges.is_empty() {
+        return Err(ReplayRequirement::AllArms);
+    }
+    for eq in &predicate.equalities {
+        check_program(&eq.left_program)?;
+        check_program(&eq.right_program)?;
+    }
+    if let Some(program) = &predicate.residual {
+        check_program(program)?;
+    }
+    check_program(body)
+}
+
 fn check_program(program: &TypedProgram) -> Result<(), ReplayRequirement> {
     let mut check = Locality {
         program,
