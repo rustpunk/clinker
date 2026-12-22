@@ -14,6 +14,7 @@
 //! - `mutate.set` writes an engine-stamped `$`-prefixed column.
 //! - `mutate.set` targets a column absent from the upstream schema
 //!   (Reshape mutates existing columns, never adds new ones).
+//! - `synthesize.overrides` targets a missing column in either copy mode.
 //! - `synthesize` with `copy_from: none` fails to override every column.
 //!
 //! One positive path is pinned alongside them: `partition_by: []` is the
@@ -205,6 +206,33 @@ fn mutate_set_unknown_target_rejected() {
         &diags,
         &["mutate.set target", "nonexistent", "does not add new ones"],
     );
+}
+
+#[test]
+fn synthesize_unknown_override_target_rejected() {
+    for mode in ["trigger", "none"] {
+        let yaml = pipeline_with_reshape_config(&format!(
+            r#"      partition_by: [id]
+      rules:
+        - name: r
+          when: "amount > 0"
+          synthesize:
+            copy_from: {mode}
+            overrides:
+              id: "id"
+              amount: "amount"
+              label: "label"
+              nonexistent: "amount + 1""#,
+        ));
+        assert_e200_contains(
+            &compile_diagnostics(&yaml),
+            &[
+                "synthesize.overrides target",
+                "nonexistent",
+                "upstream schema",
+            ],
+        );
+    }
 }
 
 #[test]

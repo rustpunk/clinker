@@ -51,6 +51,7 @@ pub(super) struct ReshapeNodeBinding<'a> {
 ///   not widen the user schema) and must not be a `partition_by` field or
 ///   an engine-stamped `$`-namespaced column — group identity must
 ///   survive Reshape;
+/// - `overrides` targets must already exist upstream in both copy modes;
 /// - `copy_from: none` requires every upstream column to appear in
 ///   `overrides`, so a synthesized row is never silently all-null;
 /// - no rule fragment references `$doc` document context, which the
@@ -308,6 +309,24 @@ pub(super) fn bind_reshape(
             }
             let mut overrides: Vec<(String, Arc<TypedProgram>)> = Vec::new();
             for (field, value) in &synth.overrides {
+                // A standalone emit can introduce a field, but synthesized
+                // rows have exactly the same slots as the original rows.
+                if !upstream.has_field(field) {
+                    diags.push(
+                        Diagnostic::error(
+                            "E200",
+                            format!(
+                                "reshape {name:?} rule {:?}: synthesize.overrides target {field:?} \
+                                 must identify one column in the upstream schema",
+                                rule.name
+                            ),
+                            LabeledSpan::primary(span, String::new()),
+                        )
+                        .with_help("emit the column from an upstream transform first"),
+                    );
+                    ok = false;
+                    continue;
+                }
                 let assignment = format!("emit {field} = ");
                 match typecheck_cxl(
                     name,

@@ -148,7 +148,7 @@ For each trigger row, `synthesize` emits one new row:
 - `copy_from: trigger` — the new row starts as a copy of the trigger row's values, then `overrides` are applied on top.
 - `copy_from: none` — the new row's columns start null; `overrides` must supply every column (enforced at compile time, so a synthesized row is never silently empty). Inside a composition, a column the caller's rows carry but the input port does not declare cannot be named, so it cannot be overridden: it stays empty on the synthesized row.
 
-Each `overrides:` entry is `field: <CXL expression>`, evaluated against the trigger row.
+Each `overrides:` entry is `field: <CXL expression>`, evaluated against the trigger row. In both copy modes, each target must identify one existing upstream column. To introduce a new column, emit it in a Transform before Reshape.
 
 Whichever `copy_from` a rule uses, a synthesized row keeps its trigger row's [`$source.*`](../cxl/system-variables.md) identity — `$source.name`, `$source.file`, and `$source.event_time`. Downstream, `$source.name` on a synthesized row names the Source its trigger came from, and if a later stage dead-letters the row, the entry is attributed to that Source: it counts toward that Source's `per_source` rate limit and is written to that Source's `per_source` dead-letter file when one is configured. See [Error Handling & DLQ](../pipelines/error-handling.md).
 
