@@ -483,6 +483,110 @@ impl From<ScopedSchemaAddress> for ScopedSchemaLeafAddress {
     }
 }
 
+fn parse_node_prefix<'a>(
+    input: &'a str,
+    segments: &mut std::str::Split<'a, char>,
+) -> Result<(Vec<String>, String), ScopedNodeAddressParseError> {
+    let malformed = || ScopedNodeAddressParseError::Malformed(input.to_owned());
+    if segments.next() != Some("")
+        || segments.next() != Some("v1")
+        || segments.next() != Some("config")
+    {
+        return Err(malformed());
+    }
+    let mut call_path = Vec::new();
+    loop {
+        match segments.next() {
+            Some("calls") => call_path.push(decode_pointer_segment(
+                segments.next().ok_or_else(malformed)?,
+            )?),
+            Some("nodes") => {
+                return Ok((
+                    call_path,
+                    decode_pointer_segment(segments.next().ok_or_else(malformed)?)?,
+                ));
+            }
+            _ => return Err(malformed()),
+        }
+    }
+}
+
+fn render_node_prefix(call_path: &[String], node_name: &str) -> String {
+    let mut output = String::from("/v1/config");
+    for call in call_path {
+        output.push_str("/calls/");
+        output.push_str(&encode_pointer_segment(call));
+    }
+    output.push_str("/nodes/");
+    output.push_str(&encode_pointer_segment(node_name));
+    output
+}
+
+/// One authored node at a particular composition call site. The wire form
+/// is the node prefix of a scoped config address, without a field selector.
+#[cfg(feature = "debugger")]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AuthoredNodeAddress {
+    call_path: Vec<String>,
+    node_name: String,
+}
+
+#[cfg(feature = "debugger")]
+impl AuthoredNodeAddress {
+    /// Copy nonempty authored names from a validated plan, outermost call first.
+    pub fn new(call_path: &[String], node_name: &str) -> Self {
+        Self {
+            call_path: call_path.to_vec(),
+            node_name: node_name.to_owned(),
+        }
+    }
+
+    /// Enclosing call sites, empty for a top-level node.
+    pub fn call_path(&self) -> &[String] {
+        &self.call_path
+    }
+
+    /// Local node name with all pointer escapes decoded.
+    pub fn node_name(&self) -> &str {
+        &self.node_name
+    }
+
+    /// Render a versioned address with RFC 6901 escapes for authored names.
+    pub fn render(&self) -> String {
+        render_node_prefix(&self.call_path, &self.node_name)
+    }
+
+    /// Accept only complete node addresses with nonempty names.
+    pub fn parse(input: &str) -> Result<Self, ScopedNodeAddressParseError> {
+        let mut segments = input.split('/');
+        let (call_path, node_name) = parse_node_prefix(input, &mut segments)?;
+        if segments.next().is_some()
+            || node_name.is_empty()
+            || call_path.iter().any(String::is_empty)
+        {
+            return Err(ScopedNodeAddressParseError::Malformed(input.to_owned()));
+        }
+        Ok(Self {
+            call_path,
+            node_name,
+        })
+    }
+}
+
+#[cfg(feature = "debugger")]
+impl Serialize for AuthoredNodeAddress {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.render())
+    }
+}
+
+#[cfg(feature = "debugger")]
+impl<'de> Deserialize<'de> for AuthoredNodeAddress {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::parse(&String::deserialize(deserializer)?).map_err(D::Error::custom)
+    }
+}
+
 impl ScopedNodeAddress {
     /// Build an address from an enclosing composition-call path, authored node
     /// name, and typed field.
@@ -530,55 +634,23 @@ impl ScopedNodeAddress {
 
     /// Parse a canonical `/v1/config/...` address.
     pub fn parse(input: &str) -> Result<Self, ScopedNodeAddressParseError> {
-        let raw_segments: Vec<&str> = input
-            .strip_prefix('/')
-            .ok_or_else(|| ScopedNodeAddressParseError::Malformed(input.to_owned()))?
-            .split('/')
-            .collect();
-        let segments: Vec<String> = raw_segments
-            .into_iter()
-            .map(decode_pointer_segment)
-            .collect::<Result<_, _>>()?;
-
-        if segments.first().map(String::as_str) != Some("v1")
-            || segments.get(1).map(String::as_str) != Some("config")
-        {
+        let mut segments = input.split('/');
+        let (call_path, node_name) = parse_node_prefix(input, &mut segments)?;
+        let (Some("fields"), Some(field), None) =
+            (segments.next(), segments.next(), segments.next())
+        else {
             return Err(ScopedNodeAddressParseError::Malformed(input.to_owned()));
-        }
-
-        let mut cursor = 2;
-        let mut call_path = Vec::new();
-        while segments.get(cursor).map(String::as_str) == Some("calls") {
-            let call = segments
-                .get(cursor + 1)
-                .ok_or_else(|| ScopedNodeAddressParseError::Malformed(input.to_owned()))?;
-            call_path.push(call.clone());
-            cursor += 2;
-        }
-
-        if segments.len() != cursor + 4
-            || segments[cursor] != "nodes"
-            || segments[cursor + 2] != "fields"
-        {
-            return Err(ScopedNodeAddressParseError::Malformed(input.to_owned()));
-        }
-
+        };
         Ok(Self::config_param(
             call_path,
-            segments[cursor + 1].clone(),
-            segments[cursor + 3].clone(),
+            node_name,
+            decode_pointer_segment(field)?,
         ))
     }
 
     /// Render the canonical versioned config address.
     pub fn render(&self) -> String {
-        let mut output = String::from("/v1/config");
-        for call in &self.call_path {
-            output.push_str("/calls/");
-            output.push_str(&encode_pointer_segment(call));
-        }
-        output.push_str("/nodes/");
-        output.push_str(&encode_pointer_segment(&self.node_name));
+        let mut output = render_node_prefix(&self.call_path, &self.node_name);
         output.push_str("/fields/");
         output.push_str(&encode_pointer_segment(self.field.name()));
         output
@@ -1255,6 +1327,52 @@ mod tests {
             "ProvenanceLayer must fit in 64 bytes, got {}",
             std::mem::size_of::<ProvenanceLayer>()
         );
+    }
+
+    #[cfg(feature = "debugger")]
+    #[test]
+    fn authored_node_address_preserves_scope_and_matches_provenance() {
+        for (calls, expected) in [
+            (vec![], "/v1/config/nodes/α~1~0"),
+            (
+                vec!["a/b".to_owned(), "nodes".to_owned()],
+                "/v1/config/calls/a~1b/calls/nodes/nodes/α~1~0",
+            ),
+        ] {
+            let address = AuthoredNodeAddress::new(&calls, "α/~");
+            assert_eq!(address.render(), expected);
+            let wire = serde_json::to_string(&address).unwrap();
+            assert_eq!(wire, format!(r#""{expected}""#));
+            let decoded: AuthoredNodeAddress = serde_json::from_str(&wire).unwrap();
+            assert_eq!(decoded, address);
+            assert_eq!(decoded.call_path(), calls);
+            assert_eq!(decoded.node_name(), "α/~");
+            let field = ScopedNodeAddress::config_param(calls, "α/~", "x/y");
+            assert_eq!(field.render(), format!("{expected}/fields/x~1y"));
+            assert!(ScopedNodeAddress::parse(expected).is_err());
+        }
+    }
+
+    #[cfg(feature = "debugger")]
+    #[test]
+    fn authored_node_address_rejects_partial_or_ambiguous_input() {
+        for input in [
+            "a.b",
+            "/v2/config/nodes/a",
+            "/v1/config/calls/a",
+            "/v1/config/calls//nodes/a",
+            "/v1/config/calls/a~2/nodes/b",
+            "/v1/config/nodes/",
+            "/v1/config/nodes/a~",
+            "/v1/config/nodes/a/",
+            "/v1/config/nodes/a/b",
+            "/v1/config/nodes/a/fields/b",
+        ] {
+            assert!(AuthoredNodeAddress::parse(input).is_err(), "{input}");
+            assert!(
+                serde_json::from_value::<AuthoredNodeAddress>(serde_json::json!(input)).is_err()
+            );
+        }
     }
 
     #[test]

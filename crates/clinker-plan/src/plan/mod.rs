@@ -2,6 +2,8 @@ pub mod bind_schema;
 pub mod combine;
 pub mod compiled;
 pub mod composition_body;
+#[cfg(feature = "debugger")]
+pub mod debugger;
 pub mod deferred_region;
 pub mod dlq_layout;
 pub mod entity;

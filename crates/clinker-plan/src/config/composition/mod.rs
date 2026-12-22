@@ -85,6 +85,8 @@ mod raw;
 mod resource;
 mod schema_provenance;
 
+#[cfg(feature = "debugger")]
+pub use provenance::AuthoredNodeAddress;
 pub use provenance::{
     LayerKind, ProvenanceDb, ProvenanceField, ProvenanceKey, ProvenanceLayer,
     ProvenanceLookupError, ProvenanceMatch, ProvenanceQuery, ProvenanceQueryParseError,

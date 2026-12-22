@@ -131,10 +131,22 @@ impl CompiledPlan {
         &self,
         runtime_variables: &EffectiveRuntimeVariables,
     ) -> Result<SemanticFingerprint, SemanticFingerprintError> {
+        let identity = self.semantic_material(runtime_variables, |_| true)?;
+        canonical_fingerprint(identity)
+    }
+
+    // Reuse the production projection for scoped debugger identities.
+    // Global settings, modules and effective variables apply to every scope.
+    pub(super) fn semantic_material(
+        &self,
+        runtime_variables: &EffectiveRuntimeVariables,
+        include: impl Fn(&str) -> bool,
+    ) -> Result<serde_json::Value, SemanticFingerprintError> {
         let nodes = self
             .config()
             .nodes
             .iter()
+            .filter(|node| include(node.value.name()))
             .map(|node| semantic_node(&node.value))
             .collect::<Result<Vec<_>, _>>()?;
         let mut error_handling = serde_json::to_value(&self.config().error_handling)?;
@@ -188,6 +200,14 @@ impl CompiledPlan {
         let mut resolved_config = self
             .provenance()
             .iter()
+            .filter(|(_, address, _)| {
+                include(
+                    address
+                        .call_path()
+                        .first()
+                        .map_or(address.node_name(), String::as_str),
+                )
+            })
             .map(|(_key, address, resolved)| {
                 serde_json::json!({
                     "address": address.render(),
@@ -207,7 +227,15 @@ impl CompiledPlan {
             left.cmp(right)
         });
 
-        let mut identity = serde_json::json!({
+        let bound_schemas = self
+            .bound_schemas()
+            .iter()
+            .filter(|(name, _)| include(name))
+            .collect::<IndexMap<_, _>>();
+        // Propagate out-of-range typed runtime values instead of letting
+        // json! panic while building a host-supplied observation.
+        let runtime_variables = serde_json::to_value(runtime_variables)?;
+        Ok(serde_json::json!({
             "version": SemanticFingerprint::VERSION,
             "pipeline": {
                 "name": self.config().pipeline.name,
@@ -217,24 +245,29 @@ impl CompiledPlan {
             },
             "nodes": nodes,
             "error_handling": error_handling,
-            "bound_schemas": self.bound_schemas(),
+            "bound_schemas": bound_schemas,
             "resolved_config": resolved_config,
             "runtime_variables": runtime_variables,
             "dependencies": {
                 "composition_bodies": composition_bodies,
                 "cxl_modules": modules,
             },
-        });
-        canonicalize(&mut identity);
-        let encoded = serde_json::to_vec(&identity)?;
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(SEMANTIC_FINGERPRINT_DOMAIN);
-        hasher.update(&(encoded.len() as u64).to_le_bytes());
-        hasher.update(&encoded);
-        Ok(SemanticFingerprint {
-            digest: *hasher.finalize().as_bytes(),
-        })
+        }))
     }
+}
+
+pub(super) fn canonical_fingerprint(
+    mut identity: serde_json::Value,
+) -> Result<SemanticFingerprint, SemanticFingerprintError> {
+    canonicalize(&mut identity);
+    let encoded = serde_json::to_vec(&identity)?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(SEMANTIC_FINGERPRINT_DOMAIN);
+    hasher.update(&(encoded.len() as u64).to_le_bytes());
+    hasher.update(&encoded);
+    Ok(SemanticFingerprint {
+        digest: *hasher.finalize().as_bytes(),
+    })
 }
 
 fn semantic_node(
