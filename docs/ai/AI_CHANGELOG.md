@@ -528,3 +528,9 @@ The plan-local variable query now traces upstream control dependencies through c
 Added variable control dependencies for Cull partition and output order keys and recovered removal predicate controls inside compositions. The control set leaves field value dependencies separate.
 
 Variable lineage now separates aggregate grouping and filter decisions from field values through composition outputs. The compiler retains the typed program alongside extracted accumulator slots. OpenLineage serialization is unchanged.
+
+## Distinct keys and analytic windows
+
+Configuration variables that feed deduplication keys now appear as step
+controls. An implicit same-input window records grouping and ordering
+controls. Window attribution remains incomplete, including named lookups.

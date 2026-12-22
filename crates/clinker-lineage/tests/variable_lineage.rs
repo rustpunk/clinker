@@ -1061,3 +1061,83 @@ fn cull_controls_come_from_group_order_and_extracted_arguments() {
         );
     }
 }
+
+#[test]
+fn distinct_keys_control_participation_without_changing_emitted_values() {
+    for (key, expected) in [
+        ("distinct by bucket", vec!["threshold"]),
+        ("distinct by charge", vec!["surcharge"]),
+        ("distinct by amount", vec![]),
+        ("distinct", vec!["surcharge"]),
+    ] {
+        let plan = compile(&format!(
+            r#"{HEADER}
+  - type: transform
+    name: priced
+    input: src
+    config:
+      cxl: |
+        emit charge = amount + $vars.surcharge
+        emit amount = amount
+        emit k = k
+  - type: transform
+    name: unique_rows
+    input: priced
+    config:
+      cxl: |
+        let bucket = k > $vars.threshold
+        {key}
+        emit amount = amount
+  - type: sink
+    name: out
+    input: unique_rows
+    config: {{ name: out, type: csv, path: out/distinct.csv }}
+"#
+        ));
+        let q = variable_lineage(&plan);
+        assert!(q.incomplete.is_empty(), "{key}: {q:?}");
+        assert_eq!(
+            deps(&q, "unique_rows", None, None),
+            expected
+                .into_iter()
+                .map(|name| (name, Control, false))
+                .collect::<Vec<_>>(),
+            "{key}"
+        );
+        assert!(deps(&q, "out", None, Some("amount")).is_empty());
+    }
+}
+
+#[test]
+fn window_partition_controls_the_step_but_row_attribution_is_incomplete() {
+    let plan = compile(&format!(
+        r#"{HEADER}
+  - type: transform
+    name: priced
+    input: src
+    config:
+      cxl: |
+        emit bucket = k + $vars.threshold
+        emit amount = amount
+  - type: transform
+    name: totals
+    input: priced
+    config:
+      analytic_window:
+        group_by: [bucket]
+      cxl: |
+        emit total = $window.sum(amount)
+  - type: sink
+    name: out
+    input: totals
+    config: {{ name: out, type: csv, path: out/window.csv }}
+"#
+    ));
+    let q = variable_lineage(&plan);
+    assert!(q.incomplete.contains("totals"));
+    assert_eq!(
+        deps(&q, "totals", None, None),
+        [("threshold", Control, false)]
+    );
+    assert!(deps(&q, "totals", None, Some("total")).is_empty());
+}

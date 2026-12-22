@@ -244,8 +244,11 @@ impl VariableLineage {
         upstream: &Columns,
         keys: impl Iterator<Item = &'a str>,
     ) {
+        self.record_controls(node, keys.filter_map(|key| upstream.get(key)));
+    }
+
+    fn record_controls<'a>(&mut self, node: &str, keys: impl Iterator<Item = &'a Sources>) {
         let controls = keys
-            .filter_map(|key| upstream.get(key))
             .flatten()
             .map(|dep| VariableUse {
                 role: VariableRole::Control,
@@ -568,6 +571,27 @@ impl VariableLineage {
                     _ => {}
                 }
             }
+            if let PlanNode::Transform {
+                resolved: Some(payload),
+                ..
+            } = node
+                && let Some(window) = &payload.analytic_window
+            {
+                // Window arguments alone cannot prove which rows contributed
+                // to a value. Avoid guessing across a named lookup source.
+                self.incomplete.insert(name.to_string());
+                if window.source.is_none() && window.on.is_none() {
+                    self.control_columns(
+                        &name,
+                        &upstream,
+                        window
+                            .group_by
+                            .iter()
+                            .map(String::as_str)
+                            .chain(window.sort_by.iter().map(|key| key.field.as_str())),
+                    );
+                }
+            }
             // Ordering controls the order of emitted rows. Cull still
             // evaluates removal predicates in arrival order.
             let grouping = match node {
@@ -798,14 +822,8 @@ impl Scan<'_> {
                 } => {
                     let mut inner = env.clone();
                     let deps = self.expression(source, &env, value);
-                    let controls: Sources = deps
-                        .iter()
-                        .map(|d| VariableUse {
-                            role: VariableRole::Control,
-                            ..*d
-                        })
-                        .collect();
-                    self.result.record(self.node, None, None, &controls);
+                    self.result
+                        .record_controls(self.node, std::iter::once(&deps));
                     inner.insert(binding.to_string(), deps);
                     self.statements(body, inner, emitted);
                 }
@@ -813,7 +831,18 @@ impl Scan<'_> {
                     // Imported helpers may depend on declarations outside this slot.
                     self.result.incomplete.insert(self.node.into());
                 }
-                Statement::Distinct { .. } => {}
+                Statement::Distinct { field, .. } => {
+                    // The evaluator prefers locals for a named key. Bare
+                    // distinct hashes the input row, excluding locals.
+                    if let Some(key) = field {
+                        let deps = env
+                            .get(key.as_ref())
+                            .or_else(|| self.inputs.get(&QualifiedField::bare(key.as_ref())));
+                        self.result.record_controls(self.node, deps.into_iter());
+                    } else {
+                        self.result.record_controls(self.node, self.inputs.values());
+                    }
+                }
             }
         }
     }

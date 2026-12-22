@@ -36,6 +36,12 @@ follow it through an Envelope to a sink. A header field also named `amount`
 does not contribute to the body column merely because the names match.
 Header and footer effects may have incomplete coverage.
 
+A variable used to build a `distinct by` key controls which rows survive.
+Bare `distinct` considers the whole input row and ignores local bindings.
+For an analytic window with no explicit source or lookup, partition and
+sort keys can influence the step. Window coverage remains incomplete
+because the query cannot determine which rows contributed to each result.
+
 In an aggregate, grouping and filtering control which rows contribute.
 If the pipeline also emits a grouping key, the key can carry a variable
 into that field. A sum follows its input expression. A row count such as
