@@ -8,7 +8,7 @@ use clinker_record::{Record, Schema, Value};
 use crate::pipeline::arena::Arena;
 use crate::pipeline::index::{GroupByKey, value_to_group_key};
 use crate::pipeline::window_context::PartitionWindowContext;
-use clinker_plan::plan::execution::ExecutionPlanDag;
+use clinker_plan::plan::execution::{ExecutionPlanDag, PlanTransformPayload};
 use cxl::eval::{EvalContext, EvalResult, ProgramEvaluator, SkipReason};
 
 use super::{NullStorage, record_with_emitted_fields};
@@ -24,6 +24,14 @@ pub(crate) type TransformOutput = (Record, Result<(), SkipReason>);
 /// [`evaluate_single_transform_windowed`] — pairs the transform name
 /// with the underlying [`cxl::eval::EvalError`] for DLQ classification.
 pub(crate) type TransformEvalError = (String, cxl::eval::EvalError);
+
+/// Create fresh per-walk state from the typed program and its own expansion limit.
+pub(super) fn bind_transform(
+    payload: &PlanTransformPayload,
+    has_distinct: bool,
+) -> ProgramEvaluator {
+    ProgramEvaluator::with_max_expansion(payload.typed.clone(), has_distinct, payload.max_expansion)
+}
 
 /// Evaluate a single transform against a record, returning the
 /// modified record with emitted fields and metadata merged in.

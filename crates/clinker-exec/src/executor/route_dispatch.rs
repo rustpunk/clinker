@@ -24,6 +24,54 @@ use clinker_plan::config::ErrorStrategy;
 use clinker_plan::error::PipelineError;
 use clinker_plan::plan::execution::{ExecutionPlanDag, PlanNode};
 
+/// The shared row dispatch boundary, before successor filtering or DLQ I/O.
+/// A fresh instance owns the compiled predicate state for one walk.
+pub(super) struct RouteDispatch<'a> {
+    name: &'a String,
+    route: CompiledRoute,
+}
+
+// The outer error aborts dispatch. An inner error is a record rejection.
+type Delivery = Result<Vec<String>, cxl::eval::EvalError>;
+
+impl<'a> RouteDispatch<'a> {
+    pub(super) fn bind(node: &'a PlanNode) -> Result<Self, PipelineError> {
+        let PlanNode::Route {
+            ref name,
+            mode,
+            ref branches,
+            ref default,
+            ref branch_programs,
+            ..
+        } = *node
+        else {
+            return Err(crate::executor::invariant::dispatch_mismatch(
+                "dispatch_route",
+                "route",
+                node.kind_name(),
+                node.name(),
+            ));
+        };
+        Ok(Self {
+            name,
+            route: CompiledRoute::from_node(name, branches, branch_programs, default, mode)?,
+        })
+    }
+
+    pub(super) fn dispatch(
+        &mut self,
+        record: &Record,
+        ctx: &cxl::eval::EvalContext<'_>,
+        strategy: ErrorStrategy,
+    ) -> Result<Delivery, PipelineError> {
+        match self.route.evaluate(record, ctx) {
+            Ok(targets) => Ok(Ok(targets)),
+            Err(error) if strategy == ErrorStrategy::FailFast => Err(error.into()),
+            Err(error) => Ok(Err(error)),
+        }
+    }
+}
+
 /// Context carrier kept lazy until the node-kind guard has succeeded. Normal
 /// dispatch passes the live executor context directly; unit tests can provide
 /// the inert carrier to prove a mismatch returns before any context access.
@@ -79,22 +127,8 @@ pub(crate) fn dispatch_route<'borrow, 'plan>(
 where
     'plan: 'borrow,
 {
-    let PlanNode::Route {
-        ref name,
-        mode,
-        ref branches,
-        ref default,
-        ref branch_programs,
-        ..
-    } = *node
-    else {
-        return Err(crate::executor::invariant::dispatch_mismatch(
-            "dispatch_route",
-            "route",
-            node.kind_name(),
-            node.name(),
-        ));
-    };
+    let mut route = RouteDispatch::bind(node)?;
+    let name = route.name;
     #[cfg(any(test, feature = "test-utils"))]
     let RouteDispatchContext::Live(ctx) = ctx.into() else {
         panic!("route dispatcher accessed inert context after accepting a route node")
@@ -204,13 +238,6 @@ where
             branch_records.insert((*branch).to_string(), Vec::new());
         }
 
-        // Build the per-record evaluator bundle off the node's own typed branch
-        // programs. Each Route node carries its own conditions, so a body Route and
-        // a same-named top-level Route resolve independently — there is no shared
-        // by-name lookup to collide in. Owning `route` locally for the record loop
-        // keeps its `&mut`-mutated state (regex caches, evaluator counters)
-        // consistent across records without a take/restore against shared context.
-        let mut route = CompiledRoute::from_node(name, branches, branch_programs, default, mode)?;
         let mut records_out: u64 = 0;
         for (i, (record, rn)) in input_records.into_iter().enumerate() {
             // Poll the shutdown flag every 1024 records so a long
@@ -226,7 +253,7 @@ where
 
             let route_result = {
                 let _guard = ctx.route_timer.guard();
-                route.evaluate(&record, &eval_ctx)
+                route.dispatch(&record, &eval_ctx, ctx.strategy)?
             };
             match route_result {
                 Ok(targets) => {
@@ -235,17 +262,10 @@ where
                             buf.push((record.clone(), rn));
                             records_out = records_out.saturating_add(1);
                         }
-                        // Exclusive mode: stop after first match
-                        if mode == clinker_plan::config::RouteMode::Exclusive {
-                            break;
-                        }
                     }
                     advance_cursor(ctx, &source_name_arc, rn);
                 }
                 Err(route_err) => {
-                    if ctx.strategy == ErrorStrategy::FailFast {
-                        return Err(route_err.into());
-                    }
                     let failure = crate::executor::held_failure::HeldFailure::new(
                         rn,
                         record,

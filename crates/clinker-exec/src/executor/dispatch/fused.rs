@@ -986,13 +986,7 @@ pub(crate) fn transform_fused_consume(
             resolved: Some(p),
             has_distinct,
             ..
-        } => Some((
-            Arc::clone(&p.typed),
-            p.max_expansion,
-            *has_distinct,
-            p.log.as_slice(),
-            p.log_conditions.as_slice(),
-        )),
+        } => Some((p, *has_distinct)),
         _ => None,
     };
     let expected_input = current_dag.graph[node_idx]
@@ -1027,14 +1021,13 @@ pub(crate) fn transform_fused_consume(
 
     let (mut evaluator_opt, directives, log_conditions): FusedTransformParts<'_> =
         match transform_payload {
-            Some((typed, max_expansion, has_distinct, directives, log_conditions)) => (
-                Some(ProgramEvaluator::with_max_expansion(
-                    typed,
+            Some((payload, has_distinct)) => (
+                Some(crate::executor::transform::bind_transform(
+                    payload,
                     has_distinct,
-                    max_expansion,
                 )),
-                directives,
-                log_conditions,
+                payload.log.as_slice(),
+                payload.log_conditions.as_slice(),
             ),
             None => (None, &[], &[]),
         };

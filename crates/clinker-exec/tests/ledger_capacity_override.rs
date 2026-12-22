@@ -124,6 +124,19 @@ fn run_route_fanout(limit: &str, memory_test: MemoryTestOverrides) -> FanoutRun 
     let plan = config
         .compile(&CompileContext::default())
         .expect("compile route fan-out");
+    run_compiled_fanout(
+        &plan,
+        PipelineRunParams {
+            memory_test,
+            ..Default::default()
+        },
+    )
+}
+
+fn run_compiled_fanout(
+    plan: &clinker_plan::plan::CompiledPlan,
+    params: PipelineRunParams,
+) -> FanoutRun {
     let buffers = [
         SharedBuffer::new(),
         SharedBuffer::new(),
@@ -139,12 +152,8 @@ fn run_route_fanout(limit: &str, memory_test: MemoryTestOverrides) -> FanoutRun 
             )
         })
         .collect();
-    let params = PipelineRunParams {
-        memory_test,
-        ..Default::default()
-    };
     let report = PipelineExecutor::run_plan_with_readers_writers(
-        &plan,
+        plan,
         events_reader(events_csv()),
         writers,
         &params,
@@ -196,6 +205,40 @@ fn override_runs_like_the_limit_it_replaces() {
         at_limit.outputs, at_capacity.outputs,
         "a capacity override produces the bytes the same limit does"
     );
+}
+
+#[test]
+fn compiled_route_reuse_resets_memory_and_spill_accounting() {
+    let config: PipelineConfig = clinker_plan::yaml::from_str(&route_fanout_yaml("512M")).unwrap();
+    let plan = config.compile(&CompileContext::default()).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let run = |capacity| {
+        let result = run_compiled_fanout(
+            &plan,
+            PipelineRunParams {
+                spill_root_dir: Some(root.path().to_owned()),
+                memory_test: MemoryTestOverrides::default().with_ledger_capacity(capacity),
+                ..Default::default()
+            },
+        );
+        assert!(root.path().read_dir().unwrap().next().is_none());
+        assert_eq!(result.report.memory_limit_bytes, capacity);
+        assert!((1..=capacity).contains(&result.report.peak_consumer_usage_bytes));
+        assert_eq!(
+            result.outputs.each_ref().map(|output| data_rows(output)),
+            [ROWS_A, ROWS_B, ROWS_C]
+        );
+        result
+    };
+    let tight = run(MIB);
+    assert!(spill_bytes_written(&tight.report) > 0);
+    let ample = run(64 * MIB);
+    assert_eq!(spill_bytes_written(&ample.report), 0);
+    assert_eq!(ample.report.cumulative_spill_bytes, 0);
+    assert_eq!(ample.outputs, tight.outputs);
+    let again = run(MIB);
+    assert!(spill_bytes_written(&again.report) > 0);
+    assert_eq!(again.outputs, tight.outputs);
 }
 
 /// Source → Output under the default `pause` policy, one small CSV.

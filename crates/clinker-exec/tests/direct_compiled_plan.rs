@@ -214,3 +214,101 @@ fn explain_plan_and_explain_plan_dag_use_stored_plan_without_recompiling() {
     assert_eq!(dag.graph.node_count(), plan.dag().graph.node_count());
     assert_eq!(dag.graph.edge_count(), plan.dag().graph.edge_count());
 }
+
+#[test]
+fn cancellation_during_read_does_not_survive_compiled_plan_reuse() {
+    use clinker_exec::{pipeline::shutdown::ShutdownToken, progress::RunProgress};
+    use std::io::Read;
+
+    struct StopOnRead(ShutdownToken, Cursor<Vec<u8>>);
+    impl Read for StopOnRead {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.1.read(buf)?;
+            if n > 0 {
+                self.0.request();
+            }
+            Ok(n)
+        }
+    }
+
+    let plan = clinker_plan::config::parse_config(
+        r#"
+pipeline: { name: run_identity }
+nodes:
+  - type: source
+    name: orders
+    config: {name: orders, type: csv, path: orders.csv, schema: [{name: id, type: int}]}
+  - type: transform
+    name: stamp
+    input: orders
+    config:
+      cxl: |
+        emit run_id = $pipeline.execution_id
+        emit batch = $pipeline.batch_id
+  - type: sink
+    name: out
+    input: stamp
+    config: {name: out, type: csv, path: out.csv}
+"#,
+    )
+    .unwrap()
+    .compile(&CompileContext::default())
+    .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let run = |name: &str, csv: &str, interrupt: bool| {
+        let stop = ShutdownToken::detached();
+        let progress = RunProgress::new();
+        let input = Cursor::new(csv.as_bytes().to_vec());
+        let reader: Box<dyn Read + Send> = if interrupt {
+            Box::new(StopOnRead(stop.clone(), input))
+        } else {
+            Box::new(input)
+        };
+        let readers = HashMap::from([("orders".into(), single_file_reader("orders.csv", reader))]);
+        let output = SharedBuffer::default();
+        let writers = HashMap::from([(
+            "out".to_owned(),
+            Box::new(output.clone()) as Box<dyn Write + Send>,
+        )]);
+        let params = PipelineRunParams {
+            execution_id: name.to_owned(),
+            batch_id: format!("batch-{name}"),
+            shutdown_token: Some(stop.clone()),
+            progress: Some(progress.clone()),
+            spill_root_dir: Some(root.path().to_owned()),
+            ..Default::default()
+        };
+        let report =
+            PipelineExecutor::run_plan_with_readers_writers(&plan, readers, writers, &params)
+                .unwrap();
+        assert_eq!(stop.is_requested(), interrupt);
+        assert_eq!(report.interrupted, interrupt);
+        assert!(
+            report
+                .stages
+                .iter()
+                .all(|stage| stage.name != StageName::Compile)
+        );
+        assert!(root.path().read_dir().unwrap().next().is_none());
+        (output.as_string(), report, progress)
+    };
+
+    let (out, first, previous) = run("first", "id\n1\n2\n", false);
+    assert_eq!(
+        out,
+        "id,run_id,batch\n1,first,batch-first\n2,first,batch-first\n"
+    );
+    assert_eq!(first.counters.records_written, 2);
+    let snapshot = previous.sample();
+    assert_eq!(snapshot.records_read, 2);
+    let (aborted, _, stopped) = run("cancelled", "id\n3\n4\n", true);
+    assert!(aborted.is_empty());
+    let cancelled = stopped.sample();
+    let (out, last, current) = run("fresh", "id\n9\n", false);
+    assert_eq!(out, "id,run_id,batch\n9,fresh,batch-fresh\n");
+    assert_eq!(last.counters.records_written, 1);
+    assert_eq!(last.per_source_record_counts["orders"], 1);
+    assert_eq!(current.sample().records_read, 1);
+    assert_eq!(previous.sample(), snapshot);
+    assert_eq!(stopped.sample(), cancelled);
+}

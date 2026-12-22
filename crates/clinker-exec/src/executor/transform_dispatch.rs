@@ -15,10 +15,8 @@
 //! bounded preview, which runs the Transform apart from its Source so the
 //! Sources drain in a fixed order.
 
-use std::sync::Arc;
-
 use clinker_record::Record;
-use cxl::eval::{ProgramEvaluator, SkipReason};
+use cxl::eval::SkipReason;
 use petgraph::Direction;
 use petgraph::graph::NodeIndex;
 
@@ -263,11 +261,7 @@ where
     // is read off the node — computed once at lowering, the single source of
     // truth `compute_node_properties` also reads — mirroring the aggregate
     // dispatch path rather than re-scanning the program per dispatch.
-    let mut evaluator = ProgramEvaluator::with_max_expansion(
-        Arc::clone(&payload.typed),
-        has_distinct,
-        payload.max_expansion,
-    );
+    let mut evaluator = super::transform::bind_transform(payload, has_distinct);
     // Inside a composition body `name` is body-local: two call sites of one
     // composition run the same names through the same telemetry producer, so
     // the exported identity is the call-site path, not the bare name.
