@@ -80,6 +80,12 @@ Apply the following limits in addition to the common session quotas. Until a sco
 | Multiple arms and nested calls | Share one quota across all arms and scopes, including interleaving and bindings. Apply authorization and redaction separately to each exposed port. |
 | Virtual input and isolated output | Count snapshot, decode and framing bytes. Hide paths and credentials. Never open an external provider or publish output based on discovery alone. |
 
+### Reshape trigger evidence
+
+The internal Reshape evaluator can carry an optional input event sequence alongside the source identity in debugger builds. Stable ordering moves that pair with the record. Originals and every synthesized child inherit the initiating input event. Each output still needs its own sequence when encoded. Equal source ordinals, matching values and rule labels cannot establish a missing link. A mutation conflict discards the entire pending group.
+
+The private frame test verifies the three typed audit stamps before projection. Ordinary display grants continue to exclude engine metadata. Only the complete partition API below accepts grouped execution.
+
 ### Projecting one display row
 
 `Admission::project_sample` takes a terminal ordinal, a record supplied by the caller, field grants and a private scratch buffer. The host must bind the record and grants to the current authorized user, workspace, cut and terminal. The projector performs no authentication, input discovery or execution. It cannot establish that a record was observed during a run.
@@ -235,3 +241,37 @@ Keep the original selection with each retained handle. An unchanged planner comp
 Require finite per-session and per-run limits for rows, bytes, scan work, elapsed time, spill space and retention. Count encoded events, metadata, queues and decoding buffers. Charge retained state to the existing memory arbitrator, spill through existing managed storage and refuse oversized events before allocation. Every scope is limited by those budgets. A budget failure can produce an explicitly incomplete sample only. Commit a verified manifest atomically into private session storage under the host quota, releasing run storage. On cancellation, corruption, expiry, authorization loss, release or failure, invalidate handles and reclaim temporary and retained state. Sweep abandoned artifacts during recovery. Scope handles to the owning user, workspace and session. Apply access checks on every read and redact before returning samples.
 
 Use fixed operation and outcome labels for metrics. Keep payloads, expressions, variable values, file names and credentials out of telemetry. OpenLineage describes provenance independently of the debug transcript. Checkpoint recovery restarts production work and DLQ recovery handles rejected records. Neither establishes a complete debugger input or grants permission to replay external effects.
+
+### Direct join contributions
+
+Use `MultiCapture::inspect_parents` only after authorizing source associations for every frozen input. Optionally supply a driving source and its one-based ordinal. For each directly matched join emission the display includes a `lookup` object with `source` and a decimal string `input`. This identifies the source of the chosen build record. Repeated descendants of one source can share that identity. Missing metadata cannot explain the absence of a row. Follow later stages by driver and inspect the earlier join separately. Field grants remain independent.
+
+Existing inspection calls continue to omit lookup evidence. The private version 1 tag list adds Joined at the end for process-local batch streams only. Previously assigned tags and layouts remain unchanged. There is no import or interchange of these private streams.
+
+### Immediate batch event links
+
+Each source frame begins without a parent. In a finite multi-input capture, each Merge, Transform or Route emission carries the sequence of its incoming event. A Combine result carries the sequence of the probe event, with matched lookup source evidence recorded separately. Multiple results can share one parent. A named port may skip sequence numbers because other ports emitted events between them.
+
+These sequences are private to a single evaluation. Released intermediate pages cannot be reopened by sequence, and sequence numbers from another evaluation cannot establish correspondence. Field grants and source inspection do not expose private event links. The private Reshape test exercises typed frames before and after forced spill, independently of batch admission.
+
+### Complete virtual partitions
+
+With the executor’s optional `debugger` feature, call `Preview::partition_inputs(&program, &target)` for a top-level boundary whose data path includes Reshape or Cull. This is a separate opt-in for a trusted host. A record selection, a partial source listing or a displayed page cannot authorize a complete partition. The ordinary `multi_inputs` API continues to reject grouped operators.
+
+Bind the exact set of authorized virtual inputs with `MultiSelection::bind`. Confirm end of input on every source and account for those reads. Never treat a truncated sample as a complete upstream dataset. Call `capture` on the resulting input set. For an edit, compile the new plan in the same host, select and bind again, then call `MultiCapture::replay` against the retained original. Resolve terminal names independently before granting fields on each side. No configured output writers are invoked.
+
+Reshape accepts a scalar comparison between fields or literals and literal field assignments. Cull accepts one direct comparison of `count(*)` with an integer. Other expressions that require additional execution state or unbounded expansion fail selection.
+
+The internal Reshape batch path groups complete inputs by first occurrence of each key and stably sorts within each group. A child retains the triggering event even when the original input frame was read from disk. An incomplete source, failed reservation or rule conflict prevents the batch from returning results. The directory and one active group must fit the budget.
+
+Each private batch reuses its rule evaluators across groups. The batch reserves space for restoring the largest input row, including nested containers and private variables, while retaining its sort and rule caches. These estimates and the ledger peak describe managed storage. They do not predict total process memory.
+
+The internal Cull evaluation checks a direct integer comparison against `count(*)` on one complete group. It evaluates the decision before sorting. All rows in that group keep their values and go to the same output. A removed row still has a driving event. Other aggregate expressions are refused.
+
+Grouped selection uses compiled dependency edges and terminal names. A complete input binding requires every named snapshot with confirmed EOF. An edited replay rechecks the retained baseline and compares source revisions and ordered contents. Exact, case-sensitive grants on the selected grouped terminal can expose `$meta.synthetic`, `$meta.synthesized_by` and `$meta.mutated_by` when the compiled declaration and typed audit metadata agree. Absent grants omit those columns. Rule labels and source ordinals still do not authorize navigating to a parent event.
+
+### Inspecting later stages while paused
+
+For an authorized downstream visit, bind the same complete virtual inputs to a selection from the original compiled program. Call `MultiCapture::capture_downstream` on the paused capture. The requested selection must extend the original dependency path with one or more unary transforms, routes, Reshape or Cull stages. The caller still checks the requested edge and output port and grants the fields independently. The executor checks the original program identity, source revisions and ordered input digests, verifies the pause and reproduces the requested target from frozen inputs.
+
+Use `replay` on the downstream capture to compare a newly compiled draft at that target. All three results share the original deadline, memory arbitrator, walk reclaim set and spill quota. Release transient comparisons when leaving a step. A failed attempt can spill earlier pages but does not discard earlier sealed results. Authorization, cancellation and expiry checks continue to apply.

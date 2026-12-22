@@ -1084,3 +1084,37 @@ Run `cargo test --locked --offline -p clinker-exec --features debugger --lib exe
 Some resident order-barrier fixtures use a one GiB run budget and consult process RSS. If they unexpectedly spill during a parallel suite, preserve the failure and check `cargo test --locked --offline -p clinker-exec --lib source::order_barrier` followed by `RUST_TEST_THREADS=4 cargo test --workspace --locked --offline`. Keep the original assertions and budget.
 
 Run `cargo test --locked --offline -p clinker-plan -p clinker-exec --features debugger --test debugger_eligibility --test preview formatted_` for scalar conversion and fixed padding. Keep default workspace tests and reduced-feature CLI builds sequential when using one target directory. The observability tests invoke the built CLI and require its default OTLP capability.
+
+Run `cargo test --locked --offline -p clinker-exec --features debugger --test preview multi::` to check compiled arm order, named branches, source sharing, required revisions, incomplete snapshots, cancellation, schema ownership and cumulative limits including EOF reads.
+
+The multi:: tests also compare ordered replay against the ordinary executor using in-memory readers and writers. Exercise shared dispatch separately with `cargo test --locked --offline -p clinker-exec --test combine_match_first_body_skip --test combine_test --test merge_interleave`.
+
+The debugger preview test shared_pages_spill_on_pressure_and_survive_repeated_reads uses the same 80 wide intermediate and final rows at 96 KiB and 2 MiB with the common pressure assertions. Check both original and edited outputs, repeated inspection, release and quota failure. The executor debugger store unit test repeatable_pages_reject_modified_spill_and_release_all_charges checks corruption after sealing.
+
+The active_input_can_spill_during_downstream_growth test forces reclaim inside a reader callback after crossing a page boundary. Both scans must produce every frame in order. The wide pressure case also changes the intermediate expression and checks the edited values against the untouched original.
+
+Run `cargo test --locked --offline -p clinker-exec --features debugger --lib preview::multi::run::pressure` for the hash workspace. The constrained case isolates ledger charges from the test harness RSS with the arbitrator's test-only control. The ample case keeps process sampling enabled. Both hash and route probes run in isolated test processes so other executor tests cannot consume their RSS allowance. Compare all 2,048 joined rows and origins, then move more of the same input into the build arm to check refusal and cleanup. This test does not establish a production RSS ceiling.
+
+The debugger preview test verified_merge_join_replay checks driving edges, source reordering, overlapping ordinals, per-driver display limits, masked fan-out, unknown source and invalid per-source ordinal refusal, and buffer clearing.
+
+The gated preview test terminal_route_separates_grants_and_filters_drivers_before_paging checks branch-specific field grants, empty outputs, ordinal scoping, row limits and invalid terminal rejection.
+
+The preview integration test verified_merge_join_replay covers lookup evidence for first and all, repeated keys, missing matches, hidden associations, restricted fields, invalid ordinals and edited driver order. Include the debugger pressure test and live combine and merge suites when changing probe emission.
+
+Run `cargo test --locked --offline -p clinker-exec --features debugger --lib reshape_dispatch` to check trigger identity, missing links, audit stamps and rollback through the shared evaluator. Run `cargo test --locked --offline -p clinker-exec --features test-utils --test reshape_pipeline` separately for live execution. Omitting test-utils selects zero integration tests in that target.
+
+The debugger pressure tests in preview::multi::run::pressure verify parent sequences through Merge, named Route gaps, Transform, duplicate join matches and spilled output. The Reshape frame test forces the sealed output to disk and checks restored business values, audit roles, withheld links and charge release. It does not qualify interactive group admission.
+
+Run `cargo test --locked --offline -p clinker-exec --features debugger --lib partition_tests::` for private grouped input spill. The fixture checks that bytes written before verification exceed the combined source size and spilled output. It also checks refusal and cleanup under memory and disk limits. This exercises the test ledger and does not measure process RSS.
+
+Run `cargo test --locked --offline -p clinker-exec --features debugger --lib partition_pressure_profile -- --ignored --nocapture --test-threads=1` for a separate 4,096-row diagnostic. Shapes include one group, 64 evenly interleaved groups, one hot group with 512 singleton groups, and all unique keys. The timed region starts after binding the input and ends at capture, before verification and inspection. The test checks every result against independently ordered identities and values. Compare matching profiles. For process RSS, time the test executable directly, excluding Cargo and compilation. The process peak includes the test fixture, compiled plan and subsequent verification. It is distinct from the capture ledger high water mark.
+
+Use `cargo test --offline --locked -p clinker-exec --features debugger --lib partition_tests::cull` to check private Reshape to Cull routing, spill, edited thresholds and port-specific downstream links. Run `cargo test --offline --locked -p clinker-exec --features test-utils --test cull_pipeline --test reshape_pipeline` to cover both production paths.
+
+The partition tests now select from compiled graphs. The retained Cull test compares inclusive and strict Reshape predicates, verifies port-scoped audit visibility, rejects changed input with an unchanged revision and checks release and revocation. The debugger store tests exercise sibling page reclamation and unregistering the final owner after the first has left.
+
+The preview integration target exercises the opt-in partition selector with a group spanning two virtual sources, including a missing EOF. The ordinary selector still refuses that target. Run `cargo test --offline --locked -p clinker-exec --features debugger --test preview partition_selection`.
+
+Run the executor debugger library tests with the two filters `many_spilled_groups_share_one_file` and `interleaved_groups_keep_ties`. On Linux repeat the compiled test binary in a subshell with `ulimit -n 16` and `--test-threads=1`. Apply the descriptor limit only to the binary. The larger case exercises 512 keys across eight registrations with 1,024 inputs. Both cases assert order, spill, cancellation and cleanup. The store test `interleaved_streams_keep_quota_and_reject_corrupt_links` exercises interleaved file extents, header damage and quota lifetime.
+
+Run `cargo test --offline --locked -p clinker-exec --features debugger --test preview shared_pages_spill`. This compares a 96 KiB ledger with 2 MiB using the same inputs. A 400 KiB spill cap refuses the downstream step. A 768 KiB cap permits the step and verification but refuses the edit. Both cases inspect every retained result again and check live charges. A 1 MiB spill cap permits the pause, downstream result and edit together. The test rejects altered contents under an unchanged revision and a downstream request using another program.

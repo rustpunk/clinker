@@ -309,3 +309,9 @@ fn interrupted_limited_or_expired_work_never_returns_usable_evidence() {
 
 #[path = "preview/qualification.rs"]
 mod qualification;
+
+#[path = "preview/multi.rs"]
+mod multi;
+
+#[path = "common/memory_pressure.rs"]
+mod memory_pressure;

@@ -546,3 +546,35 @@ preview selection. The lineage manifest adds no feature or dependency.
 Edit verification now evaluates the original target against retained predecessor events and checks the entire transcript before evaluating the edited target. Earlier evaluators run only on initial capture or explicit full-path verification. Tests count dispatches and distinguish an earlier boundary, the edited step, its dependent and an independent branch.
 
 The debugger feature exposes InspectInput on single-source previews. A trusted host may separately authorize inspection of one original snapshot input on a visible terminal. The executor selects matching origins before display limits, preserves all visible descendants, and applies existing masking. Ordinary inspection still hides intermediate and routed source ordinals.
+
+The gated preview facade can project all authorized source ordinals on a single-source cut, including through Route and Transform ancestors. The inspector reads existing origins without adding retained state or changing execution, lineage or telemetry.
+
+The gated debugger resolves ordered input arms and checks a complete virtual source set against one shared budget. Binding records consumes caller-provided frame scratch and retains only borrowed snapshots and plan metadata. It emits no telemetry or lineage and opens no pipeline resources.
+
+- Added debugger-only finite multi-source capture, ordered verification and edited replay over immutable inputs. Live and preview joins share the same key extractors and probe kernel. Driving record associations require separate host authorization.
+
+- Multi-input preview outputs share the debugger transcript consumer's arbitrated spill path. Baseline and edited output pages share a budget. Verification computes a digest without retaining a second set of results.
+
+- Gated multi-input preview exposes compiled driving arms and source-scoped inspection before display pagination, including multiple descendants per input.
+
+- Debugger-only multi-input captures support named Route outputs in one bounded stream and enforce terminal-specific display grants.
+
+- Added gated MultiCapture::inspect_parents for source and ordinal evidence from emitted first and all join matches. Existing inspection responses and negotiation remain unchanged.
+
+- Reshape's internal debugger evaluator carries optional trigger sequence evidence through stable sorting and synthesis. Private frame tests cover all three audit stamps, identical inputs and rolled-back children. Public replay eligibility is unchanged.
+
+- Added private driving-event links to multi-input debugger frames and verified typed Reshape trigger evidence across forced spill. Display grants and public response shapes are unchanged.
+
+- Added private ordered batch collection for Reshape with sealed per-key pages and stable trigger links across spill. Public selection remains closed.
+
+- Reused bound evaluators and sort keys within a private Reshape batch. Added estimates for restoration and rule caches, refusal tests for simultaneous charges, and a repeatable pressure profile varying group skew and cardinality.
+
+- Shared the Cull decision aggregate constructor and within-group sorting with private debugger batches. Restricted the private path to direct count thresholds and preserved both output memberships and parent events.
+
+- Qualified private grouped selection from compiled edges and retained replay across a threshold edit. Isolated audit stamps by terminal, role and grant. Bounded registration fan-out for partition pages while retaining individual spill seals.
+
+- Exposed `Preview::partition_inputs` under the existing executor debugger build feature for complete, deterministic virtual partitions. Ordinary record and multi-input selection retain their original limits.
+
+- Bounded grouped debugger spill to one anonymous file per operator dispatch. Each partition keeps independent ordering and verification. Shared disk charges include extent headers and remain live until the last stream closes.
+
+- Kept downstream debugger recapture and draft replay in the paused result’s resource pool with one absolute deadline. Tested refusal at each step and continued access to prior authorized results.

@@ -419,6 +419,36 @@ fn follow_one_input_across_a_transform_and_a_route_without_disclosing_other_orig
             );
             assert_eq!(text.contains("redacted"), terminal != 2);
         }
+        let all = selection
+            .inspect_with_origins(
+                &mut capsule,
+                &owner,
+                Display {
+                    limit: n(3),
+                    ..request(0).display
+                },
+                &mut read,
+                &mut output,
+            )
+            .unwrap();
+        let text = std::str::from_utf8(all.json).unwrap();
+        assert_eq!(all.events, 3);
+        assert!(all.restricted);
+        assert!(!text.contains("private-") && !text.contains("value"));
+        for (i, line) in text.lines().enumerate() {
+            assert!(line.contains(&format!(r#""input":"{}""#, i + 1)));
+        }
+        let limited = selection
+            .inspect_with_origins(
+                &mut capsule,
+                &owner,
+                request(0).display,
+                &mut read,
+                &mut output,
+            )
+            .unwrap();
+        assert_eq!(limited.end, End::RowLimit);
+        assert_eq!(limited.events, 1);
         for foreign in [
             Access {
                 revision: [7; 32],
@@ -440,6 +470,17 @@ fn follow_one_input_across_a_transform_and_a_route_without_disclosing_other_orig
                     .is_err()
             );
             assert_eq!(read, [0; 4096]);
+            assert!(
+                selection
+                    .inspect_with_origins(
+                        &mut capsule,
+                        &foreign,
+                        request(0).display,
+                        &mut read,
+                        &mut output
+                    )
+                    .is_err()
+            );
             assert_eq!(output, [0; 4096]);
         }
     }
