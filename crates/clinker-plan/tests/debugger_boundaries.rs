@@ -811,3 +811,133 @@ mod cuts {
         }
     }
 }
+
+#[test]
+fn nested_membership_distinguishes_new_absent_and_hidden_names() {
+    let pipeline = PIPELINE.replace(
+        "schema:",
+        "schema:\n        - { name: private_id, type: int }",
+    );
+    let plan = compile_with_inner(&pipeline, &INNER.replace("emit amount", "emit doubled"));
+    let node = plan.resolve_debug_boundary(&shape("first")).unwrap();
+    assert_eq!(node.field_membership(None, "doubled"), Some((false, true)));
+    assert_eq!(node.field_membership(None, "amount"), Some((true, true)));
+    assert_eq!(node.field_membership(None, "missing"), Some((false, false)));
+    for field in ["private_id", "$meta", "$ck.key", "", "orders.amount"] {
+        assert_eq!(node.field_membership(None, field), None, "{field}");
+    }
+    assert_eq!(node.field_membership(Some("out"), "amount"), None);
+}
+
+#[test]
+fn membership_uses_exact_reshape_cull_and_route_outputs() {
+    let plan = compile(
+        r#"
+pipeline: { name: grouped }
+nodes:
+  - type: source
+    name: orders
+    config:
+      name: orders
+      type: csv
+      path: orders.csv
+      schema:
+        - { name: region, type: string }
+        - { name: amount, type: int }
+  - type: reshape
+    name: repair
+    input: orders
+    config:
+      partition_by: [region]
+      rules:
+        - name: clamp
+          when: "amount < 0"
+          mutate:
+            set: { amount: "0" }
+  - type: cull
+    name: limit
+    input: repair
+    config:
+      partition_by: [region]
+      removed_to: review
+      rules:
+        - name: too_many
+          drop_group_when: "count(*) > 3"
+  - type: route
+    name: split
+    input: limit
+    config:
+      mode: exclusive
+      conditions: { big: "amount > 100" }
+      default: small
+  - type: sink
+    name: report
+    input: split.big
+    config: { name: report, type: csv, path: report.csv }
+"#,
+    );
+    let node = |name| {
+        plan.resolve_debug_boundary(&Selector {
+            address: AuthoredNodeAddress::new(&[], name),
+            port: None,
+        })
+        .unwrap()
+    };
+    for (name, port) in [
+        ("repair", None),
+        ("limit", Some("main")),
+        ("limit", Some("review")),
+        ("split", Some("big")),
+        ("split", Some("small")),
+    ] {
+        assert_eq!(
+            node(name).field_membership(port, "amount"),
+            Some((true, true)),
+            "{name}"
+        );
+    }
+    for name in ["orders", "limit", "split", "report"] {
+        assert_eq!(node(name).field_membership(None, "amount"), None);
+    }
+    assert_eq!(node("limit").field_membership(Some("big"), "amount"), None);
+}
+
+#[test]
+fn membership_requires_unique_ports_and_closed_unambiguous_rows() {
+    use clinker_plan::plan::debugger::BoundaryPort;
+    use clinker_plan::plan::{QualifiedField, Row, RowTail, TailVarId};
+    let plan = compile(PIPELINE);
+    let mut node = plan.resolve_debug_boundary(&shape("first")).unwrap();
+    let row = node.inputs[0].row.unwrap();
+    let mut open = row.clone();
+    open.tail = RowTail::Open(TailVarId(0));
+    let mut columns = row.declared_map().clone();
+    columns.insert(
+        QualifiedField::qualified("other", "amount"),
+        cxl::typecheck::Type::Int,
+    );
+    let ambiguous = Row::closed(columns, row.declared_span);
+    for input in [None, Some(&open), Some(&ambiguous)] {
+        node.inputs[0].row = input;
+        assert_eq!(node.field_membership(None, "amount"), None);
+    }
+    node.inputs[0].row = Some(row);
+    let empty = Row::closed(Default::default(), row.declared_span);
+    let original = node.outputs[0].row;
+    node.outputs[0].row = Some(&empty);
+    assert_eq!(node.field_membership(None, "amount"), Some((true, false)));
+    node.outputs[0].row = Some(&open);
+    assert_eq!(node.field_membership(None, "amount"), None);
+    node.outputs[0].row = original;
+    node.inputs.push(BoundaryPort {
+        name: None,
+        row: Some(row),
+    });
+    assert_eq!(node.field_membership(None, "amount"), None);
+    node.inputs.pop();
+    node.outputs.push(BoundaryPort {
+        name: None,
+        row: Some(row),
+    });
+    assert_eq!(node.field_membership(None, "amount"), None);
+}

@@ -578,3 +578,5 @@ The gated debugger resolves ordered input arms and checks a complete virtual sou
 - Bounded grouped debugger spill to one anonymous file per operator dispatch. Each partition keeps independent ordering and verification. Shared disk charges include extent headers and remain live until the last stream closes.
 
 - Kept downstream debugger recapture and draft replay in the paused result’s resource pool with one absolute deadline. Tested refusal at each step and continued access to prior authorized results.
+
+- Added `Boundary::field_membership` under the plan debugger feature. Hosts supply an authorized field and the exact output of a unary boundary. Open, unbound, hidden and ambiguous names remain inconclusive. This query inspects compiled rows only and leaves retained event disclosure unchanged.

@@ -80,6 +80,43 @@ pub struct Boundary<'a> {
     pub replay: ReplayEligibility,
 }
 
+impl Boundary<'_> {
+    /// Return (input, output) schema membership for a host-authorized bare name.
+    ///
+    /// The host must authorize the name before calling. This inspects compiled
+    /// schemas only and says nothing about values or whether a record was emitted.
+    /// `None` selects only an unnamed output. Unbound, open, hidden or ambiguous
+    /// membership and non-unary inputs yield no answer.
+    pub fn field_membership(&self, output: Option<&str>, field: &str) -> Option<(bool, bool)> {
+        let [input] = self.inputs.as_slice() else {
+            return None;
+        };
+        if field.is_empty() || field.starts_with('$') || field.contains('.') {
+            return None;
+        }
+        let mut outputs = self.outputs.iter().filter(|port| port.name == output);
+        let selected = outputs.next()?;
+        if outputs.next().is_some() {
+            return None;
+        }
+
+        // Row::lookup treats hidden carried columns as unknown. They cannot
+        // establish absence, so inspect the physical names and marks together.
+        let membership = |row: &Row| {
+            if !matches!(row.tail, super::RowTail::Closed) {
+                return None;
+            }
+            let mut matches = row.field_names().filter(|key| key.name.as_ref() == field);
+            let Some(key) = matches.next() else {
+                return Some(false);
+            };
+            (key.qualifier.is_none() && matches.next().is_none() && row.is_nameable(key))
+                .then_some(true)
+        };
+        Some((membership(input.row?)?, membership(selected.row?)?))
+    }
+}
+
 struct Scope<'a> {
     plan: &'a CompiledPlan,
     graph: &'a DiGraph<PlanNode, PlanEdge>,
