@@ -540,3 +540,7 @@ controls. Window attribution remains incomplete, including named lookups.
 The CLI integration test uses its existing lineage dependency with the
 planner debugger feature to check authored provenance before and after
 preview selection. The lineage manifest adds no feature or dependency.
+
+## 2026-12-22 — Replay a target from captured inputs
+
+Edit verification now evaluates the original target against retained predecessor events and checks the entire transcript before evaluating the edited target. Earlier evaluators run only on initial capture or explicit full-path verification. Tests count dispatches and distinguish an earlier boundary, the edited step, its dependent and an independent branch.

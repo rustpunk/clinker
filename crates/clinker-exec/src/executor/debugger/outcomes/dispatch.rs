@@ -1,6 +1,8 @@
 //! Drive an admitted virtual source and the compiled row dispatcher. The
 //! capture terminal has no source opener, successor graph or output registry.
 mod ancestors;
+#[cfg(test)]
+mod replay_tests;
 use super::{
     Cut, Error, Event, Observations, Operation, PlanNode, Recorder, Resources, RunPolicy, Snapshot,
 };
@@ -103,7 +105,7 @@ struct Walk<'a> {
 pub(in crate::executor::debugger) struct Replay<'a> {
     recorder: Recorder<'a, 'static>,
     walk: Walk<'a>,
-    edited: Option<Ancestors>,
+    ancestors: Option<Ancestors>,
 }
 
 impl<'a> Replay<'a> {
@@ -118,7 +120,7 @@ impl<'a> Replay<'a> {
         Ok(Self {
             recorder,
             walk,
-            edited: None,
+            ancestors: None,
         })
     }
 
@@ -129,18 +131,35 @@ impl<'a> Replay<'a> {
         resources: Resources<'_>,
     ) -> Result<Self, Error> {
         let outputs = fragment.original_outputs();
-        let recorder = Recorder::bind(
-            policy,
-            fragment.into_cut(),
-            super::Input::Retained(revision),
-            resources,
-        )?;
+        Self::target(policy, fragment.into_cut(), revision, resources, outputs)
+    }
+
+    // Called only after replay_fragment admits the pair. Reproduce the
+    // original target at the exact boundary the edit will consume.
+    pub(in crate::executor::debugger) fn original_target(
+        policy: RunPolicy,
+        cut: Cut<'a>,
+        revision: [u8; 32],
+        resources: Resources<'_>,
+    ) -> Result<Self, Error> {
+        let outputs = cut.terminals().len();
+        Self::target(policy, cut, revision, resources, outputs)
+    }
+
+    fn target(
+        policy: RunPolicy,
+        cut: Cut<'a>,
+        revision: [u8; 32],
+        resources: Resources<'_>,
+        outputs: usize,
+    ) -> Result<Self, Error> {
+        let recorder = Recorder::bind(policy, cut, super::Input::Retained(revision), resources)?;
         let walk = recorder.bind_walk(true)?;
-        let edited = Some(Ancestors::new(outputs, recorder.manifest.stages.len()));
+        let ancestors = Some(Ancestors::new(outputs, recorder.manifest.stages.len()));
         Ok(Self {
             recorder,
             walk,
-            edited,
+            ancestors,
         })
     }
 
@@ -153,8 +172,8 @@ impl<'a> Replay<'a> {
         use super::transcript;
         let (pos, event) = transcript::decode(frame).map_err(Error::Encoding)?;
         if pos.parent.is_some() {
-            if let Some(edited) = &mut self.edited {
-                return edited.forward(
+            if let Some(ancestors) = &mut self.ancestors {
+                return ancestors.forward(
                     &mut self.recorder,
                     &mut self.walk,
                     pos,
@@ -177,7 +196,7 @@ impl<'a> Replay<'a> {
             || origin.ordinal != recorder.manifest.reads
             // The original sequence includes the original output fan-out.
             // An edit can change it. Source ordinals must still be contiguous.
-            || (self.edited.is_none() && pos.sequence != recorder.manifest.events)
+            || (self.ancestors.is_none() && pos.sequence != recorder.manifest.events)
         {
             return Err(Error::Coverage);
         }
@@ -185,10 +204,10 @@ impl<'a> Replay<'a> {
             transcript::restore_input(row, self.walk.schema, atoms).map_err(Error::Encoding)?;
         recorder.append(&mut store, None, 0, Event::Row(origin, &record), scratch)?;
         recorder.store = Some(store);
-        if let Some(edited) = &mut self.edited {
-            edited.source(pos.sequence, recorder.manifest.events - 1)?;
+        if let Some(ancestors) = &mut self.ancestors {
+            ancestors.source(pos.sequence, recorder.manifest.events - 1)?;
         }
-        if self.edited.is_none() || recorder.manifest.stages.is_empty() {
+        if self.ancestors.is_none() || recorder.manifest.stages.is_empty() {
             recorder.apply(&mut self.walk, origin.ordinal, &record, scratch)?;
         }
         recorder.manifest.inputs += 1;
@@ -196,8 +215,8 @@ impl<'a> Replay<'a> {
     }
 
     pub(in crate::executor::debugger) fn finish(mut self) -> Result<Execution, Error> {
-        if let Some(edited) = &self.edited {
-            edited.complete()?;
+        if let Some(ancestors) = &self.ancestors {
+            ancestors.complete()?;
         }
         let recorder = &mut self.recorder;
         recorder
@@ -212,7 +231,7 @@ impl<'a> Replay<'a> {
 }
 
 impl<'plan> Recorder<'plan, '_> {
-    fn bind_walk(&self, edited: bool) -> Result<Walk<'plan>, Error> {
+    fn bind_walk(&self, target_only: bool) -> Result<Walk<'plan>, Error> {
         let cut = self.store.as_ref().ok_or(Error::Coverage)?.cut();
         // Only caller-supplied top-level sources can seed a body. Never
         // activate authored readers or substitute a synthetic port by name.
@@ -230,7 +249,7 @@ impl<'plan> Recorder<'plan, '_> {
             let Operation::Dispatch(node, _) = step.operation else {
                 return Err(Error::Unsupported);
             };
-            if edited && index < self.manifest.stages.len() {
+            if target_only && index < self.manifest.stages.len() {
                 match node {
                     PlanNode::Transform { output_schema, .. } => layout = output_schema,
                     PlanNode::Route { .. } => {}
@@ -377,6 +396,8 @@ impl<'plan> Recorder<'plan, '_> {
                 source_name: empty,
                 doc_ctx: record.doc_ctx(),
             };
+            #[cfg(test)]
+            replay_tests::record(index + 1 == operators.len());
             let error = match &mut operators[index] {
                 Operator::Captured(_) => return Err(Error::Unsupported),
                 Operator::CaptureInput => {

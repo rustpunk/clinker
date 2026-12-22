@@ -69,6 +69,11 @@ impl From<super::Error> for Error {
     }
 }
 
+enum Verification {
+    FullPath,
+    TargetOnly,
+}
+
 pub(super) struct Limits {
     scan: u64,
     source: u64,
@@ -145,6 +150,16 @@ impl RetainedExecution {
         read: &mut [u8],
         encode: &mut [u8],
     ) -> Result<StorageReport, Error> {
+        self.reproduce(request, Verification::FullPath, read, encode)
+    }
+
+    fn reproduce(
+        &mut self,
+        request: RetainedBaseline<'_>,
+        verification: Verification,
+        read: &mut [u8],
+        encode: &mut [u8],
+    ) -> Result<StorageReport, Error> {
         let read = Scratch(read);
         let encode = Scratch(encode);
         let RetainedBaseline {
@@ -165,8 +180,13 @@ impl RetainedExecution {
             .access
             .poll(&cancel)
             .inspect_err(|_| self.release())?;
-        let replay =
-            outcomes::Replay::new(policy, cut, revision, resources).map_err(Error::Dispatch)?;
+        let replay = match verification {
+            Verification::FullPath => outcomes::Replay::new(policy, cut, revision, resources),
+            Verification::TargetOnly => {
+                outcomes::Replay::original_target(policy, cut, revision, resources)
+            }
+        }
+        .map_err(Error::Dispatch)?;
         let candidate = self.feed(replay, scope, &cancel, max_atoms, read.0, encode.0)?;
         self.compare_run(scope, lease, cancel, Ok(candidate), read.0)
     }
@@ -246,7 +266,7 @@ pub struct Edit<'a> {
 }
 
 impl RetainedExecution {
-    /// Authenticate and reproduce the original before applying one isolated
+    /// Authenticate the capture and reproduce its target before applying one isolated
     /// edit. No result escapes a failed comparison or incomplete capture.
     /// Inspect the returned handle with the edited selection and fresh grants.
     /// For chains, reserve one extra decoded row for a selected input held
@@ -280,7 +300,9 @@ impl RetainedExecution {
             .access
             .poll(&cancel)
             .inspect_err(|_| self.release())?;
-        self.verify_retained(original, read.0, encode.0)?;
+        // Both passes consume the same authenticated predecessor frames.
+        // Compare all original outcomes before dispatching the edited target.
+        self.reproduce(original, Verification::TargetOnly, read.0, encode.0)?;
         self.session
             .access
             .poll(&cancel)

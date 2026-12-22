@@ -718,6 +718,57 @@ mod cuts {
     }
 
     #[test]
+    fn a_branch_edit_preserves_earlier_and_independent_boundaries() {
+        use Compatibility::*;
+        let yaml = route_yaml()
+            .replace(
+                "  - type: sink\n    name: big_out\n    input: split.big",
+                r#"  - type: transform
+    name: price
+    input: split.big
+    config: { cxl: 'emit amount = amount * 2' }
+  - type: transform
+    name: receipt
+    input: price
+    config: { cxl: 'emit amount = amount' }
+  - type: sink
+    name: big_out
+    input: receipt"#,
+            )
+            .replace(
+                "  - type: sink\n    name: small_out\n    input: split.small",
+                r#"  - type: transform
+    name: sibling
+    input: split.small
+    config: { cxl: 'emit amount = amount' }
+  - type: sink
+    name: small_out
+    input: sibling"#,
+            );
+        let original = compile(&yaml);
+        let changed = compile(&yaml.replace("amount * 2", "amount * 3"));
+        let vars = Default::default();
+        let old = original.debug_observation_identity(&vars).unwrap();
+        let new = changed.debug_observation_identity(&vars).unwrap();
+        let policy = inputs();
+        for (name, expected) in [
+            ("normalize", Unchanged),
+            ("split", Unchanged),
+            ("price", EditedTarget),
+            ("receipt", Recapture),
+            ("sibling", Unchanged),
+        ] {
+            let mut before = request(&old, &vars, &policy, select(name), Phase::After);
+            let mut after = request(&new, &vars, &policy, select(name), Phase::After);
+            before.capture = Capture::Record;
+            after.capture = Capture::Record;
+            let a = original.preview_cut(before).unwrap();
+            let b = changed.preview_cut(after).unwrap();
+            assert_eq!(b.compare_record_plan(&a), expected, "{name}");
+        }
+    }
+
+    #[test]
     fn first_match_order_is_semantic_in_both_scopes() {
         let yaml=route_yaml().replace("big: 'amount > 100'", "big: 'amount > 100'\n        large: 'amount > 50'").replace("  - type: sink\n    name: big_out","  - type: transform\n    name: chosen\n    input: split.big\n    config: { cxl: 'emit amount = amount' }\n  - type: sink\n    name: big_out").replace("input: split.big\n    config: { name: big_out","input: chosen\n    config: { name: big_out");
         let changed = yaml.replace(

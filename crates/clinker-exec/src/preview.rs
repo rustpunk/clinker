@@ -463,7 +463,9 @@ impl Selection<'_> {
             .map_err(Into::into)
     }
 
-    /// Reproduce the original before running the newly compiled target.
+    /// Reproduce the original target before running the newly compiled target.
+    /// Both passes use retained inputs without executing preceding stages.
+    /// Use `verify` for a separate full-path check.
     /// Both selections must belong to this negotiated session.
     pub fn replay(
         &self,

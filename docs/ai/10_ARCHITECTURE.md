@@ -438,7 +438,7 @@ An executor-issued retained handle can reproduce the original selection without 
 
 With the optional debugger feature, `Cut::replay_fragment` admits an edited after-stage Transform or Route on a single virtual path against an independently selected original. `RetainedExecution::replay_edit` verifies the complete baseline on every request and dispatches the edited fragment from authenticated inputs with a separate run budget. It returns private evidence bound to the edited selection under the original access lifetime.
 
-In the edited pass, intermediate operators supply compiled layouts only. The transcript provides their private events and the selected terminal input. One mapping per active depth translates parent positions when output counts change. A pending row preserves the production order of Route siblings.
+In both passes of an edit, intermediate operators supply compiled layouts only. The first pass reruns the original target and compares the complete observation. Explicit full-path verification remains separate. The transcript provides their private events and the selected terminal input. One mapping per active depth translates parent positions when output counts change. A pending row preserves the production order of Route siblings.
 
 The optional `clinker_exec::preview` entry point composes canonical compilation, discovery and finite execution for trusted hosts. Each negotiated session binds its own programs and private capsules. Each run receives fresh memory and spill accounting. The host isolates configuration parsing and compilation, grants access, enforces deadlines and sweeps private storage.
 
