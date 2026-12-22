@@ -500,6 +500,13 @@ fn variable_candidates_validate_before_fold_and_obey_fixed() {
         result.static_vars["currency"],
         clinker_record::Value::String("USD".into())
     );
+    assert_eq!(
+        result.static_origin("currency"),
+        Some((
+            clinker_plan::config::composition::LayerKind::ChannelWide,
+            "tenant.acme"
+        ))
+    );
 }
 
 #[test]

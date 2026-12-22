@@ -63,6 +63,7 @@ Current normal dependencies are intentional: `clinker-plan`, `clinker-core-types
 - A channel `config` key that matches no compiled-plan parameter is a hard error (E113), never a silent no-op.
 - Channel `vars:` on composition targets currently errors.
 - Var overrides must match declared types and use planner scoped-var checking/coercion helpers.
+- Record a static variable origin only when its value passes the same validation and fixed-layer check as the runtime map. Inspect diagnostics before displaying the source as effective.
 - Source-scoped var overrides must name an existing source node.
 - `ChannelIdentity` is based on raw channel file bytes.
 - Staging uses stable content-addressed `<source_id>.staged` plus a manifest; the manifest is the commit marker.

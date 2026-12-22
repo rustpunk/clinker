@@ -563,6 +563,65 @@ fn validated_config_fold_honors_fixed() {
 // ── Var overlay: $vars (static) ─────────────────────────────────────────
 
 #[test]
+fn static_origin_tracks_accepted_layers_even_when_values_match() {
+    let ws = workspace();
+    write(
+        &ws.path().join("group/enterprise.group.yaml"),
+        r#"group:
+  name: enterprise
+  targets: { pipelines: [base] }
+  match: 'tier == "enterprise"'
+  priority: 20
+vars:
+  static:
+    fuzzy_threshold: { type: float, default: 0.91 }
+    group_only: { type: int, default: 3 }
+"#,
+    );
+    write(
+        &ws.path().join("channel/globex/channel.cfg.yaml"),
+        &manifest(
+            "globex",
+            r#"labels: { tier: enterprise }
+vars:
+  static:
+    fuzzy_threshold: { type: float, default: 0.91 }
+    wide_only: { type: int, default: 4 }
+"#,
+        ),
+    );
+    write(
+        &ws.path().join("channel/globex/base.channel.yaml"),
+        &per_target_overlay(
+            "vars:\n  static:\n    fuzzy_threshold: { type: float, default: 0.91 }\n",
+        ),
+    );
+    let (_, _, result) = resolve_apply(ws.path(), "base", Some("globex"), &[], true);
+    assert!(
+        has_no_errors(&result.diagnostics),
+        "{:?}",
+        result.diagnostics
+    );
+    assert!(matches!(
+        result.static_origin("group_only"),
+        Some((LayerKind::Group { priority: 20, .. }, "enterprise"))
+    ));
+    assert_eq!(
+        result.static_origin("wide_only"),
+        Some((LayerKind::ChannelWide, "globex"))
+    );
+    assert_eq!(
+        result.static_origin("fuzzy_threshold"),
+        Some((LayerKind::ChannelPerTarget, "globex"))
+    );
+    assert_eq!(result.static_origin("missing"), None);
+
+    let (_, _, base) = resolve_apply(ws.path(), "base", None, &[], false);
+    assert_eq!(base.static_origin("fuzzy_threshold"), None);
+    assert_eq!(base.static_origin("group_only"), None);
+}
+
+#[test]
 fn static_var_override() {
     let ws = workspace();
     write(
@@ -618,6 +677,7 @@ fn static_var_type_mismatch_e116() {
         "{:?}",
         result.diagnostics
     );
+    assert_eq!(result.static_origin("fuzzy_threshold"), None);
 }
 
 // ── Var overlay: $pipeline ──────────────────────────────────────────────
@@ -795,6 +855,9 @@ fn multiple_scopes_in_one_overlay() {
     assert_eq!(result.pipeline_vars.len(), 1);
     assert_eq!(result.source_vars.get("orders").expect("orders").len(), 1);
     assert_eq!(result.record_vars.len(), 1);
+    for key in ["cutoff_date", "ingest_label", "tier"] {
+        assert_eq!(result.static_origin(key), None);
+    }
 }
 
 #[test]

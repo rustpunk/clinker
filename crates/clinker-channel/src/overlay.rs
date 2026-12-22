@@ -32,6 +32,7 @@
 //! `PipelineRunParams`, not into the AST).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use indexmap::IndexMap;
 
@@ -67,6 +68,21 @@ pub struct ChannelOverlayResult {
     pub record_vars: IndexMap<String, Value>,
     pub diagnostics: Vec<Diagnostic>,
     fixed_vars: HashSet<String>,
+    static_origins: HashMap<String, (LayerKind, Arc<str>)>,
+}
+
+impl ChannelOverlayResult {
+    /// Return the last accepted overlay layer for a bare `$vars` key and
+    /// its group name or channel ID. A pipeline default alone has no entry.
+    /// Check diagnostics before presenting the result as effective.
+    ///
+    /// The lookup borrows the source label and performs no I/O. Each result
+    /// retains one origin per overridden or added static key.
+    pub fn static_origin(&self, key: &str) -> Option<(LayerKind, &str)> {
+        self.static_origins
+            .get(key)
+            .map(|(kind, label)| (*kind, label.as_ref()))
+    }
 }
 
 /// Fully folded per-node config produced only after every candidate has been
@@ -295,6 +311,7 @@ impl EffectiveConfig {
 /// highest layer wins each key. `source_label` names the layer for diagnostics
 /// (e.g. a group or channel name).
 pub(crate) fn resolve_vars_layer(
+    kind: LayerKind,
     source_label: &str,
     vars: &ChannelVars,
     config: &PipelineConfig,
@@ -306,12 +323,18 @@ pub(crate) fn resolve_vars_layer(
         config,
         &mut out.diagnostics,
     );
+    let mut label = None;
     merge_var_layer(
         source_label,
         "static",
         &vars.static_scope,
         static_values,
-        &mut out.static_vars,
+        |name, value| {
+            let shared = label.get_or_insert_with(|| Arc::<str>::from(source_label));
+            out.static_origins
+                .insert(name.clone(), (kind, Arc::clone(shared)));
+            out.static_vars.insert(name, value);
+        },
         &mut out.fixed_vars,
         &mut out.diagnostics,
     );
@@ -327,7 +350,9 @@ pub(crate) fn resolve_vars_layer(
         "pipeline",
         &vars.pipeline,
         pipeline_values,
-        &mut out.pipeline_vars,
+        |name, value| {
+            out.pipeline_vars.insert(name, value);
+        },
         &mut out.fixed_vars,
         &mut out.diagnostics,
     );
@@ -343,7 +368,9 @@ pub(crate) fn resolve_vars_layer(
         "record",
         &vars.record,
         record_values,
-        &mut out.record_vars,
+        |name, value| {
+            out.record_vars.insert(name, value);
+        },
         &mut out.fixed_vars,
         &mut out.diagnostics,
     );
@@ -359,7 +386,9 @@ pub(crate) fn resolve_vars_layer(
             &format!("source.{source}"),
             candidates,
             values,
-            destination,
+            |name, value| {
+                destination.insert(name, value);
+            },
             &mut out.fixed_vars,
             &mut out.diagnostics,
         );
@@ -371,7 +400,7 @@ fn merge_var_layer(
     scope: &str,
     candidates: &IndexMap<String, ChannelVarValue>,
     values: IndexMap<String, Value>,
-    destination: &mut IndexMap<String, Value>,
+    mut accept: impl FnMut(String, Value),
     fixed_vars: &mut HashSet<String>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -389,7 +418,7 @@ fn merge_var_layer(
             ));
             continue;
         }
-        destination.insert(name, value);
+        accept(name, value);
         if candidate.fixed {
             fixed_vars.insert(key);
         }

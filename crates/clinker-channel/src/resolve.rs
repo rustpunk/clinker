@@ -327,7 +327,13 @@ impl OverlayResolution {
             ) {
                 push_config_error(&mut result.diagnostics, &applied.name, &e);
             }
-            resolve_vars_layer(&applied.name, &applied.group.vars, config, &mut result);
+            resolve_vars_layer(
+                applied.layer,
+                &applied.name,
+                &applied.group.vars,
+                config,
+                &mut result,
+            );
         }
 
         if let Some(ctx) = &self.channel {
@@ -341,7 +347,13 @@ impl OverlayResolution {
                     &ctx.id,
                     &mut result.diagnostics,
                 );
-                resolve_vars_layer(&ctx.id, &manifest.vars, config, &mut result);
+                resolve_vars_layer(
+                    LayerKind::ChannelWide,
+                    &ctx.id,
+                    &manifest.vars,
+                    config,
+                    &mut result,
+                );
             }
             // Per-target overlay: the highest layer.
             if let Some(overlay) = &ctx.per_target {
@@ -446,7 +458,13 @@ fn apply_overlay_vars(
         ));
         return;
     }
-    resolve_vars_layer(source_label, &overlay.overlay.vars, config, result);
+    resolve_vars_layer(
+        LayerKind::ChannelPerTarget,
+        source_label,
+        &overlay.overlay.vars,
+        config,
+        result,
+    );
 }
 
 /// Whether any of the four var scopes carries an entry.
