@@ -1,0 +1,24 @@
+_compose:
+  name: screen_rows
+  inputs:
+    inp:
+      schema:
+        - { name: k, type: int }
+        - { name: amount, type: float }
+  outputs:
+    result: finish
+  config_schema: {}
+nodes:
+  - type: route
+    name: screen
+    input: inp
+    config:
+      conditions:
+        selected: "k > 0"
+        expensive: "amount > 10.0"
+      default: other
+  - type: transform
+    name: finish
+    input: screen.selected
+    config:
+      cxl: emit amount = amount

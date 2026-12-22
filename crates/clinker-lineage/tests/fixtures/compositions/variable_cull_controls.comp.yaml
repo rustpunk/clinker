@@ -1,0 +1,31 @@
+_compose:
+  name: grouped_review
+  inputs:
+    inp:
+      schema:
+        - { name: k, type: int }
+        - { name: rank_key, type: int }
+        - { name: amount, type: float }
+        - { name: priority, type: string }
+        - { name: label, type: string }
+  outputs:
+    result: keep
+  config_schema: {}
+nodes:
+  - type: cull
+    name: screen
+    input: inp
+    config:
+      partition_by: [k]
+      order_by: [rank_key]
+      removed_to: excluded
+      rules:
+        - name: total
+          drop_group_when: "sum(amount) > 5.0"
+        - name: priority
+          drop_group_when: "sum(if priority == 'urgent' then 1 else 0) > 0"
+  - type: transform
+    name: keep
+    input: screen
+    config:
+      cxl: emit amount = amount

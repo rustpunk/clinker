@@ -1,0 +1,22 @@
+_compose:
+  name: reversed
+  inputs:
+    inp:
+      schema:
+        - { name: k, type: int }
+        - { name: amount, type: float }
+  outputs:
+    second: by_amount
+    first: by_key
+  config_schema: {}
+nodes:
+  - type: transform
+    name: by_key
+    input: inp
+    config:
+      cxl: emit score = k
+  - type: transform
+    name: by_amount
+    input: inp
+    config:
+      cxl: emit score = amount

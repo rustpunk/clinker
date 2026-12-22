@@ -1,0 +1,22 @@
+_compose:
+  name: split
+  inputs:
+    inp:
+      schema:
+        - { name: k, type: int }
+        - { name: amount, type: float }
+  outputs:
+    first: by_key
+    second: by_amount
+  config_schema: {}
+nodes:
+  - type: transform
+    name: by_key
+    input: inp
+    config:
+      cxl: emit score = k
+  - type: transform
+    name: by_amount
+    input: inp
+    config:
+      cxl: emit score = amount

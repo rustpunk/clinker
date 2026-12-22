@@ -1,0 +1,17 @@
+_compose:
+  name: score
+  inputs:
+    inp:
+      schema:
+        - { name: k, type: int }
+  outputs:
+    result: calc
+  config_schema:
+    offset: { type: int, required: true }
+nodes:
+  - type: transform
+    name: calc
+    input: inp
+    config:
+      cxl: |
+        emit score = k + $config.offset

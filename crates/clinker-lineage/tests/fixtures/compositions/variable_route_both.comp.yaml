@@ -1,0 +1,19 @@
+_compose:
+  name: screen_rows
+  inputs:
+    inp:
+      schema:
+        - { name: k, type: int }
+        - { name: amount, type: float }
+  outputs:
+    result: screen.selected
+    spare: screen.other
+  config_schema: {}
+nodes:
+  - type: route
+    name: screen
+    input: inp
+    config:
+      conditions:
+        selected: "k > 0"
+      default: other

@@ -19,6 +19,10 @@
 //! run events ready for [`openlineage::write_ndjson`] from one caller-owned,
 //! immutable lifecycle snapshot.
 //!
+//! Editors can query [variable_lineage] separately. It reports typed pipeline
+//! declarations, lexical reads, and possible downstream impacts. Configuration
+//! values and variable identities never become synthetic dataset fields.
+//!
 //! The model is pinned to OpenLineage core spec `2-0-2` and the
 //! `ColumnLineageDatasetFacet` `1-2-0`. No general-purpose Rust OpenLineage client
 //! exists, so the structs are hand-rolled against the published JSON Schema.
@@ -32,6 +36,9 @@ pub mod emit;
 pub mod logical_identity;
 pub mod openlineage;
 
+pub use builder::variables::{
+    VariableImpact, VariableLineage, VariableRead, VariableRole, VariableUse, variable_lineage,
+};
 pub use builder::{
     OutputColumnLineage, PlanColumnLineage, column_lineage_external,
     column_lineage_local_diagnostic_paths,

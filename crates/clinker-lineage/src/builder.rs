@@ -80,11 +80,13 @@
 //! - A `match: collect` combine (no projection body) is resolved coarsely.
 //! - INDIRECT influence covers the predicate / grouping / sort surfaces above (for
 //!   record columns, plus `$doc` terms in the Route / Cull / Combine predicates);
-//!   an aggregate's pre-aggregation row `filter`, a Transform-inline `filter`, and
-//!   Reshape `partition_by` are not (yet) attributed as influence.
+//!   an aggregate's pre-aggregation row `filter` and a Transform-inline `filter`
+//!   are not (yet) attributed as influence.
 //! - Constant and `count(*)` columns (no source input) are omitted from `fields`.
 //! - Engine-stamped columns (`$ck.*` / `$meta.*` / `$source.*` / `$widened`) are
 //!   skipped, mirroring the default-writer strip.
+
+pub(crate) mod variables;
 
 use clinker_record::owned_storage::SharedStorage;
 use std::borrow::Cow;
@@ -790,7 +792,16 @@ fn walk_scope(
                 cols
             }
 
-            PlanNode::Merge { .. } | PlanNode::Envelope { .. } => {
+            PlanNode::Envelope { .. } => {
+                let body = envelope_body(dag, idx).map(|source| dag.graph[source].id());
+                let mut cols = ColumnTerminals::new();
+                for_each_output_col(node, dag, |col| {
+                    cols.insert_nonempty(col, passthrough(&lineage, body, col));
+                });
+                cols
+            }
+
+            PlanNode::Merge { .. } => {
                 // Row-preserving over N inputs of identical shape: union the
                 // same-named column across every upstream.
                 let ups = upstream_ids(dag, idx);
@@ -813,37 +824,9 @@ fn walk_scope(
                 let up = single_upstream(dag, idx);
                 let mut cols = ColumnTerminals::new();
                 let output = resolved.as_deref().map(|payload| &payload.sink);
-                let excluded = |col: &str| {
-                    output
-                        .and_then(|output| output.exclude.as_ref())
-                        .is_some_and(|exclude| exclude.iter().any(|name| name == col))
-                };
-                if let Some(mapping) = output.and_then(|output| output.mapping.as_ref()) {
-                    for entry in mapping.entries() {
-                        if !excluded(&entry.source) {
-                            cols.insert_nonempty(
-                                &entry.output,
-                                passthrough(&lineage, up, &entry.source),
-                            );
-                        }
-                    }
-                    if output.is_some_and(|output| output.include_unmapped) {
-                        for_each_output_col(node, dag, |col| {
-                            if !excluded(col)
-                                && !mapping.claims_source(col)
-                                && !mapping.claims_output(col)
-                            {
-                                cols.insert_nonempty(col, passthrough(&lineage, up, col));
-                            }
-                        });
-                    }
-                } else {
-                    for_each_output_col(node, dag, |col| {
-                        if !excluded(col) {
-                            cols.insert_nonempty(col, passthrough(&lineage, up, col));
-                        }
-                    });
-                }
+                for_each_sink_column(node, dag, output, |source, target| {
+                    cols.insert_nonempty(target, passthrough(&lineage, up, source));
+                });
                 cols
             }
 
@@ -1129,6 +1112,33 @@ fn single_upstream(dag: &ExecutionPlanDag, idx: NodeIndex) -> Option<PlanNodeId>
         .map(|n| dag.graph[n].id())
 }
 
+/// Envelope adopts its body's row schema. The optional header changes
+/// document context only, even when it has identically named columns.
+fn envelope_body(dag: &ExecutionPlanDag, idx: NodeIndex) -> Option<NodeIndex> {
+    let PlanNode::Envelope {
+        header_input,
+        header_upstream,
+        ..
+    } = &dag.graph[idx]
+    else {
+        return None;
+    };
+    let mut inputs = dag.graph.neighbors_directed(idx, Direction::Incoming);
+    let first = inputs.next()?;
+    if header_input.is_empty() {
+        return (header_upstream.is_none() && inputs.next().is_none()).then_some(first);
+    }
+    let second = inputs.next()?;
+    if first == second || inputs.next().is_some() {
+        return None;
+    }
+    match *header_upstream {
+        Some(header) if header == first => Some(second),
+        Some(header) if header == second => Some(first),
+        _ => None,
+    }
+}
+
 /// Every upstream node id (incoming neighbors).
 fn upstream_ids(dag: &ExecutionPlanDag, idx: NodeIndex) -> Vec<PlanNodeId> {
     dag.graph
@@ -1341,6 +1351,38 @@ fn for_each_output_col(node: &PlanNode, dag: &ExecutionPlanDag, mut visit: impl 
         }
         visit(col);
     }
+}
+
+/// Apply the same writer projection to dataset and authoring evidence. A
+/// mapped output name also claims the slot of a same-named passthrough.
+fn for_each_sink_column(
+    node: &PlanNode,
+    dag: &ExecutionPlanDag,
+    output: Option<&clinker_plan::config::sink::SinkConfig>,
+    mut visit: impl FnMut(&str, &str),
+) {
+    let excluded = |col: &str| {
+        output
+            .and_then(|output| output.exclude.as_ref())
+            .is_some_and(|exclude| exclude.iter().any(|name| name == col))
+    };
+    let mapping = output.and_then(|output| output.mapping.as_ref());
+    if let Some(mapping) = mapping {
+        for entry in mapping.entries() {
+            if !excluded(&entry.source) {
+                visit(&entry.source, &entry.output);
+            }
+        }
+        if !output.is_some_and(|output| output.include_unmapped) {
+            return;
+        }
+    }
+    for_each_output_col(node, dag, |col| {
+        if !excluded(col) && !mapping.is_some_and(|m| m.claims_source(col) || m.claims_output(col))
+        {
+            visit(col, col);
+        }
+    });
 }
 
 /// The terminals of `col` on `up`, if present.
@@ -2587,25 +2629,7 @@ fn node_indirect_influence(
                     );
                 }
             }
-            // `partition_by` groups rows for the per-group drop decision, so the
-            // partition columns influence which rows survive — GROUP_BY, mirroring
-            // Aggregation's group keys.
-            for col in &config.partition_by {
-                add_upstream_influence(
-                    &mut inf,
-                    upstream_col(lineage, up, base_col(col)),
-                    IndirectSub::GroupBy,
-                );
-            }
-            // `order_by` decides the order of a group's rows and cannot
-            // remove any of them, so it is SORT influence and never FILTER.
-            for field in order_by {
-                add_upstream_influence(
-                    &mut inf,
-                    upstream_col(lineage, up, base_col(&field.field)),
-                    IndirectSub::Sort,
-                );
-            }
+            add_group_influence(&mut inf, lineage, up, &config.partition_by, order_by);
             // A `drop_group_when` predicate may read the envelope; the decision
             // program retains `$doc` (`predicate_support` strips it).
             let mut doc_paths = Vec::new();
@@ -2658,6 +2682,7 @@ fn node_indirect_influence(
             }
         }
         PlanNode::Reshape {
+            config,
             compiled_rules,
             order_by,
             ..
@@ -2677,15 +2702,7 @@ fn node_indirect_influence(
                     );
                 }
             }
-            // `order_by` decides the order of a group's rows and cannot
-            // remove any of them, so it is SORT influence and never FILTER.
-            for field in order_by {
-                add_upstream_influence(
-                    &mut inf,
-                    upstream_col(lineage, up, base_col(&field.field)),
-                    IndirectSub::Sort,
-                );
-            }
+            add_group_influence(&mut inf, lineage, up, &config.partition_by, order_by);
         }
         PlanNode::Combine {
             resolved_column_map,
@@ -2756,6 +2773,31 @@ fn node_indirect_influence(
     }
 
     inf
+}
+
+/// Cull and Reshape observe the same groups. Partition keys determine
+/// membership, while ordering keys only determine position within a group.
+fn add_group_influence(
+    inf: &mut InfluenceMap,
+    lineage: &HashMap<PlanNodeId, ColumnTerminals>,
+    up: Option<PlanNodeId>,
+    partition_by: &[String],
+    order_by: &[clinker_plan::config::OrderField],
+) {
+    for col in partition_by {
+        add_upstream_influence(
+            inf,
+            upstream_col(lineage, up, base_col(col)),
+            IndirectSub::GroupBy,
+        );
+    }
+    for key in order_by {
+        add_upstream_influence(
+            inf,
+            upstream_col(lineage, up, base_col(&key.field)),
+            IndirectSub::Sort,
+        );
+    }
 }
 
 /// Add every Source terminal in `up_terms` to `inf` as an INDIRECT influence of
@@ -3637,12 +3679,12 @@ nodes:
 "#;
         let lineage = lineage_of(yaml);
         let src = "/w/data/plans.csv";
-        use TransformationSubtype::{Conditional, Sort};
-        // Sorted by (namespace, name, field): plan_end before plan_start.
+        use TransformationSubtype::{Conditional, GroupBy, Sort};
         // `plan_start` is both the rule's guard and the group's ordering key.
         assert_eq!(
             only_output(&lineage).facet.dataset,
             vec![
+                indirect(src, "employee_id", &[GroupBy]),
                 indirect(src, "plan_end", &[Conditional]),
                 indirect(src, "plan_start", &[Sort, Conditional]),
             ],
@@ -3701,7 +3743,7 @@ nodes:
     }
 
     #[test]
-    fn reshape_order_by_is_sort_influence() {
+    fn reshape_resolves_partition_and_order_through_renamed_keys() {
         let yaml = r#"
 pipeline: { name: r }
 nodes:
@@ -3716,11 +3758,19 @@ nodes:
         - { name: employee_id, type: string }
         - { name: plan_start, type: int }
         - { name: plan_end, type: int }
-  - type: reshape
-    name: backfill
+  - type: transform
+    name: prepared
     input: plans
     config:
-      partition_by: [employee_id]
+      cxl: |
+        emit account = employee_id
+        emit plan_start = plan_start
+        emit plan_end = plan_end
+  - type: reshape
+    name: backfill
+    input: prepared
+    config:
+      partition_by: [account, plan_start]
       order_by:
         - { field: plan_end, order: desc, null_order: first }
       rules:
@@ -3736,12 +3786,13 @@ nodes:
 "#;
         let lineage = lineage_of(yaml);
         let src = "/w/data/plans.csv";
-        use TransformationSubtype::{Conditional, Sort};
+        use TransformationSubtype::{Conditional, GroupBy, Sort};
         assert_eq!(
             only_output(&lineage).facet.dataset,
             vec![
+                indirect(src, "employee_id", &[GroupBy]),
                 indirect(src, "plan_end", &[Sort]),
-                indirect(src, "plan_start", &[Conditional]),
+                indirect(src, "plan_start", &[GroupBy, Conditional]),
             ],
         );
     }

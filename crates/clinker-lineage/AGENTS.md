@@ -12,6 +12,8 @@ is a plan-time, read-only consumer of `clinker-plan`: it never runs pipelines.
 
 ## Responsibilities
 
+- Keep editor queries for pipeline variables separate from OpenLineage events.
+  Preserve read sites, qualify composition impacts and flag incomplete coverage.
 - Map each Source/Sink node to its OpenLineage dataset identity (`dataset`).
 - Compute DIRECT (value-derivation) per-column lineage and whole-dataset
   INDIRECT influence (filter / join / group-by / sort / conditional) from the
@@ -32,6 +34,7 @@ is a plan-time, read-only consumer of `clinker-plan`: it never runs pipelines.
 
 ## Important public APIs
 
+- `variable_lineage(&CompiledPlan)` -> `VariableLineage`
 - `column_lineage_external(...)` / `column_lineage_local_diagnostic_paths(...)`
   -> `PlanColumnLineage` / `OutputColumnLineage`
 - `dataset_identity(...)` / `DatasetId`
@@ -48,6 +51,7 @@ is a plan-time, read-only consumer of `clinker-plan`: it never runs pipelines.
 - `src/lib.rs`: crate docs, module wiring, curated re-exports.
 - `src/builder.rs`: compiled-plan walk, DIRECT/INDIRECT column lineage,
   composition-body tracing.
+- `src/builder/variables.rs` and `tests/variable_lineage.rs` cover editor queries.
 - `src/dataset.rs`: dataset naming/namespace rules (`FILE_NAMESPACE`,
   `FALLBACK_NAMESPACE`).
 - `src/emit.rs`: run-event assembly, live run-lifecycle emitter.

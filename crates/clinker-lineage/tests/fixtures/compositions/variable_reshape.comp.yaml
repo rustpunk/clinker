@@ -1,0 +1,32 @@
+_compose:
+  name: reshape_values
+  inputs:
+    inp:
+      schema:
+        - { name: k, type: int }
+        - { name: amount, type: float }
+        - { name: priority, type: string }
+  outputs:
+    result: framed
+  config_schema: {}
+nodes:
+  - type: reshape
+    name: adjust
+    input: inp
+    config:
+      partition_by: [k]
+      order_by: [{ field: amount, order: asc }]
+      rules:
+        - name: flag
+          when: "priority == 'urgent'"
+          mutate:
+            set:
+              priority: "if k > 0 then 'urgent' else 'ordinary'"
+          synthesize:
+            copy_from: trigger
+            overrides:
+              amount: "amount + 2.0"
+  - type: envelope
+    name: framed
+    body: adjust
+    config: { strategy: preserve }

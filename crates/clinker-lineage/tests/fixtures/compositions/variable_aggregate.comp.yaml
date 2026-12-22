@@ -1,0 +1,24 @@
+_compose:
+  name: grouped_totals
+  inputs:
+    inp:
+      schema:
+        - { name: k, type: int }
+        - { name: amount, type: float }
+        - { name: priority, type: string }
+        - { name: label, type: string }
+  outputs:
+    result: totals
+  config_schema: {}
+nodes:
+  - type: aggregate
+    name: totals
+    input: inp
+    config:
+      group_by: [k]
+      cxl: |
+        filter priority != "closed"
+        emit bucket = k
+        emit total = sum(amount)
+        emit urgent = sum(if priority == "urgent" then amount else 0.0)
+        emit rows = count(*)

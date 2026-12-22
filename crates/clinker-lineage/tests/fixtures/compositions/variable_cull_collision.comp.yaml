@@ -1,0 +1,20 @@
+_compose:
+  name: screen_rows
+  inputs:
+    inp:
+      schema:
+        - { name: k, type: int }
+        - { name: amount, type: float }
+  outputs:
+    result: screen.main
+  config_schema: {}
+nodes:
+  - type: cull
+    name: screen
+    input: inp
+    config:
+      partition_by: [k]
+      removed_to: main
+      rules:
+        - name: skip_group
+          drop_group_when: "sum(if amount > 5.0 then 1 else 0) > 0"

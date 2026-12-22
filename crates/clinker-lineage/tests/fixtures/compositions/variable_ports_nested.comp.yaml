@@ -1,0 +1,21 @@
+_compose:
+  name: nested_scores
+  inputs:
+    inp:
+      schema:
+        - { name: k, type: int }
+        - { name: amount, type: float }
+  outputs:
+    result: final_score
+  config_schema: {}
+nodes:
+  - type: composition
+    name: inner
+    input: inp
+    use: ./variable_ports.comp.yaml
+    inputs: {inp: inp}
+  - type: transform
+    name: final_score
+    input: inner
+    config:
+      cxl: emit score = score
