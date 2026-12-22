@@ -101,6 +101,8 @@ pub enum Capability {
     RowTransform,
     /// Deterministic branch selection.
     RowRoute,
+    /// Inspect a single authorized snapshot input on a visible terminal.
+    InspectInput,
     /// Reproduce a complete original.
     Baseline,
     /// Isolated edit after successful reproduction.
@@ -114,6 +116,7 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::SingleVirtualSource,
     Capability::RowTransform,
     Capability::RowRoute,
+    Capability::InspectInput,
     Capability::Baseline,
     Capability::Edit,
 ];
@@ -329,6 +332,14 @@ pub struct Display<'a> {
     pub limit: NonZeroU64,
 }
 
+/// Independent host grant to associate one source input with this display.
+pub struct InputDisplay<'a> {
+    /// One-based input in the sole authorized virtual source.
+    pub input: NonZeroU64,
+    /// Current terminal, field grants and display limit.
+    pub display: Display<'a>,
+}
+
 impl Selection<'_> {
     fn cut(&self) -> Result<Cut<'_>, Error> {
         if self.host.revoked.0.is_requested() {
@@ -412,12 +423,48 @@ impl Selection<'_> {
         read: &mut [u8],
         output: &'b mut [u8],
     ) -> Result<Page<'b>, Error> {
+        self.inspect_subset(capsule, access, display, None, read, output)
+    }
+
+    /// Return the visible events descending from one authorized, one-based
+    /// source ordinal in this exact snapshot. The host must authorize the
+    /// association itself in addition to terminal and field access. Never
+    /// accept an arbitrary ordinal or reuse it across snapshot revisions.
+    /// Multiple descendants are independent. An empty page says nothing
+    /// about other branches or the reason for absence.
+    pub fn inspect_input<'b>(
+        &self,
+        capsule: &mut Capsule,
+        access: &Access<'_>,
+        request: InputDisplay<'_>,
+        read: &mut [u8],
+        output: &'b mut [u8],
+    ) -> Result<Page<'b>, Error> {
+        self.inspect_subset(
+            capsule,
+            access,
+            request.display,
+            Some(request.input),
+            read,
+            output,
+        )
+    }
+
+    fn inspect_subset<'b>(
+        &self,
+        capsule: &mut Capsule,
+        access: &Access<'_>,
+        display: Display<'_>,
+        input: Option<NonZeroU64>,
+        read: &mut [u8],
+        output: &'b mut [u8],
+    ) -> Result<Page<'b>, Error> {
         read.fill(0);
         output.fill(0);
         self.check(capsule)?;
         capsule
             .0
-            .inspect(
+            .inspect_for(
                 inspection::Request {
                     scope: access.scope,
                     cut: &self.cut()?,
@@ -426,6 +473,7 @@ impl Selection<'_> {
                     grants: display.grants,
                     limit: display.limit,
                 },
+                input,
                 &access.cancel.0,
                 read,
                 output,

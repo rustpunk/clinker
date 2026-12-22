@@ -299,11 +299,12 @@ fn negotiated_capabilities_are_closed_and_never_include_publication() {
             | Capability::SingleVirtualSource
             | Capability::RowTransform
             | Capability::RowRoute
+            | Capability::InspectInput
             | Capability::Baseline
             | Capability::Edit => {}
         }
     }
-    assert_eq!(CAPABILITIES.len(), 7);
+    assert_eq!(CAPABILITIES.len(), 8);
     let unknown = YAML.replace("type: transform", "type: unknown_effect");
     assert!(parse_config(&unknown).is_err());
 }
@@ -373,4 +374,120 @@ fn formatted_order_identifiers_survive_capture_and_edited_replay() {
         edited,
         observe(&second, &mut dispatch(&second, &owner), &owner, 1)
     );
+}
+
+#[test]
+fn follow_one_input_across_a_transform_and_a_route_without_disclosing_other_origins() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let host = Preview::negotiate(VERSIONS, budget(), root, Cancel::default()).unwrap();
+    let cancel = Cancel::default();
+    let owner = access(&cancel);
+    // All three inputs have identical values once they reach the route.
+    let yaml = route("inclusive", "n == 1").replace("    input: orders", "    input: same")
+        .replace("  - type: route", "  - type: transform\n    name: same\n    input: orders\n    config: {cxl: 'emit n = n - n + 1'}\n  - type: route");
+    let plan = program(&host, root, &yaml).unwrap();
+    for phase in [Phase::Before, Phase::After] {
+        let selection = select(&host, &plan, phase).unwrap();
+        let mut capsule = dispatch(&selection, &owner);
+        let mut read = [9; 4096];
+        let mut output = [9; 4096];
+        let request = |terminal| InputDisplay {
+            input: n(3),
+            display: Display {
+                terminal,
+                grants: &[],
+                limit: n(1),
+            },
+        };
+        for terminal in 0..if phase == Phase::Before { 1 } else { 3 } {
+            let page = selection
+                .inspect_input(
+                    &mut capsule,
+                    &owner,
+                    request(terminal),
+                    &mut read,
+                    &mut output,
+                )
+                .unwrap();
+            assert_eq!(page.end, End::Complete);
+            assert_eq!(page.events, u64::from(terminal != 2));
+            assert_eq!(page.restricted, terminal != 2);
+            let text = std::str::from_utf8(page.json).unwrap();
+            assert!(
+                !text.contains("input") && !text.contains("private-") && !text.contains("value")
+            );
+            assert_eq!(text.contains("redacted"), terminal != 2);
+        }
+        for foreign in [
+            Access {
+                revision: [7; 32],
+                ..access(&cancel)
+            },
+            Access {
+                scope: Scope {
+                    user: [7; 32],
+                    ..owner.scope
+                },
+                ..access(&cancel)
+            },
+        ] {
+            read.fill(9);
+            output.fill(9);
+            assert!(
+                selection
+                    .inspect_input(&mut capsule, &foreign, request(0), &mut read, &mut output)
+                    .is_err()
+            );
+            assert_eq!(read, [0; 4096]);
+            assert_eq!(output, [0; 4096]);
+        }
+    }
+}
+
+#[test]
+fn input_scope_precedes_display_limits_and_preserves_all_descendants() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let host = Preview::negotiate(VERSIONS, budget(), root, Cancel::default()).unwrap();
+    let cancel = Cancel::default();
+    let owner = access(&cancel);
+    let yaml = transform("emit each item in [n, n + 10] {\n  emit n = item\n}");
+    let plan = program(&host, root, &yaml).unwrap();
+    for phase in [Phase::Before, Phase::After] {
+        let selection = select(&host, &plan, phase).unwrap();
+        let mut capsule = dispatch(&selection, &owner);
+        for limit in [1, 2] {
+            let mut output = [0; 4096];
+            let request = InputDisplay {
+                input: n(3),
+                display: Display {
+                    terminal: 0,
+                    grants: &[Grant {
+                        terminal: 0,
+                        field: "n",
+                    }],
+                    limit: n(limit),
+                },
+            };
+            let page = selection
+                .inspect_input(&mut capsule, &owner, request, &mut [0; 4096], &mut output)
+                .unwrap();
+            let (expected, end) = if phase == Phase::Before {
+                (rows(0, &[0]), End::Complete)
+            } else {
+                (
+                    rows(0, &[0, 10][..limit as usize])
+                        .replace("\"cells\"", "\"input\":\"3\",\"cells\""),
+                    if limit == 1 {
+                        End::RowLimit
+                    } else {
+                        End::Complete
+                    },
+                )
+            };
+            assert_eq!(page.json, expected.as_bytes());
+            assert_eq!(page.end, end);
+        }
+    }
 }

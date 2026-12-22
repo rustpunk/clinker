@@ -187,6 +187,20 @@ impl RetainedExecution {
         read: &mut [u8],
         output: &'a mut [u8],
     ) -> Result<Page<'a>, Error> {
+        self.inspect_for(request, None, cancel, read, output)
+    }
+
+    // Only the single-source facade can request a separately authorized
+    // correlation. Filter before charging the display prefix, never during
+    // capture or verification of private storage.
+    pub(crate) fn inspect_for<'a>(
+        &mut self,
+        request: Request<'_>,
+        input: Option<NonZeroU64>,
+        cancel: &ShutdownToken,
+        read: &mut [u8],
+        output: &'a mut [u8],
+    ) -> Result<Page<'a>, Error> {
         read.fill(0);
         output.fill(0);
         let cut = request.cut;
@@ -233,6 +247,9 @@ impl RetainedExecution {
                     return;
                 }
             };
+            if input.is_some_and(|id| origin.source != 0 || origin.ordinal != id.get()) {
+                return;
+            }
             if events == limit {
                 end = End::RowLimit;
                 return;

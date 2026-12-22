@@ -544,3 +544,5 @@ preview selection. The lineage manifest adds no feature or dependency.
 ## 2026-12-22 — Replay a target from captured inputs
 
 Edit verification now evaluates the original target against retained predecessor events and checks the entire transcript before evaluating the edited target. Earlier evaluators run only on initial capture or explicit full-path verification. Tests count dispatches and distinguish an earlier boundary, the edited step, its dependent and an independent branch.
+
+The debugger feature exposes InspectInput on single-source previews. A trusted host may separately authorize inspection of one original snapshot input on a visible terminal. The executor selects matching origins before display limits, preserves all visible descendants, and applies existing masking. Ordinary inspection still hides intermediate and routed source ordinals.
