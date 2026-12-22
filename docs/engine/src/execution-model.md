@@ -4,6 +4,8 @@
 
 This page is the engine-internals reference for the runtime classifier that decides whether a node hands its output downstream in bounded batches or accumulates its whole input before emitting. The streaming/blocking split is the mechanism behind Clinker's bounded-memory guarantee, and the same classifier annotates `--explain` output and drives the dispatcher at runtime, so the model here is exactly what the executor does — not a simplification of it. Read it alongside [Memory Arbitration & Scheduling](memory-arbitration.md), which covers how each in-flight batch and materialized slot charges the budget.
 
+The optional [debugger selection and admission APIs](preview-replay.md) leave this classification unchanged. A streaming stage can still require ordered state. Admission holds a fixed counter per selected virtual source and a shared budget for read attempts and retained outcomes. It stores no records, opens no resources and starts no execution. The optional private frame store registers separately with the run's memory arbitrator and releases storage when drained or dropped. It does not start operator dispatch.
+
 Every node in a pipeline plan is one of two kinds at runtime:
 
 - **Streaming** stages hand their output downstream in bounded batches over a back-pressured channel, never crossing an inter-stage buffer that charges the memory budget. The two *fused* streaming paths additionally hold at most one batch of in-flight events at a time, so their inter-stage memory does not grow with input size. The other streaming stages still build their own result before handing it off — streaming spares them the *second* copy into a charged buffer and overlaps the writer with downstream work, but their own working set is as large as a blocking stage's would be.
@@ -282,3 +284,7 @@ aggregation.dept_totals:
 ## Tuning the batch size
 
 The number of events handed downstream per batch is set by `pipeline.batch_size` (default 2048), with an optional per-transform override on a Transform's `config.batch_size`. For a fused streaming stage — the only kind whose footprint *is* one batch — smaller batches lower its in-flight footprint at the cost of more per-batch bookkeeping; larger batches do the reverse. For the other streaming stages the batch size sets only the in-flight slice handed across the channel; the producer's own result is built in full regardless, so `batch_size` does not cap their footprint. The batch size changes only the memory *profile* of streaming handoffs — never their output, and never the behavior of blocking stages.
+
+The Route arm and the optional direct virtual preview share the private row dispatcher in `route_dispatch.rs`. It binds the compiled conditions for one walk and applies the configured failure strategy before output handling. Only the ordinary walk opens successor buffers and hands rejections to production dead-letter processing. See [finite preview](preview-replay.md) for capture restrictions.
+
+The materialized and fused Transform arms bind the typed program, distinct flag and expansion ceiling through the same constructor. A direct virtual Transform uses that constructor with distinct excluded by the planner. Its recorder reads the production result vector in order without allocating a second vector of emitted rows.

@@ -118,6 +118,16 @@ stack at all:
 cargo install --path crates/clinker --no-default-features --features lineage
 ```
 
+For a disconnected build, prepare the locked dependencies in advance and run
+`cargo build --locked --offline -p clinker --no-default-features --features lineage`.
+Omit `--features lineage` if you do not need local lineage output.
+Cargo's `--offline` controls dependency downloads. The feature selection controls
+which transports are compiled.
+
+Library users can enable the separate `debugger` feature on `clinker-plan` or
+`clinker-exec` to inspect compiled node and port locations. It is off by
+default, adds no HTTP or TLS transport and opens no network listener.
+
 A build without a capability still parses every construct the full one does.
 What it will not do is run one silently: a pipeline that declares a `rest`
 source, a `clinker.toml` that sets `observability.otlp.endpoint`, or a

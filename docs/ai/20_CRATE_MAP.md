@@ -230,7 +230,7 @@ vocabulary](15_PRODUCTION_CONTRACTS.md#terminal-destination-vocabulary).
 - Crate name: `clinker-channel`
 - Path: `crates/clinker-channel`
 - Role: Library crate plus integration tests and `channel_merge` bench.
-- Purpose: Manages channel files for multi-tenant pipeline/composition launches: discovering catalog targets, validating explicit pipeline/composition group target sets, deriving selector or forced groups within the admitted target subset, resolving one target's channel overlay and composition closure, validating config override paths, applying overlays, and staging source copies with reuse/crash-safety logic. Each applied layer is canonicalized and contained beneath its admitted root, then read, parsed, and hashed from one bounded buffer on the same open handle. Resolution stamps the complete ordered pipeline/group/channel/per-target layer identity on `CompiledPlan`.
+- Purpose: Manages channel files for multi-tenant pipeline/composition launches: discovering catalog targets, validating explicit pipeline/composition group target sets, deriving selector or forced groups within the admitted target subset, resolving one target's channel overlay and composition closure, validating config override paths, applying overlays, and staging source copies with reuse/crash-safety logic. Each applied layer is canonicalized and contained beneath its admitted root, then read, parsed, and hashed from one bounded buffer on the same open handle. Resolution stamps the complete ordered pipeline/group/channel/per-target layer identity on `CompiledPlan`. `ChannelOverlayResult::static_origin` returns the accepted layer kind and group name or channel ID for a static variable without its value.
 - Important public modules: `derivation`, `discovery`, `dotted`, `error`, `group`, `manifest`, `overlay`, `resolve`, `selector`, `staging_copy`.
 - Internal dependencies: `clinker-core-types`, `clinker-plan`, `clinker-record`, `cxl`.
 - Architecturally important external dependencies: `serde-saphyr`, `serde`, `serde_json`, `blake3`, `indexmap`, `tracing`, `thiserror`, `walkdir`, `uuid`, `tempfile`, `fs4`, Unix `nix`.
@@ -285,6 +285,10 @@ vocabulary](15_PRODUCTION_CONTRACTS.md#terminal-destination-vocabulary).
 - Path: `crates/clinker-lineage`
 - Role: Library crate plus composition-lineage integration test.
 - Purpose: Serializes pipeline lineage as OpenLineage events: maps Source/Sink nodes to canonical/catalog collection identities with standard subset and symlinks facets, walks a `CompiledPlan` DAG to compute DIRECT per-column lineage and dataset-level INDIRECT influence (traced through composition bodies and `$doc` reads), assembles static or live events from caller-owned immutable lifecycle facts, and owns independently bounded external delivery.
+- Cull step controls use the bound grouping and ordering keys. Composition predicates use compiled aggregate support including extracted arguments.
+- The variable query scans compiled Route filters in composition bodies for upstream control dependencies.
+- Direct Route exits keep local variable evidence at the named alias. Coverage stops at the caller boundary until a collectable terminal supplies the data.
+- Editor API `variable_lineage(&CompiledPlan)` returns a typed, plan-local `VariableLineage` snapshot. See `src/builder/variables.rs` and `tests/variable_lineage.rs` for coverage, including default composition output selection and incomplete references.
 - Important public modules: `builder`, `dataset`, `delivery`, `emit`, `logical_identity`, `openlineage` (`event`, `facet`, `ndjson`).
 - Internal dependencies: `clinker-core-types`, `clinker-plan`, `clinker-record`, `cxl`.
 - Architecturally important external dependencies: `petgraph`, `serde`, `serde_json`.

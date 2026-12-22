@@ -39,6 +39,14 @@ Representative code and manifest evidence cited by those docs includes:
 
 ## Entries
 
+### Pipeline variable lineage for editors
+
+`crates/clinker-lineage/src/builder/variables.rs` derives authoring evidence
+from the compiled plan separately from event assembly. Tests in
+`crates/clinker-lineage/tests/variable_lineage.rs` exercise effective channel
+overrides, call-site isolation, control and value roles, incomplete evidence,
+and unchanged static and live events.
+
 ### 2026-08-31: Guess Writes Multiplicity Only From Exhaustive Same-Record Proof
 
 Type: Source-backed fact.
@@ -404,3 +412,119 @@ Current unresolved questions are tracked in `docs/ai/80_OPEN_QUESTIONS.md`. Keep
   Update this file after validating the new state.
 - Keep entries lightweight. Prefer precise links and short explanations over
   broad architecture essays.
+
+## 2026-12-14 — Static variable overlay origins
+
+`ChannelOverlayResult::static_origin` shares the runtime merge decision for each static key. Rejected candidates leave the previous origin intact. Inspect overlay diagnostics before using this metadata alongside the compiled variable lineage query.
+
+- Reshape partition keys now contribute INDIRECT GROUP_BY on their originating source columns. Ordering and conditional influence remain separate, including when one column serves several roles.
+
+- Reshape variable lineage follows conditional writes from independent rule snapshots, including bound composition calls. Envelope column lineage excludes header edges in authoring and OpenLineage. Document context remains partial.
+
+- Plain composition inputs can propagate variable evidence from a distinct first declared output. Missing named port evidence remains incomplete. The OpenLineage event format is unchanged.
+
+- Reshape binding now rejects unknown `synthesize.overrides` targets with E200 in both copy modes. Each override needs a declared upstream column because synthesized rows use the same output schema as originals. This keeps impossible writes out of compiled lineage.
+
+- Bound composition outputs retain their internal references alongside the terminal indices. Variable impacts on a direct Cull removed output stay local and the caller's consumer has incomplete coverage. This metadata grows with the declared output references only. Execution, telemetry and OpenLineage event serialization are unchanged.
+
+## 2026-12-21 — Opt-in debugger selectors
+
+The planner can discover authored boundaries and recheck them against an effective semantic fingerprint. The debugger feature is off by default. The executor feature forwards it without enabling a transport. The current implementation provides selection only. Runtime capture, capability admission and replay require further work.
+
+## 2026-12-21 — Compiled replay requirements
+
+Debugger discovery now reports operator-local replay eligibility and typed remediation guidance. Only proven row-local Transform and Route behavior can qualify for single-record scope. No capture or execution rights follow from this descriptor.
+
+## 2026-12-21 — Finite preview selection
+
+The optional planner debugger now selects before and after boundaries over a borrowed compiled plan. The default policy denies source access. A virtual input grant permits selection of an immutable replacement only. Capture and executor integration remain pending.
+
+## 2026-12-21 — Preview comparison and admission
+
+The planner distinguishes changes to a selected operator from changes to its required inputs. The optional executor API now binds a selection to bounded preview policy. Lineage tests compare authored identities and both field and variable evidence before and after selection. No capture or replay runs during these checks.
+
+## 2026-12-21 — Bounded display rows
+
+Debugger admission can project a supplied record into versioned display JSON. Explicit terminal and field grants enable scalar values. Tests pin masking, metadata exclusion, exact integer text, partial-write clearing, hidden branches and budget exhaustion.
+
+## 2026-12-21 — Direct virtual snapshot batches
+
+The optional debugger samples direct virtual source boundaries into a caller-owned buffer with explicit read and end evidence per ordered prefix. The versioned manifest and complete newline-delimited rows share one checksum. Cuts requiring operator execution are refused by this API.
+
+## 2026-12-21 — Private event encoding
+
+The executor debugger now encodes one checksummed frame at a time for rows, document boundaries, structural rejection, filtering and rejection. Record variables are borrowed under a separate opt-in feature. Versioned frame tests cover field roles, precision, ordered containers, document grain, capacity, integrity and failure attribution. Frames alone cannot authorize replay.
+
+## 2026-12-21 — Run-scoped private frame storage
+
+The optional executor debugger now retains ordered terminal frames under the run memory and disk limits. Sealing checks resident and spilled bytes together. A one-pass reader revalidates each frame. This store has no session lifetime and provides no input completeness claim.
+
+## 2026-12-21 — Direct virtual input coverage
+
+A private versioned ingress manifest now binds one virtual snapshot to its pre-dispatch selection and ordered frame digest. The executor requires explicit EOF evidence, including for empty snapshots. A failed charge leaves no usable prefix.
+
+## 2026-12-21 — Private session handoff
+
+Verified virtual input can outlive the run under a time-limited host reservation. Each session holds one anonymous file and checks owner scope and data integrity before visiting it. Expiry and revocation require host sweeping when idle. No network API or durable restart format was added.
+
+## 2026-12-21 — Sequential compiled runs
+
+Regression coverage now reuses the same plan through a cancelled read and a subsequent successful run with different IDs, records and progress counters. The route fixture alternates tight and ample ledger capacity while checking identical output, per-run spill totals and cleanup.
+
+## 2026-12-21 — Static debugger inputs
+
+The private ingress format advances to version 2. It captures the effective static inputs referenced by eligible typed programs and excludes unrelated declarations. Existing display and event frame versions are unchanged.
+
+## 2026-12-21 — Private terminal observations
+
+The optional executor debugger now stores direct virtual inputs alongside supplied outcomes, with one ordered inventory covering every compiled output port. A separate session handoff checks the manifest and the complete frame stream. This does not establish baseline replay.
+
+## 2026-12-21 — Private capture comparison
+
+The optional executor debugger verifies a virtual snapshot against retained input frames for both ingress and after-observations. A separate comparison reads both complete observation artifacts under current session access. It rejects ingress-only evidence and includes hidden outcomes. Neither comparison authorizes a run.
+
+## 2026-12-21 — Finite virtual Route dispatch
+
+The gated executor can dispatch a direct Route over a virtual snapshot through the same private row dispatcher as production. The cut carries the original error strategy and a source layout for unframed records. Evaluation failures follow fail-fast or record rejection policy. Authored source, sink and DLQ activation are absent.
+
+## 2026-12-21 — Direct virtual Transform execution
+
+The optional debugger executes a directly sourced row-local Transform with the ordinary compiled evaluator. Captured emissions, filter drops and rejections retain the input ordinal. A schema mismatch or partial fan-out invalidates the entire capture.
+
+## 2026-12-21 — Inspecting retained execution results
+
+The optional executor debugger now retains a typed execution handle for authorized, bounded inspection of one visible output. Its display format masks fields by default and omits hidden outcomes, engine metadata, private diagnostic text and nested values. The host still authenticates each request and issues grants.
+
+The optional debugger can verify an original direct Route or Transform by repeating production dispatch on the same authorized virtual input and comparing the full private evidence. This requires an independent temporary quota and gives no permission to execute edits.
+
+Debugger observation format 2 records intermediate schemas, port inventories and parent links for eligible top-level paths of Routes and row-local Transforms. The public recorder remains direct-only. Display format 1 suppresses source ordinals on multi-stage paths.
+
+Debugger observation format 3 adds a before-stage input terminal to the private execution path. Top-level input capture supports a direct virtual source and eligible Transform or Route ancestors. Inspection and baseline verification enforce the original phase.
+
+The optional debugger dispatches before and after selections inside nested calls reached through bound input ports. The planner supplies the intervening layouts and the executor checks each arriving record. Inspection omits source ordinals within calls.
+
+The optional executor debugger now requires hosts to report EOF, failed reads or incomplete input with each virtual snapshot. The terminal status is checked on a charged read. Incomplete snapshots cannot verify retained executions.
+
+The gated debugger now reports private frame, storage, spill and peak page counts after verified handoff. Equivalent captures compare across memory budgets. The report is excluded from display pages and semantic digests.
+
+The gated executor can reproduce a verified retained selection using only the original compiled cut, current authorization and the private transcript. It restores one source row at a time through the shared dispatch path and compares all outcomes before returning a storage report.
+
+Debugger compatibility tests now pin the three manifest checksum domains and verify the type boundary between display samples and retained executions. A virtual Route fixture checks that success and budget failure leave configured files unchanged.
+
+The optional debugger supports replaying a changed direct Transform or Route after exact original verification. The edited capture inherits the original scope, expiry and revocation. Multi-stage edits still require an intermediate ingress binding.
+
+Edited replay can now follow retained intermediate Transform and Route outputs. Complete baseline verification still runs first. The second pass dispatches only the edited target, remapping intermediate ports and parent links when the output shape changes.
+
+Added a version-negotiated synchronous Rust preview API behind the debugger feature. It exposes canonical compilation, authored discovery, capture, bounded inspection, baseline checks, edited replay and cleanup with typed failures. The production register documents its compatibility scope.
+
+The public preview qualification suite now compares repeated Transform and Route edits with fresh captures and verifies typed refusals, original evidence preservation and spill cleanup. A compile-fail example checks that a display page cannot be used as a private capsule.
+
+Deterministic preview now admits scalar text conversion and fixed-width left padding with an optional single ASCII fill. The planner still checks receiver locality, argument literals, allocation bounds and module bindings.
+
+Variable lineage retains named Route impacts within composition outputs and stops unproven propagation to consumers. The query remains plan-local. OpenLineage serialization, row execution and telemetry are unchanged.
+
+The plan-local variable query now traces upstream control dependencies through compiled Route conditions inside compositions. OpenLineage wire output and execution remain unchanged.
+
+Added variable control dependencies for Cull partition and output order keys and recovered removal predicate controls inside compositions. The control set leaves field value dependencies separate.
+
+Variable lineage now separates aggregate grouping and filter decisions from field values through composition outputs. The compiler retains the typed program alongside extracted accumulator slots. OpenLineage serialization is unchanged.

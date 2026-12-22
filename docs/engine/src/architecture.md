@@ -38,6 +38,74 @@ The support crates are siblings, not part of the default runtime path. Some
 edge crates depend on more than one lower layer; the repository's AI crate map
 records the detailed dependency edges and their evidence.
 
+## Pipeline variable lineage for editors
+
+`clinker_lineage::variable_lineage(&plan)` reads one effective compiled plan.
+Recompute after changing the draft, channel or composition bindings. Keep a
+draft revision alongside the result because in-memory pipeline hashes can be
+zero. The query uses memory proportional to the plan and its dependency
+relationships and never reads input rows.
+
+The declaration map retains names and types, including unused keys. The
+ordered read list identifies each `$vars.key` by qualified node, configuration
+slot and half-open UTF-8 byte range in decoded CXL. Top-level slots are parsed
+before any decomposition or lowering can alter the offsets. Locate the slot
+in the matching document before mapping those offsets to YAML. Defaults,
+overrides and expression text stay out of the result.
+
+To identify the source of an override, check the diagnostics from
+`OverlayResolution::apply_config_and_vars` for the same plan. If the overlay
+succeeded, call `ChannelOverlayResult::static_origin("threshold")` for
+`$vars.threshold`. The result gives the winning group name or channel ID
+and distinguishes a group, channel manifest or per-target overlay. An
+accepted override wins even when its value equals the preceding value.
+A missing entry means no overlay supplied that key. Check its declaration
+before attributing a pipeline default. Keep the runtime value maps private.
+
+An impact links a node, optional composition port and optional field to read
+indices in the same snapshot. A missing field denotes a step-level use, such
+as a Combine predicate. A selection condition has a control dependency. The
+operands of an emitted Boolean have value dependencies. A read in a result arm
+is conditional. A local can carry one read into both roles. A later emit to
+the same field replaces its earlier dependencies while retaining both direct
+read sites. Array `filter` and `find` closures select which elements survive.
+Their predicates have control dependencies. A `map` or `flat_map` projection
+supplies values, as does `any` when its Boolean result is emitted. Sink
+impacts follow the output mapping, exclusions and unmapped-column policy
+used by column lineage.
+
+The query follows input fields through composition calls using their bound
+ports and typed body programs. Caller variables enter a composition through
+its inputs. The planner rejects caller `$vars` references inside a body.
+Folded `$config` values and mutable scoped state have separate semantics.
+For multi-output compositions, the query records each declared port
+independently. A bare input can follow the first declared output when
+the ordered schema and terminal maps agree and that terminal is distinct.
+The query checks the original references because lowering can discard a
+port qualifier. A named or mixed reference without a compiled producer
+port remains incomplete. Nested call inputs without their original
+per-port bindings also retain that gap.
+
+`BoundBody.output_port_refs` preserves the original internal selector for
+each bound output. For Cull, the same column values can occur on both
+outputs. The authoring query records local port evidence for each. Only
+the bare stage or its explicit `.main` selector supports a kept-value
+crossing. A direct removed output leaves the consuming step incomplete
+because the composition harvest has no corresponding port selection.
+A transform reading the removed port inside the body has a qualified
+input edge and can supply its own result to the caller.
+
+Treat an empty impact list as inconclusive if `incomplete` contains any
+nodes. Gaps include lost source mappings, imported helpers, decomposed joins,
+some composition slots, aggregate inputs and wired or synthesized document
+sections. Reshape reads each rule against the original input snapshot and
+unions possible writes per column. Guards and grouping keys affect control.
+Bound expressions can retain dependencies without usable source offsets.
+
+Envelope body columns in both the authoring query and OpenLineage column
+mapping follow the unique body input. A matching header name supplies no
+evidence of a body dependency. Ambiguous inputs yield no body attribution.
+
 ## The node taxonomy
 
 Pipelines use a single flat `nodes:` list; each entry's `type:` discriminator selects a variant of one homogeneous DAG:

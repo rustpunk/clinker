@@ -987,3 +987,100 @@ Status: **Inferred from CI for the exact online forms.** Locked/offline variants
   timing tiers.
 - Rustdoc warnings from `cargo doc --workspace --no-deps`: current docs build exits 0 with warnings for broken/private intra-doc links, invalid HTML tags, and bare URLs. Do not treat these warnings as a new failure unless your change introduced them or the command becomes warning-denied.
 - A root `README.md` exists (project overview and pillars). For command evidence, still prefer `CLAUDE.md`, `Cargo.toml`, CI, crate manifests, `docs/user`, `docs/engine`, examples, tests, and benches over README prose.
+
+### Debugger build boundary
+
+With dependencies cached, run the following from the workspace root.
+
+```bash
+cargo test --offline --locked -p clinker-plan --no-default-features --lib
+cargo test --offline --locked -p clinker-plan --features debugger --lib
+cargo test --offline --locked -p clinker-plan --features debugger --test debugger_boundaries
+cargo test --offline --locked -p clinker-plan --features debugger --test debugger_eligibility
+cargo check --offline --locked -p clinker-exec --features debugger
+cargo build --offline --locked -p clinker --no-default-features --features lineage
+cargo tree --offline --locked -p clinker --no-default-features --features lineage -e normal,features
+```
+
+Check that the last tree excludes the debugger feature and network transports. A standalone consumer importing `clinker_plan::plan::debugger::Selector` and `clinker_plan::config::composition::AuthoredNodeAddress` must compile only with the feature enabled. Use separate Cargo invocations so feature unification does not hide a missing gate.
+
+The debugger boundary suite includes preview cuts. Filter with `cargo test --offline --locked -p clinker-plan --features debugger --test debugger_boundaries cuts::` to exercise selection without executing a pipeline.
+
+Check the optional executor and lineage integrations independently.
+
+```sh
+cargo test --offline --locked -p clinker-exec --features debugger --test debugger_admission
+cargo test --offline --locked -p clinker-lineage --features debugger --test debugger_isolation
+```
+
+A standalone executor consumer importing `executor::debugger` and referencing `RunPolicy::admit_debug_cut` must fail with the feature disabled and compile with it enabled. These checks establish API exclusion and logical admission only.
+
+Run `cargo test --offline --locked -p clinker-exec --features debugger --test debugger_admission batches::` for multi-input display coverage, byte and read limits, integrity checks, cancellation and invalid bindings.
+
+Check the private event format and bounded typed-value traversal separately from execution.
+
+```sh
+cargo test --locked --offline -p clinker-exec --features debugger --test debugger_transcript
+cargo test --locked --offline -p clinker-exec --features debugger --lib executor::debugger
+```
+
+A standalone consumer of `clinker_record::Record::debug_record_vars` must fail to compile without the optional record debugger feature. Check the executor transcript module the same way.
+
+Run the optional private store tests with the existing run arbitrator.
+
+```sh
+cargo test --locked --offline -p clinker-exec --features debugger --lib debugger::store
+cargo test --locked --offline -p clinker-exec --features debugger --test debugger_store --test memory_consumer_inventory
+```
+
+Check identical frame order under pressure and ample memory, zero live spill charges after release, walk reclaim during drain, invalidation on damage, cancellation and quota refusal.
+
+Run `cargo test --offline --locked -p clinker-exec --features debugger --test debugger_store ingress::` to check direct pre-dispatch traversal, the final EOF probe, metadata accounting, version and revision binding and refusal of unsupported inputs. The standalone executor API probe also checks that `RunPolicy::capture_virtual_input` is absent with default features.
+
+Run `cargo test --offline --locked -p clinker-exec --features debugger --test debugger_store sessions::` for private handoff, repeated reads, denied scopes, quota and cancellation. Run `cargo test --offline --locked -p clinker-exec --features debugger --lib debugger::session` for damaged files, idle expiry, revocation and callback unwinding.
+
+Use `cargo test --offline --locked -p clinker-exec --features test-utils --test direct_compiled_plan --test ledger_capacity_override` to check sequential reuse of the supplied plan across an interrupted source read and alternating memory budgets. The direct plan suite also runs without test features. The capacity fixture needs the test-only ledger override.
+
+Run `cargo test --offline --locked -p clinker-plan --features debugger --test debugger_boundaries private_bindings` for the upstream closure and unselected route branches. Run `cargo test --offline --locked -p clinker-exec --features debugger --test debugger_store sealed_manifest` for override precedence, omitted keys, null defaults, float bits, revision rejection and seal invalidation.
+
+Run `cargo test --locked --offline -p clinker-exec --features debugger --test debugger_outcomes` for private observation storage. Fixtures supply recorded results and exercise causal links, unselected branches, empty schemas and counts, invalid routing, terminal limits, spill and private session readback. The empty expansion test also runs the compiled pipeline with in-memory I/O to compare drop rules with executor counters.
+
+Run `cargo test --offline --locked -p clinker-exec --features debugger --lib --test debugger_store --test debugger_outcomes` for private capture comparison. Exercise unchanged revisions with changed rows, hidden routing differences, spilled observations, cancellation, revoked access and damaged storage.
+
+Run `cargo test --locked --offline -p clinker-exec --features debugger --test debugger_dispatch` to compare direct Route and Transform capture with ordinary compiled execution using in-memory CSV readers and writers. Check cancellation, event ceilings, mismatched field roles, forced spill and fail-fast cleanup. Also run `cargo test --locked --offline -p clinker-exec --features test-utils --lib route` and `cargo test --locked --offline -p clinker-exec --test branching` for the ordinary dispatcher.
+
+For Transform dispatch, compare derived values, static inputs, filtered ordinals, fan-out order and expansion failures against the in-memory CSV run. Exercise a limit reached on the final spilled sibling and an empty expansion that leaves a compiled column absent. Run `cargo test --locked --offline -p clinker-exec --features test-utils --lib transform` for the production paths.
+
+Run `cargo test --locked --offline -p clinker-exec --features debugger --test debugger_dispatch inspection::` for display inspection. The tests cover production Route and Transform captures, hidden matches, withheld diagnostics, changed grants, stale identities, spill, limits, precision, containers and revocation.
+
+Run `cargo test --locked --offline -p clinker-exec --features debugger --test debugger_dispatch inspection::baseline` for original execution verification, including recompiled routes, empty snapshots, spilled expansions, policy changes, authorization, cancellation and quota cleanup.
+
+The same baseline tests compare a Transform → inclusive Route → Transform path with an ordinary in-memory run, check exact parents across spill, deny incomplete captures and exercise continuing and fail-fast intermediate errors.
+
+Run `cargo test --locked --offline -p clinker-exec --features debugger --test debugger_dispatch inspection::baseline::before` for before-stage capture. Verify that the target cannot fail the capture, upstream failures still abort it, and a before-stage handle cannot substitute for an after-stage one.
+
+Run `cargo test --locked --offline -p clinker-exec --features debugger --test debugger_dispatch before::composition` for repeated nested calls. The tests compare captured rows with ordinary in-memory execution, reject sibling handle reuse with identical rows and verify refusal of an unsupported upstream composition output.
+
+Run `cargo test --locked --offline -p clinker-exec --features debugger --test debugger_admission --test debugger_dispatch --test debugger_store` for terminal read failures. Cases include empty inputs, multi-arm display cleanup, retry checksums, exact budget boundaries, failed reads after spill and baseline refusal.
+
+Run `cargo test -p clinker-exec --locked --offline --features debugger --test debugger_dispatch equivalent_multi_stage_outcomes` to compare resident and spilled baselines in both directions. The debugger library tests also cover late spill during handoff and damaged session files.
+
+Run `cargo test --offline --locked -p clinker-exec --features debugger --test debugger_dispatch inspection::baseline` for private reconstruction, including empty inputs, logical limits, exact nested values, spill, cancellation, before-stage capture and repeated composition calls. The library test `reconstruction_requires_exact_layout_and_synthetic_context` checks invalid field names, metadata and document context.
+
+The debugger admission, store and dispatch integration tests pin the display, ingress and observation seals. Each fixture checks the actual seal independently before fixing the package version for the golden comparison. Investigate a changed digest against the format and plan identity before updating fixtures. Run `cargo test --locked --offline -p clinker-exec --features debugger --doc debugger::sample` for the display type boundary and `cargo test --locked --offline -p clinker-lineage --features debugger --test debugger_isolation` for lineage invariance.
+
+Run `cargo test --offline --locked -p clinker-exec --features debugger --test debugger_dispatch inspection::baseline::edit` for edited Transform and Route evidence, baseline precedence, fresh output order, grant boundaries, cancellation and quota refusal.
+
+The edited replay cases also compare full multi-stage evidence with fresh runs after expansion and Route port changes. They exercise zero target inputs, preserved intermediate drops and rejections, changed ancestor refusal and a late event limit after spill.
+
+Run `cargo test --locked --offline -p clinker-exec --features debugger --test preview` and `cargo test --locked --offline -p clinker-exec --features debugger --doc` for the public integration contract and runnable example. Rustdoc needs an executable temporary directory.
+
+### Preview qualification
+
+Run `cargo test --locked --offline -p clinker-exec --features debugger --test preview` from the workspace. The external consumer in `tests/preview/qualification.rs` imports the public preview API through its parent. It captures the same ordered virtual input before and after the target, verifies each original, runs an independently compiled edit twice and compares all displayed terminals to fresh dispatch. It also checks unchanged original evidence, empty branches, variable and schema drift, unsupported effects, source completion and late failures. Display equality alone cannot establish reproducibility. Each comparison uses the executor's private verification as well.
+
+Run `cargo test --locked --offline -p clinker-exec --features debugger --lib executor::debugger` for corruption, accounting and cleanup including disk quota failure after one page was written. Keep the debugger integration targets and lineage isolation test in the broader gate. The external API deliberately offers no event injection, progress observer, production output or telemetry transport.
+
+Some resident order-barrier fixtures use a one GiB run budget and consult process RSS. If they unexpectedly spill during a parallel suite, preserve the failure and check `cargo test --locked --offline -p clinker-exec --lib source::order_barrier` followed by `RUST_TEST_THREADS=4 cargo test --workspace --locked --offline`. Keep the original assertions and budget.
+
+Run `cargo test --locked --offline -p clinker-plan -p clinker-exec --features debugger --test debugger_eligibility --test preview formatted_` for scalar conversion and fixed padding. Keep default workspace tests and reduced-feature CLI builds sequential when using one target directory. The observability tests invoke the built CLI and require its default OTLP capability.

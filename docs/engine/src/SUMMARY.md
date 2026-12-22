@@ -10,6 +10,7 @@
 # Execution Model
 
 - [Streaming vs. Blocking Stages](execution-model.md)
+- [Preview breakpoints and replay](preview-replay.md)
 - [Memory Arbitration & Scheduling](memory-arbitration.md)
 
 # Correlation Keys & Retraction
