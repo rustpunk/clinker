@@ -311,6 +311,15 @@ impl Record {
         Ok(())
     }
 
+    /// Borrow the effective scoped variables in insertion order without
+    /// cloning nested values into an intermediate capture buffer.
+    #[cfg(feature = "debugger")]
+    pub fn debug_record_vars(&self) -> impl Iterator<Item = (&str, &Value)> {
+        self.record_vars
+            .iter()
+            .flat_map(|vars| vars.iter().map(|(key, value)| (key.as_ref(), value)))
+    }
+
     /// Collect all `$record.<key>` entries as owned pairs (for binary
     /// spill encoding via [`RecordPayload::record_vars`]).
     pub fn record_var_pairs(&self) -> Vec<(Box<str>, Value)> {

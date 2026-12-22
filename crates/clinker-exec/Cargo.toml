@@ -63,6 +63,7 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [features]
+debugger = ["clinker-plan/debugger", "clinker-record/debugger"]
 # `nix/signal` serves one Linux test-support helper. Enabling it here rather
 # than unconditionally keeps a test capability out of the shipped runtime.
 test-utils = ["nix/signal"]

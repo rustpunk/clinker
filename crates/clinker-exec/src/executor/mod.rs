@@ -1,4 +1,6 @@
 pub mod capabilities;
+#[cfg(feature = "debugger")]
+pub mod debugger;
 pub mod preparation;
 pub mod stage_metrics;
 

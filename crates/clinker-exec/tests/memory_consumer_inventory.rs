@@ -87,6 +87,11 @@ const MANIFEST: &[ManifestEntry] = &[
         table_row: "`node_buffers` slot (inter-stage buffer)",
     },
     ManifestEntry {
+        name: "CaptureConsumer",
+        class: SpillClass::Spillable,
+        table_row: "private debugger transcript",
+    },
+    ManifestEntry {
         name: "ParkedEdgeConsumer",
         class: SpillClass::Spillable,
         table_row: "rows parked for a deferred (relaxed-key) consumer",
