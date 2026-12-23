@@ -169,7 +169,7 @@ pub(super) fn derive(
                 "bound-record-v1",
                 path,
                 ancestors,
-                request.observed.output_order
+                request.observed.port_order
             ])),
             local,
         )
@@ -177,7 +177,7 @@ pub(super) fn derive(
         let guard = nested.then(|| {
             json!([
                 request.observed.fingerprint.digest_hex(),
-                request.observed.output_order
+                request.observed.port_order
             ])
         });
         let local = plan

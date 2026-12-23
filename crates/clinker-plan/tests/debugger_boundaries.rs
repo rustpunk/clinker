@@ -84,12 +84,16 @@ fn compile(yaml: &str) -> CompiledPlan {
 }
 
 fn compile_with_inner(yaml: &str, inner: &str) -> CompiledPlan {
+    compile_with_bodies(yaml, OUTER, inner)
+}
+
+fn compile_with_bodies(yaml: &str, outer: &str, inner: &str) -> CompiledPlan {
     let workspace = tempfile::tempdir().unwrap();
     let root = workspace.path();
     let compositions = root.join("compositions");
     std::fs::create_dir(&compositions).unwrap();
     std::fs::create_dir(root.join("pipelines")).unwrap();
-    std::fs::write(compositions.join("outer.comp.yaml"), OUTER).unwrap();
+    std::fs::write(compositions.join("outer.comp.yaml"), outer).unwrap();
     std::fs::write(compositions.join("inner.comp.yaml"), inner).unwrap();
     parse_config(yaml)
         .unwrap()
@@ -576,6 +580,187 @@ mod cuts {
     }
 
     #[test]
+    fn nested_join_aliases_follow_the_exact_calls_and_require_both_sources() {
+        let pipeline = r#"
+pipeline: {name: pairs}
+nodes:
+  - type: source
+    name: orders
+    config: {name: orders, type: csv, path: orders.csv, schema: [{name: amount, type: int}]}
+  - type: source
+    name: returns
+    config: {name: returns, type: csv, path: returns.csv, schema: [{name: amount, type: int}]}
+  - type: composition
+    name: first
+    input: orders
+    use: ../compositions/outer.comp.yaml
+    inputs: {a: orders, b: returns}
+  - type: composition
+    name: second
+    input: returns
+    use: ../compositions/outer.comp.yaml
+    inputs: {b: orders, a: returns}
+  - type: sink
+    name: out1
+    input: first
+    config: {name: out1, type: csv, path: first.csv}
+  - type: sink
+    name: out2
+    input: second
+    config: {name: out2, type: csv, path: second.csv}
+"#;
+        let outer = r#"
+_compose:
+  name: outer
+  inputs:
+    a: {schema: [{name: amount, type: int}]}
+    b: {schema: [{name: amount, type: int}]}
+  outputs: {out: nested}
+  config_schema: {}
+nodes:
+  - type: composition
+    name: nested
+    input: a
+    use: ./inner.comp.yaml
+    inputs: {x: b, y: a}
+"#;
+        let inner = r#"
+_compose:
+  name: inner
+  inputs:
+    x: {schema: [{name: amount, type: int}]}
+    y: {schema: [{name: amount, type: int}]}
+  outputs: {out: shape}
+  config_schema: {}
+nodes:
+  - type: combine
+    name: shape
+    input: {facts: y, lookup: x}
+    config:
+      where: "facts.amount == lookup.amount"
+      propagate_ck: driver
+      match: first
+      on_miss: null_fields
+      cxl: emit total = facts.amount
+"#;
+        let plan = compile_with_bodies(pipeline, outer, inner);
+        for call in ["first", "second"] {
+            let setup = plan.debug_batch_setup(&shape(call).address).unwrap();
+            assert!(!setup.requires_partition());
+            let mut sources = setup.sources().map(|a| a.node_name()).collect::<Vec<_>>();
+            sources.sort_unstable();
+            assert_eq!(sources, ["orders", "returns"]);
+        }
+        let volatile = compile_with_bodies(
+            pipeline,
+            outer,
+            &inner.replace("emit total = facts.amount", "emit total = now"),
+        );
+        let target = shape("first").address;
+        assert!(matches!(
+            volatile.debug_batch_setup(&target),
+            Err(CutError::Unsupported(site, ReplayRequirement::RunContext)) if site == target
+        ));
+        let vars = Default::default();
+        let observed = plan.debug_observation_identity(&vars).unwrap();
+        let mut policy = inputs();
+        policy.virtual_inputs.push(address("returns"));
+        for (call, expected) in [
+            ("first", ["orders", "returns"]),
+            ("second", ["returns", "orders"]),
+        ] {
+            for (selected, alias) in ["facts", "lookup"].into_iter().enumerate() {
+                let mut target = shape(call);
+                target.port = Some(Port::Input(alias.into()));
+                let mut req = request(&observed, &vars, &policy, target, Phase::Before);
+                req.limits.sources = 2.try_into().unwrap();
+                let cut = plan.preview_cut(req).unwrap();
+                assert_eq!(names(&cut), expected);
+                assert_eq!(cut.terminals().len(), 2);
+                for (idx, point) in cut.terminals().iter().enumerate() {
+                    assert_eq!(point.producer.address, address(expected[idx]));
+                    assert_eq!(point.input_layouts.len(), 2);
+                    assert_eq!(point.visible, idx == selected);
+                }
+            }
+        }
+        let reordered = compile_with_bodies(
+            pipeline,
+            outer,
+            &inner.replace("facts: y, lookup: x", "lookup: x, facts: y"),
+        );
+        assert!(matches!(
+            reordered.recheck_debug_boundary(&shape("first"), &observed, &vars),
+            Err(ResolveError::StalePlan)
+        ));
+        let mut target = shape("first");
+        target.port = Some(Port::Input("facts".into()));
+        let denied = inputs();
+        let mut req = request(&observed, &vars, &denied, target, Phase::Before);
+        req.limits.sources = 2.try_into().unwrap();
+        assert!(matches!(plan.preview_cut(req), Err(CutError::Denied(_))));
+    }
+
+    #[test]
+    fn join_aliases_distinguish_repeated_sources_and_route_ports() {
+        let root = PIPELINE.split_once("  - type: composition").unwrap().0;
+        let route = PIPELINE
+            .split_once("  - type: route")
+            .unwrap()
+            .1
+            .split_once("  - type: sink")
+            .unwrap()
+            .0
+            .replace("input: second", "input: orders");
+        let routed = format!("{root}  - type: route{route}");
+        for (prefix, arms, expected) in [
+            (root, "one: orders, two: orders", [None, None]),
+            (
+                routed.as_str(),
+                "one: split.small, two: split.big",
+                [Some("small"), Some("big")],
+            ),
+        ] {
+            let plan = compile(&format!(
+                r#"{prefix}  - type: combine
+    name: joined
+    input: {{{arms}}}
+    config:
+      where: "one.amount == two.amount"
+      propagate_ck: driver
+      match: first
+      on_miss: null_fields
+      cxl: emit total = one.amount
+  - type: sink
+    name: output
+    input: joined
+    config: {{name: output, type: csv, path: result.csv}}
+"#
+            ));
+            let vars = Default::default();
+            let observed = plan.debug_observation_identity(&vars).unwrap();
+            let policy = inputs();
+            let mut target = select("joined");
+            target.port = Some(Port::Input("two".into()));
+            let cut = plan
+                .preview_cut(request(&observed, &vars, &policy, target, Phase::Before))
+                .unwrap();
+            let [first, second] = cut.terminals() else {
+                panic!("expected two join arms")
+            };
+            assert!(!first.visible && second.visible);
+            assert_eq!(first.producer.address, second.producer.address);
+            assert_eq!(
+                [
+                    first.producer.port.as_deref(),
+                    second.producer.port.as_deref()
+                ],
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn every_merge_arm_counts_against_the_same_budget() {
         let mut yaml = PIPELINE.to_owned();
         let begin = yaml.find("  - type: composition").unwrap();
@@ -726,6 +911,20 @@ mod cuts {
             let cut = fresh.preview_cut(req).unwrap();
             assert_ne!(cut.identity().plan, original.identity().plan);
             assert_eq!(cut.compare_record_plan(&original), expected);
+            assert_eq!(
+                cut.comparison_fragment(&original).is_ok(),
+                expected != Recapture
+            );
+            let mut limited = request(&identity, &vars, &policy, select("split"), Phase::After);
+            limited.capture = Capture::Record;
+            limited.limits.rows = limited.limits.rows.checked_add(1).unwrap();
+            assert!(
+                fresh
+                    .preview_cut(limited)
+                    .unwrap()
+                    .comparison_fragment(&original)
+                    .is_err()
+            );
         }
         let mut variables = vars.clone();
         variables

@@ -1,6 +1,8 @@
 //! Finite selection over a borrowed compiled DAG. No execution or I/O.
 //! Captures and virtual inputs have their own types outside authored YAML.
 
+mod batch;
+pub use batch::{BatchEdge, BatchSetup, BatchStep, InputCrossing};
 mod bindings;
 mod identity;
 pub use identity::{Compatibility, CutIdentity};
@@ -314,16 +316,37 @@ fn data_inputs<'a>(
         .rev()
 }
 
-// Cross a synthetic body input through its exact enclosing call binding.
-// Recursion is bounded by the planner's composition depth limit.
 fn upstream<'a>(
     plan: &'a CompiledPlan,
     calls: &[String],
     scope: &Scope<'a>,
     idx: NodeIndex,
-    port: Option<&str>,
+    port: Option<&'a str>,
     input_layouts: &mut Vec<&'a SharedStorage<Schema>>,
 ) -> Result<Producer, CutError> {
+    let (node, port) = resolve_input(plan, calls, scope, idx, port, &mut |crossing| {
+        input_layouts.push(crossing.layout)
+    })?;
+    let depth = calls
+        .len()
+        .checked_sub(input_layouts.len())
+        .ok_or(CutError::Incomplete)?;
+    Ok(Producer {
+        address: AuthoredNodeAddress::new(&calls[..depth], node.name()),
+        port: port.map(str::to_owned),
+    })
+}
+
+// Cross a synthetic body input through its exact enclosing call binding.
+// Recursion is bounded by the planner's composition depth limit.
+fn resolve_input<'a>(
+    plan: &'a CompiledPlan,
+    calls: &[String],
+    scope: &Scope<'a>,
+    idx: NodeIndex,
+    port: Option<&'a str>,
+    cross: &mut impl FnMut(InputCrossing<'a>),
+) -> Result<(&'a PlanNode, Option<&'a str>), CutError> {
     let node = &scope.graph[idx];
     if let Some(body) = scope.body
         && body.port_name_to_node_idx.get(node.name()) == Some(&idx)
@@ -336,21 +359,22 @@ fn upstream<'a>(
         if candidates.next().is_some() {
             return Err(CutError::Incomplete);
         }
-        let producer = upstream(
+        let producer = resolve_input(
             plan,
             parent,
             &outer,
             source,
             edge.producer_port.as_deref(),
-            input_layouts,
+            cross,
         )?;
-        input_layouts.push(node.stored_output_schema().ok_or(CutError::Incomplete)?);
+        cross(InputCrossing {
+            port: node.name(),
+            layout: node.stored_output_schema().ok_or(CutError::Incomplete)?,
+            row: scope.output(idx, None).ok_or(CutError::Incomplete)?,
+        });
         return Ok(producer);
     }
-    Ok(Producer {
-        address: AuthoredNodeAddress::new(calls, node.name()),
-        port: port.map(str::to_owned),
-    })
+    Ok((node, port))
 }
 
 struct Builder<'a> {
@@ -497,12 +521,33 @@ impl<'a> Cut<'a> {
     /// Bind a new canonical compilation to the original observation. The
     /// executor must still authenticate the original capsule and reproduce it.
     pub fn replay_fragment(self, original: &Cut<'_>) -> Result<ReplayFragment<'a>, ReplayRefusal> {
+        self.bind_fragment(original, false)
+    }
+
+    /// Compare a fresh target, including an unchanged pause point when only
+    /// downstream stages were edited. The executor must still authenticate
+    /// the snapshot and reproduce the original target before dispatch.
+    pub fn comparison_fragment(
+        self,
+        original: &Cut<'_>,
+    ) -> Result<ReplayFragment<'a>, ReplayRefusal> {
+        self.bind_fragment(original, true)
+    }
+
+    fn bind_fragment(
+        self,
+        original: &Cut<'_>,
+        allow_unchanged: bool,
+    ) -> Result<ReplayFragment<'a>, ReplayRefusal> {
         if self.request.phase != Phase::After || original.request.phase != Phase::After {
             return Err(ReplayRefusal::Unsupported);
         }
-        if self.compare_record_plan(original) != Compatibility::EditedTarget
-            || self.request.limits != original.request.limits
-        {
+        let compatible = match self.compare_record_plan(original) {
+            Compatibility::EditedTarget => true,
+            Compatibility::Unchanged => allow_unchanged,
+            Compatibility::Recapture => false,
+        };
+        if !compatible || self.request.limits != original.request.limits {
             return Err(ReplayRefusal::Incompatible);
         }
         // Keep the upstream port order stable even when the edited target

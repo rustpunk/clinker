@@ -55,7 +55,7 @@ pub enum ResolveError {
 /// A port's schema belongs to the selected compilation.
 #[derive(Debug)]
 pub struct BoundaryPort<'a> {
-    /// Unnamed data edges carry no port selector.
+    /// Named port or verified Combine input alias. Positional inputs have no selector.
     pub name: Option<&'a str>,
     /// Absent when a compiled row cannot be established.
     pub row: Option<&'a Row>,
@@ -186,10 +186,12 @@ impl<'a> Scope<'a> {
 
     fn describe(&self, idx: NodeIndex, calls: &[String]) -> Boundary<'a> {
         let node = &self.graph[idx];
-        let mut inputs = self
-            .graph
-            .edges_directed(idx, petgraph::Incoming)
-            .filter(|edge| matches!(edge.weight().dependency_type, DependencyType::Data))
+        let incoming = || {
+            self.graph
+                .edges_directed(idx, petgraph::Incoming)
+                .filter(|edge| matches!(edge.weight().dependency_type, DependencyType::Data))
+        };
+        let mut inputs = incoming()
             .map(|edge| BoundaryPort {
                 name: edge.weight().port.as_deref(),
                 row: self.output(edge.source(), edge.weight().producer_port.as_deref()),
@@ -197,6 +199,24 @@ impl<'a> Scope<'a> {
             .collect::<Vec<_>>();
         // petgraph visits incoming edges in reverse insertion order.
         inputs.reverse();
+        // Combine edges are positional. Expose their aliases only when every
+        // compiled arm still matches its producer and output in graph order.
+        // A producer may be used twice under different aliases.
+        if let PlanNode::Combine {
+            combine_inputs: Some(arms),
+            decomposed_from: None,
+            ..
+        } = node
+            && arms.len() == inputs.len()
+            && incoming().zip(arms.values().rev()).all(|(edge, arm)| {
+                self.graph[edge.source()].name() == arm.upstream_name.as_ref()
+                    && edge.weight().producer_port == arm.producer_port
+            })
+        {
+            for (input, alias) in inputs.iter_mut().zip(arms.keys()) {
+                input.name = Some(alias);
+            }
+        }
         let outputs = match node {
             PlanNode::Sink { .. } => Vec::new(),
             PlanNode::Composition { body, .. } => self
@@ -253,12 +273,12 @@ impl<'a> Scope<'a> {
 }
 
 /// Plan-local observation guard. The semantic fingerprint canonicalizes
-/// object keys. Retain compiled output order separately because first-match
-/// routing and the implicit first composition output depend on that order.
+/// object keys. First-match routing, implicit composition outputs and
+/// implicit Combine drivers can all depend on declaration order.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ObservationIdentity {
     fingerprint: SemanticFingerprint,
-    output_order: Vec<(AuthoredNodeAddress, Vec<String>)>,
+    port_order: Vec<(AuthoredNodeAddress, Vec<String>)>,
 }
 
 impl CompiledPlan {
@@ -302,22 +322,28 @@ impl CompiledPlan {
         let fingerprint = self
             .semantic_fingerprint_with_runtime_variables(variables)
             .map_err(|_| ResolveError::IdentityUnavailable)?;
-        let output_order = self
+        let port_order = self
             .debug_boundaries()
             .into_iter()
-            .filter(|boundary| boundary.outputs.len() > 1)
-            .map(|boundary| {
-                let names = boundary
-                    .outputs
+            .filter_map(|boundary| {
+                let ordered = if boundary.kind == "combine" {
+                    &boundary.inputs
+                } else {
+                    &boundary.outputs
+                };
+                if ordered.len() < 2 {
+                    return None;
+                }
+                let names = ordered
                     .iter()
                     .filter_map(|port| port.name.map(str::to_owned))
                     .collect();
-                (boundary.address, names)
+                Some((boundary.address, names))
             })
             .collect();
         Ok(ObservationIdentity {
             fingerprint,
-            output_order,
+            port_order,
         })
     }
 
