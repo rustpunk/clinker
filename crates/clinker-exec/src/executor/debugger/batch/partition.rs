@@ -5,6 +5,7 @@ use super::{
     Batch, BatchPages, Error, EvalContext, PlanNode, Record, Requester, Rows, SourceRowId,
 };
 use crate::executor::{cull_dispatch::preview as cull, reshape_dispatch::preview};
+use clinker_plan::runtime_error::MemorySurface;
 use clinker_record::{GroupByKey, Value};
 use indexmap::IndexMap;
 
@@ -50,16 +51,37 @@ pub(super) fn dispatch(
     base: &EvalContext<'_>,
     mut emit: impl FnMut(Record, SourceRowId, Option<u64>, bool) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let (fields, mut op) = match node {
+    let (fields, surface, mut op) = match node {
         PlanNode::Reshape { config, .. } => (
             &config.partition_by,
+            MemorySurface::ReshapeGroups,
             Operation::Reshape(preview::Evaluator::bind(node, batch.budget)?),
         ),
         PlanNode::Cull { config, .. } => (
             &config.partition_by,
+            MemorySurface::CullGroups,
             Operation::Cull(cull::Evaluator::bind(node, batch.budget)?),
         ),
         _ => return Err(Error::Unsupported),
+    };
+    // Admission accounts for every reservation. The shared process also
+    // holds caller-owned snapshots and allocator pages outside the ledger.
+    // Sample at phase boundaries and while long collections are growing.
+    let check = || {
+        batch
+            .budget
+            .check_hard_limit(node.name(), surface.clone(), Requester::governed(), 0)
+            .map_err(|_| Error::Budget)
+    };
+    check()?;
+    const SAMPLE_EVERY: usize = 64;
+    let mut ticks = 0usize;
+    let mut sample = || {
+        ticks = ticks.wrapping_add(1);
+        if ticks.is_multiple_of(SAMPLE_EVERY) {
+            check()?;
+        }
+        Ok::<_, Error>(())
     };
     let mut held = batch
         .budget
@@ -138,13 +160,14 @@ pub(super) fn dispatch(
                 .checked_add(record.estimated_heap_size())
                 .ok_or(Error::Budget)?;
             group.rows.pages.append(frame)?;
-            Ok(())
+            sample()
         },
     )?;
     for group in groups.values() {
         (batch.poll)()?;
         group.rows.pages.seal()?;
     }
+    check()?;
     for (key, group) in groups {
         (batch.poll)()?;
         let count = group.rows.pages.len()?;
@@ -162,7 +185,7 @@ pub(super) fn dispatch(
             .map_err(|_| Error::Budget)?;
         group.rows.visit(batch, |record, id, sequence| {
             ordered.push((record, (id, Some(sequence))));
-            Ok(())
+            sample()
         })?;
         drop(group);
         (batch.poll)()?;
@@ -173,12 +196,19 @@ pub(super) fn dispatch(
                 (ordered, removed)
             }
         };
+        // Catch large materialized groups before handing any rows to the
+        // next operator. Small groups share the periodic sample above.
+        if count >= SAMPLE_EVERY {
+            check()?;
+        }
         for (record, (id, parent)) in output {
             (batch.poll)()?;
             emit(record, id, parent, removed)?;
+            sample()?;
         }
     }
-    (batch.poll)()
+    (batch.poll)()?;
+    check()
 }
 
 #[cfg(test)]
@@ -222,5 +252,58 @@ mod tests {
         let charge = restore_bytes(&row, size).unwrap();
         let restored = transcript::restore_input(row, &schema, 128).unwrap();
         assert!(charge >= restored.estimated_heap_size());
+    }
+
+    #[cfg(feature = "bench-alloc")]
+    #[test]
+    #[ignore = "requires an isolated process with bench-alloc and debugger"]
+    fn measured_restoration_fits_the_frame_reservation() {
+        use crate::executor::debugger::batch::TEST_HEAP;
+        use clinker_bench_support::alloc::Region;
+        use clinker_record::owned_storage::OwnedValues;
+
+        let schema = SchemaBuilder::new().with_field("payload").build();
+        for count in [1, 4, 17, 128] {
+            let entries = (0..count).map(|i| (format!("label_{i}"), Value::from("abc")));
+            let nested = Value::Array(OwnedValues::from_vec(vec![
+                Value::map(entries),
+                Value::from("x".repeat(4096)),
+            ]));
+            let mut record = Record::new(schema.clone(), vec![nested]);
+            for i in 0..count.min(64) {
+                record
+                    .set_record_var(&format!("private_{i}"), Value::Integer(i))
+                    .unwrap();
+            }
+            let mut frame = vec![0; 65536];
+            let size = transcript::encode(
+                &mut frame,
+                Position {
+                    sequence: 0,
+                    port: 0,
+                    parent: None,
+                },
+                Event::Row(
+                    Origin {
+                        source: 0,
+                        ordinal: 1,
+                    },
+                    &record,
+                ),
+            )
+            .unwrap();
+            let decoding = Region::new(&TEST_HEAP);
+            let (_, View::Row(_, row)) = transcript::decode(&frame[..size]).unwrap() else {
+                panic!()
+            };
+            let grant = restore_bytes(&row, size).unwrap();
+            let before = decoding.change().bytes_alloc;
+            let restored = transcript::restore_input(row, &schema, 2048).unwrap();
+            let requested = decoding.change().bytes_alloc;
+            eprintln!("entries={count} before={before} requested={requested} grant={grant}");
+            assert_eq!(before, 0);
+            assert!(requested <= grant);
+            assert_eq!(record.get("payload"), restored.get("payload"));
+        }
     }
 }

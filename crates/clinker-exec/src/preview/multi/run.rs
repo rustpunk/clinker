@@ -158,6 +158,94 @@ enum Association<'a> {
     Driver(&'a AuthoredNodeAddress, NonZeroU64),
 }
 
+// Fixed scratch for the visible page only. A private input sequence never
+// leaves the engine, even when projection stops on a partial row.
+struct TriggerIndex {
+    // Original event positions are one-based, so zero means no link.
+    originals: [Option<u64>; 100],
+    links: [u8; 100],
+}
+
+impl TriggerIndex {
+    fn observe(&mut self, event: usize, parent: Option<u64>, fields: transcript::Entries<'_>) {
+        use clinker_plan::config::pipeline_node::RESHAPE_SYNTHETIC_COLUMN;
+        let Some(sequence) = parent else { return };
+        let Some(mut audit) = fields.into_iter().find(|f| {
+            f.name == RESHAPE_SYNTHETIC_COLUMN && matches!(f.role, transcript::Role::ReshapeAudit)
+        }) else {
+            return;
+        };
+        match audit.atoms.next() {
+            Some(transcript::Atom::Bool(false)) => self.originals[event] = Some(sequence),
+            Some(transcript::Atom::Bool(true)) => {
+                // Reshape emits the original group before any child. Both
+                // carry the identity of the same immediate incoming frame.
+                if let Some(i) = self.originals[..event]
+                    .iter()
+                    .position(|id| *id == Some(sequence))
+                {
+                    self.links[event] = (i + 1) as u8;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+enum Index<'a> {
+    Trigger(&'a mut TriggerIndex),
+    Group(&'a mut GroupIndex),
+}
+
+// Both admitted operators emit each incoming event once, with Reshape
+// optionally adding children. Cull partitions that complete set across
+// ports. Sorting unique immediate parents recovers the incoming order for
+// this driver, even after grouping, without exposing private sequence gaps.
+#[derive(Default)]
+struct GroupIndex {
+    events: [(u64, bool); 8],
+    count: usize,
+    incomplete: bool,
+}
+
+impl GroupIndex {
+    fn observe(&mut self, parent: Option<u64>, visible: bool) {
+        if let (Some(slot), Some(parent)) = (self.events.get_mut(self.count), parent) {
+            *slot = (parent, visible);
+            self.count += 1;
+        } else {
+            self.incomplete = true;
+        }
+    }
+
+    fn finish(&self, end: End) -> Option<[u8; 8]> {
+        if end != End::Complete || self.incomplete || self.count == 0 {
+            return None;
+        }
+        let mut links = [0; 8];
+        let mut parents = [0; 8];
+        let events = &self.events[..self.count];
+        for (slot, event) in parents.iter_mut().zip(events) {
+            *slot = event.0;
+        }
+        let parents = &mut parents[..self.count];
+        parents.sort_unstable();
+        for (slot, (id, _)) in links.iter_mut().zip(events.iter().filter(|e| e.1)) {
+            let mut rank = 1;
+            for pair in parents.windows(2) {
+                if pair[0] >= *id {
+                    break;
+                }
+                if pair[0] != pair[1] {
+                    rank += 1;
+                }
+            }
+            *slot = rank;
+        }
+        Some(links)
+    }
+}
+
 impl MultiCapture<'_> {
     /// Drop private output records and return their memory grant.
     pub fn release(&mut self) {
@@ -302,7 +390,7 @@ impl MultiCapture<'_> {
         display: Display<'_>,
         output: &'b mut [u8],
     ) -> Result<Page<'b>, Error> {
-        self.project(access, display, Association::Hidden, false, output)
+        self.project(access, display, Association::Hidden, false, None, output)
     }
 
     /// Also include driving source name and per-source ordinal. Requires
@@ -313,7 +401,7 @@ impl MultiCapture<'_> {
         display: Display<'_>,
         output: &'b mut [u8],
     ) -> Result<Page<'b>, Error> {
-        self.project(access, display, Association::All, false, output)
+        self.project(access, display, Association::All, false, None, output)
     }
 
     /// Show descendants of one authorized driving record. The ordinal is
@@ -333,6 +421,7 @@ impl MultiCapture<'_> {
             display,
             Association::Driver(source, ordinal),
             false,
+            None,
             output,
         )
     }
@@ -353,7 +442,69 @@ impl MultiCapture<'_> {
             Some((source, ordinal)) => Association::Driver(source, ordinal),
             None => Association::All,
         };
-        self.project(access, display, association, true, output)
+        self.project(access, display, association, true, None, output)
+    }
+
+    /// Project up to 100 events with the same authorization requirements as
+    /// `inspect_parents`, plus explicit host permission for trigger links.
+    /// Only a direct Reshape and a grant for its synthetic flag can supply
+    /// links. Entry i is the one-based original event on this page for child
+    /// i (zero-based), or zero when no link is established. Never reuse the
+    /// array for another page, capture or terminal.
+    pub fn inspect_with_triggers<'b>(
+        &self,
+        access: &Access<'_>,
+        driver: Option<(&AuthoredNodeAddress, NonZeroU64)>,
+        display: Display<'_>,
+        output: &'b mut [u8],
+    ) -> Result<(Page<'b>, [u8; 100]), Error> {
+        if display.limit.get() > 100 {
+            output.fill(0);
+            return Err(Error::Budget);
+        }
+        let association = match driver {
+            Some((source, ordinal)) => Association::Driver(source, ordinal),
+            None => Association::All,
+        };
+        let mut index = TriggerIndex {
+            originals: [None; 100],
+            links: [0; 100],
+        };
+        let page = self.project(
+            access,
+            display,
+            association,
+            true,
+            Some(Index::Trigger(&mut index)),
+            output,
+        )?;
+        Ok((page, index.links))
+    }
+
+    /// Inspect a direct Reshape or Cull for one driver with permission to
+    /// link events across all its ports. Requires the grants of inspect_parents
+    /// and the synthetic audit grant for every output. The optional array maps
+    /// displayed events to one-based incoming positions for this driver only.
+    /// Discard all links unless all output pages and the input are complete
+    /// for the same frozen execution. At most eight events across all ports.
+    pub fn inspect_group_history<'b>(
+        &self,
+        access: &Access<'_>,
+        driver: (&AuthoredNodeAddress, NonZeroU64),
+        display: Display<'_>,
+        output: &'b mut [u8],
+    ) -> Result<(Page<'b>, Option<[u8; 8]>), Error> {
+        let mut index = GroupIndex::default();
+        let page = self.project(
+            access,
+            display,
+            Association::Driver(driver.0, driver.1),
+            true,
+            Some(Index::Group(&mut index)),
+            output,
+        )?;
+        let links = index.finish(page.end);
+        Ok((page, links))
     }
 
     fn project<'b>(
@@ -362,6 +513,7 @@ impl MultiCapture<'_> {
         display: Display<'_>,
         association: Association<'_>,
         include_lookup: bool,
+        index: Option<Index<'_>>,
         output: &'b mut [u8],
     ) -> Result<Page<'b>, Error> {
         output.fill(0);
@@ -393,6 +545,27 @@ impl MultiCapture<'_> {
             .plan
             .output_row(name)
             .ok_or(Error::Incomplete)?;
+        let mut index = index.filter(|kind| {
+            use clinker_plan::config::pipeline_node::RESHAPE_SYNTHETIC_COLUMN;
+            let granted = |terminal| {
+                display
+                    .grants
+                    .iter()
+                    .any(|g| g.terminal == terminal && g.field == RESHAPE_SYNTHETIC_COLUMN)
+            };
+            let eligible = match kind {
+                Index::Trigger(_) => {
+                    matches!(target, PlanNode::Reshape { .. }) && granted(display.terminal)
+                }
+                Index::Group(_) => reshape_audit && (0..selection.terminals.len()).all(granted),
+            };
+            eligible
+                && row.field_names().any(|f| {
+                    f.qualifier.is_none()
+                        && f.name.as_ref() == RESHAPE_SYNTHETIC_COLUMN
+                        && row.is_nameable(f)
+                })
+        });
         let mut events = 0;
         let mut used = 0;
         let mut restricted = false;
@@ -408,10 +581,14 @@ impl MultiCapture<'_> {
             else {
                 return Err(Error::Incompatible);
             };
-            if position.port as usize != display.terminal {
+            if driver.is_some_and(|key| key != (id.source as usize, id.ordinal)) {
                 return Ok(());
             }
-            if driver.is_some_and(|key| key != (id.source as usize, id.ordinal)) {
+            let visible = position.port as usize == display.terminal;
+            if let Some(Index::Group(group)) = &mut index {
+                group.observe(position.parent, visible);
+            }
+            if !visible {
                 return Ok(());
             }
             if events == display.limit.get() {
@@ -444,7 +621,7 @@ impl MultiCapture<'_> {
             };
             match inspection::batch_row(
                 row,
-                record.fields,
+                record.fields.clone(),
                 inspection::BatchDisplay {
                     terminal: display.terminal,
                     grants: display.grants,
@@ -455,6 +632,9 @@ impl MultiCapture<'_> {
                 &mut output[used..],
             ) {
                 Ok((size, masked)) => {
+                    if let Some(Index::Trigger(index)) = &mut index {
+                        index.observe(events as usize, position.parent, record.fields);
+                    }
                     used += size;
                     events += 1;
                     restricted |= masked;
@@ -489,3 +669,18 @@ mod pressure;
 
 #[cfg(test)]
 mod partition_tests;
+
+#[cfg(test)]
+#[test]
+fn grouped_history_ranks_only_private_immediate_parents() {
+    let mut group = GroupIndex::default();
+    for entry in [(54, true), (12, false), (9, true), (54, true)] {
+        group.observe(Some(entry.0), entry.1);
+    }
+    assert_eq!(group.finish(End::Complete), Some([3, 1, 3, 0, 0, 0, 0, 0]));
+    assert_eq!(group.finish(End::ByteLimit), None);
+    for i in 0..5 {
+        group.observe(Some(i), false);
+    }
+    assert_eq!(group.finish(End::Complete), None);
+}
