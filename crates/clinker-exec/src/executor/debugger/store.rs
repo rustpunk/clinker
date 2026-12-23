@@ -30,8 +30,15 @@ use std::{
 };
 
 const LABEL: &str = "$debugger";
-const BLOCK: usize = 4080;
-const CHARGE: u64 = size_of::<Page>() as u64;
+// Keep the complete allocation within 4 KiB on 64-bit hosts, including
+// the slice link and used length. Small first frames need only 256 bytes.
+const BLOCK: usize = 4072;
+const SMALL: usize = 232;
+// One intermediate page keeps small groups from needing a full block as
+// soon as a second frame crosses the first page boundary.
+const INTERMEDIATE: usize = 744;
+#[cfg(test)]
+const CHARGE: u64 = size_of::<Page<[u8; BLOCK]>>() as u64;
 
 /// No private payload or physical location appears in errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,10 +91,10 @@ impl MemoryConsumer for CaptureConsumer {
 
 // A linked stack avoids a second, unbounded allocation for a page index.
 // Unlink iteratively on every exit, including a failed spill.
-struct Page {
+struct Page<T: ?Sized = [u8]> {
     next: Option<Box<Page>>,
     used: usize,
-    bytes: [u8; BLOCK],
+    bytes: T,
 }
 
 struct Buffer {
@@ -102,6 +109,7 @@ struct Buffer {
     visited: Option<Box<Page>>,
     skip: usize,
     reading: bool,
+    sealed_batch: bool,
     failure: Option<Error>,
 }
 
@@ -117,8 +125,9 @@ impl Buffer {
     fn pop(&mut self) {
         if let Some(mut page) = self.pages.take() {
             self.pages = page.next.take();
+            let charge = size_of_val(&*page) as u64;
             drop(page);
-            self.handle.sub_bytes(CHARGE);
+            self.handle.sub_bytes(charge);
         }
         self.skip = 0;
     }
@@ -146,6 +155,30 @@ impl Buffer {
         self.failure.map_or(Ok(()), Err)
     }
     fn spill(&mut self, budget: &MemoryArbitrator) -> Result<(), PipelineError> {
+        // An edit can reclaim an earlier sealed output, even during a
+        // reread. Refuse insufficient quota before moving the cursor or
+        // writing any prefix. Unsealed streams still fail closed per page.
+        let prepaid = if self.sealed_batch && self.partition.is_none() && self.failure.is_none() {
+            let mut bytes = 0u64;
+            for head in [&self.visited, &self.pages] {
+                let mut next = head.as_deref();
+                while let Some(page) = next {
+                    bytes += page.used as u64;
+                    next = page.next.as_deref();
+                }
+            }
+            if bytes != 0 && budget.try_reserve_spill_capacity(LABEL, bytes) {
+                return Err(PipelineError::spill_cap_exceeded(
+                    LABEL,
+                    budget.max_spill_bytes(),
+                    bytes,
+                    budget.cumulative_spill_bytes(),
+                ));
+            }
+            bytes
+        } else {
+            0
+        };
         self.rewind_pages();
         if self.pages.is_none() {
             return Ok(());
@@ -158,7 +191,18 @@ impl Buffer {
         if !self.reading {
             self.reverse();
         }
+        let previous = self.disk;
         let result = self.write_pages(budget);
+        if prepaid != 0 {
+            let written = self.disk - previous;
+            if written != 0 {
+                budget.record_reserved_spill_write(LABEL, written);
+            }
+            let unused = prepaid - written;
+            if unused != 0 {
+                budget.release_spill_bytes(LABEL, unused);
+            }
+        }
         if let Err(error) = &result {
             self.failure = Some(match error {
                 PipelineError::Interrupted => Error::Cancelled,
@@ -199,7 +243,7 @@ impl Buffer {
             }
             let data = &page.bytes[self.skip..page.used];
             let n = data.len() as u64;
-            if budget.try_reserve_spill_bytes(LABEL, n) {
+            if !self.sealed_batch && budget.try_reserve_spill_bytes(LABEL, n) {
                 return Err(PipelineError::spill_cap_exceeded(
                     LABEL,
                     budget.max_spill_bytes(),
@@ -207,12 +251,31 @@ impl Buffer {
                     budget.cumulative_spill_bytes(),
                 ));
             }
-            self.disk += n;
-            self.file
+            let file = self
+                .file
                 .as_mut()
-                .ok_or_else(|| PipelineError::Io(std::io::Error::other("missing capture file")))?
-                .write_all(data)
-                .map_err(PipelineError::Io)?;
+                .ok_or_else(|| PipelineError::Io(std::io::Error::other("missing capture file")))?;
+            if self.sealed_batch {
+                // A later error can leave a short write on disk. Keep that
+                // prefix charged until the invalid buffer is dropped.
+                let mut remaining = data;
+                while !remaining.is_empty() {
+                    match file.write(remaining) {
+                        Ok(0) => {
+                            return Err(PipelineError::Io(std::io::ErrorKind::WriteZero.into()));
+                        }
+                        Ok(bytes) => {
+                            self.disk += bytes as u64;
+                            remaining = &remaining[bytes..];
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(PipelineError::Io(e)),
+                    }
+                }
+            } else {
+                self.disk += n;
+                file.write_all(data).map_err(PipelineError::Io)?;
+            }
             self.pop();
         }
         Ok(())
@@ -375,6 +438,7 @@ impl Storage {
             visited: None,
             skip: 0,
             reading: false,
+            sealed_batch: false,
             failure: None,
         }));
         let mut storage = Storage {
@@ -406,14 +470,16 @@ impl Storage {
     }
     fn spill(&self) -> Result<(), Error> {
         let mut buffer = self.buffer.borrow_mut();
-        buffer
-            .spill(&self.owner.budget)
-            .map_err(|_| buffer.failure.unwrap_or(Error::Io))
+        buffer.spill(&self.owner.budget).map_err(|err| match err {
+            PipelineError::SpillCapExceeded { .. } => Error::Quota,
+            _ => buffer.failure.unwrap_or(Error::Io),
+        })
     }
-    fn grow(&self) -> Result<(), Error> {
+    fn grow<const N: usize>(&self) -> Result<(), Error> {
+        let charge = size_of::<Page<[u8; N]>>() as u64;
         // Do not hold the walk cell while charging. This request may itself
         // elect and spill our previously filled pages.
-        if let Err(short) = self.owner.handle.try_grow(CHARGE) {
+        if let Err(short) = self.owner.handle.try_grow(charge) {
             self.buffer.borrow().check()?;
             if short.is_closed()
                 || short.oversized
@@ -424,32 +490,45 @@ impl Storage {
             self.spill()?;
             self.owner
                 .handle
-                .try_grow(CHARGE)
+                .try_grow(charge)
                 .map_err(|_| Error::Memory)?;
         }
         let mut buffer = self.buffer.borrow_mut();
         buffer.pages = Some(Box::new(Page {
             next: buffer.pages.take(),
             used: 0,
-            bytes: [0; BLOCK],
+            bytes: [0; N],
         }));
         Ok(())
     }
     fn append(&self, mut data: &[u8]) -> Result<(), Error> {
         while !data.is_empty() {
             self.poll()?;
-            if self
-                .buffer
-                .borrow()
-                .pages
-                .as_ref()
-                .is_none_or(|p| p.used == BLOCK)
-            {
-                self.grow()?;
+            // Choose the charge before borrowing the walk cell for writing.
+            // Reclaim may spill earlier pages while granting this request.
+            let capacity = {
+                let buffer = self.buffer.borrow();
+                match buffer.pages.as_deref() {
+                    Some(p) if p.used < p.bytes.len() => 0,
+                    None if buffer.partition.is_some()
+                        && buffer.disk == 0
+                        && data.len() <= SMALL =>
+                    {
+                        SMALL
+                    }
+                    Some(p) if p.bytes.len() == SMALL && data.len() <= INTERMEDIATE => INTERMEDIATE,
+                    _ => BLOCK,
+                }
+            };
+            match capacity {
+                0 => {}
+                SMALL => self.grow::<SMALL>()?,
+                INTERMEDIATE => self.grow::<INTERMEDIATE>()?,
+                _ => self.grow::<BLOCK>()?,
             }
             let mut buffer = self.buffer.borrow_mut();
             let page = buffer.pages.as_mut().ok_or(Error::Memory)?;
-            let n = data.len().min(BLOCK - page.used);
+            let n = data.len().min(page.bytes.len() - page.used);
             page.bytes[page.used..page.used + n].copy_from_slice(&data[..n]);
             page.used += n;
             data = &data[n..];
@@ -598,10 +677,10 @@ impl BatchPages {
 
     pub(super) fn seal(&self) -> Result<(), Error> {
         self.storage.poll()?;
-        self.storage
-            .buffer
-            .borrow_mut()
-            .verify(self.hash.finalize(), &self.storage.cancel)
+        let mut buffer = self.storage.buffer.borrow_mut();
+        buffer.verify(self.hash.finalize(), &self.storage.cancel)?;
+        buffer.sealed_batch = true;
+        Ok(())
     }
 
     pub(super) fn len(&self) -> Result<usize, Error> {
@@ -1065,6 +1144,50 @@ mod tests {
     }
 
     #[test]
+    fn compact_pages_only_start_short_partitions() {
+        let root = tempfile::tempdir().unwrap();
+        let budget = budget();
+        let set = Rc::new(RefCell::new(WalkReclaimSet::new(WalkSpillSettings {
+            spill_root: Arc::from(root.path()),
+            spill_compress: CompressMode::Auto,
+            batch_size: 1,
+        })));
+        let _walk = WalkContextGuard::install(&budget, set);
+        let small = size_of::<Page<[u8; SMALL]>>() as u64;
+        for (len, expected) in [(SMALL, small), (SMALL + 1, CHARGE)] {
+            let mut pages =
+                BatchPages::first_partition(budget.clone(), root.path(), ShutdownToken::detached())
+                    .unwrap();
+            pages.append(&[7; SMALL + 1][..len]).unwrap();
+            assert_eq!(budget.sum_consumer_usage(), expected);
+            pages.storage.spill().unwrap();
+            assert_eq!(budget.sum_consumer_usage(), 0);
+            pages.append(&[8]).unwrap();
+            assert_eq!(budget.sum_consumer_usage(), CHARGE);
+            pages.seal().unwrap();
+            drop(pages);
+            assert_eq!(budget.charged_bytes(), 0);
+            assert_eq!(budget.cumulative_spill_bytes(), 0);
+        }
+        let middle = size_of::<Page<[u8; INTERMEDIATE]>>() as u64;
+        for (len, expected) in [(INTERMEDIATE, middle), (INTERMEDIATE + 1, CHARGE)] {
+            let mut pages =
+                BatchPages::first_partition(budget.clone(), root.path(), ShutdownToken::detached())
+                    .unwrap();
+            pages.append(&[1; SMALL]).unwrap();
+            pages.append(&[2; INTERMEDIATE + 1][..len]).unwrap();
+            assert_eq!(budget.sum_consumer_usage(), small + expected);
+            if len == INTERMEDIATE {
+                pages.append(&[3]).unwrap();
+                assert_eq!(budget.sum_consumer_usage(), small + middle + CHARGE);
+            }
+            pages.seal().unwrap();
+            drop(pages);
+            assert_eq!(budget.charged_bytes(), 0);
+        }
+    }
+
+    #[test]
     fn shared_partition_registration_outlives_first_spool_and_spills_remaining_cells() {
         use crate::pipeline::memory::ledger::Requester;
         use transcript::{Event, Origin, Position};
@@ -1106,12 +1229,15 @@ mod tests {
         }
         assert_eq!(budget.consumer_count(), 1);
         assert_eq!(set.borrow().owned_cell_count(id), 3);
-        assert_eq!(budget.sum_consumer_usage(), 3 * CHARGE);
+        let small = size_of::<Page<[u8; SMALL]>>() as u64;
+        assert_eq!(budget.sum_consumer_usage(), 3 * small);
         let [first, second, third] = streams;
         drop(first);
         assert_eq!(set.borrow().owned_cell_count(id), 2);
-        assert_eq!(budget.sum_consumer_usage(), 2 * CHARGE);
-        let charge = budget.reserve(3 * CHARGE, Requester::governed()).unwrap();
+        assert_eq!(budget.sum_consumer_usage(), 2 * small);
+        let charge = budget
+            .reserve(4 * CHARGE - small, Requester::governed())
+            .unwrap();
         assert_eq!(budget.charged_bytes(), charge.bytes());
         assert_eq!(second.storage.owner.handle.bytes(), 0);
         for (i, pages) in [(2, third), (1, second)] {
@@ -1133,6 +1259,20 @@ mod tests {
 
     #[test]
     fn active_input_can_spill_during_downstream_growth() {
+        active_spill(false, false);
+    }
+
+    #[test]
+    fn mixed_partition_pages_spill_during_a_scan_and_reread_in_order() {
+        active_spill(true, false);
+    }
+
+    #[test]
+    fn sealed_output_survives_quota_refusal_during_a_reread() {
+        active_spill(false, true);
+    }
+
+    fn active_spill(partition: bool, deny: bool) {
         use crate::pipeline::memory::ledger::Requester;
         use transcript::{Event, Origin, Position};
         let root = tempfile::tempdir().unwrap();
@@ -1143,8 +1283,12 @@ mod tests {
             batch_size: 1,
         })));
         let _walk = WalkContextGuard::install(&budget, set);
-        let mut pages =
-            BatchPages::new(budget.clone(), root.path(), ShutdownToken::detached()).unwrap();
+        let mut pages = if partition {
+            BatchPages::first_partition(budget.clone(), root.path(), ShutdownToken::detached())
+        } else {
+            BatchPages::new(budget.clone(), root.path(), ShutdownToken::detached())
+        }
+        .unwrap();
         let mut scratch = [0; 512];
         let mut expected = Vec::new();
         for sequence in 0..120 {
@@ -1162,8 +1306,34 @@ mod tests {
             )
             .unwrap();
             pages.append(&scratch[..n]).unwrap();
+            if sequence == 0 {
+                let first = if partition {
+                    size_of::<Page<[u8; SMALL]>>() as u64
+                } else {
+                    CHARGE
+                };
+                assert_eq!(budget.sum_consumer_usage(), first);
+            }
             expected.push(scratch[..n].to_vec());
         }
+        let bytes = expected.iter().map(Vec::len).sum::<usize>();
+        if deny {
+            // One complete page fits, but the last byte would exceed quota.
+            assert!(bytes > BLOCK);
+            budget.set_max_spill_bytes(bytes as u64 - 1).unwrap();
+        }
+        let (start, rest) = if partition {
+            (
+                (size_of::<Page<[u8; SMALL]>>() + size_of::<Page<[u8; INTERMEDIATE]>>()) as u64,
+                bytes - SMALL - INTERMEDIATE,
+            )
+        } else {
+            (0, bytes)
+        };
+        assert_eq!(
+            budget.sum_consumer_usage(),
+            start + rest.div_ceil(BLOCK) as u64 * CHARGE
+        );
         pages.seal().unwrap();
         assert_eq!(pages.usage().spill_bytes, 0);
         let mut seen = 0;
@@ -1173,10 +1343,18 @@ mod tests {
                     assert_eq!(frame, expected[seen % expected.len()]);
                     if pass == 0 && seen == 90 {
                         assert!(pages.storage.buffer.borrow().visited.is_some());
-                        let _downstream =
-                            budget.reserve(3 * CHARGE, Requester::governed()).unwrap();
-                        assert_eq!(pages.usage().resident_bytes, 0);
-                        assert!(pages.usage().spill_bytes > 0);
+                        if deny {
+                            let resident = pages.usage().resident_bytes;
+                            assert_eq!(pages.storage.spill(), Err(Error::Quota));
+                            assert_eq!(pages.usage().resident_bytes, resident);
+                            assert_eq!(budget.cumulative_spill_bytes(), 0);
+                            assert!(pages.storage.buffer.borrow().file.is_none());
+                        } else {
+                            let _downstream =
+                                budget.reserve(3 * CHARGE, Requester::governed()).unwrap();
+                            assert_eq!(pages.usage().resident_bytes, 0);
+                            assert!(pages.usage().spill_bytes > 0);
+                        }
                     }
                     seen += 1;
                     Ok(())
@@ -1252,6 +1430,26 @@ mod tests {
         drop(buffer);
         drop(storage);
         assert_eq!(budget.cumulative_spill_bytes(), 0);
+    }
+
+    #[test]
+    fn failed_sealed_spill_refunds_capacity_without_counting_unwritten_pages() {
+        let root = tempfile::tempdir().unwrap();
+        let budget = budget();
+        let mut pages = BatchPages::new(
+            budget.clone(),
+            &root.path().join("missing"),
+            ShutdownToken::detached(),
+        )
+        .unwrap();
+        pages.append(&[7; BLOCK + 1]).unwrap();
+        pages.seal().unwrap();
+        assert_eq!(pages.storage.spill(), Err(Error::Io));
+        assert_eq!(pages.storage.poll(), Err(Error::Io));
+        assert_eq!(pages.usage().written_bytes, 0);
+        assert_eq!(budget.cumulative_spill_bytes(), 0);
+        drop(pages);
+        assert_eq!(budget.charged_bytes(), 0);
     }
 
     #[test]

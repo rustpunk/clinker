@@ -2020,6 +2020,17 @@ impl MemoryArbitrator {
     /// counters unchanged when the reservation does not fit; otherwise charges
     /// `n` atomically and returns `false`.
     pub fn try_reserve_spill_bytes(&self, node: &str, n: u64) -> bool {
+        self.try_charge_spill(node, n, true)
+    }
+
+    /// Hold a whole sealed buffer before moving its read cursor. A refusal
+    /// returns true. The caller reports actual writes and refunds unused bytes.
+    #[cfg(feature = "debugger")]
+    pub(crate) fn try_reserve_spill_capacity(&self, node: &str, n: u64) -> bool {
+        self.try_charge_spill(node, n, false)
+    }
+
+    fn try_charge_spill(&self, node: &str, n: u64, count_write: bool) -> bool {
         let ledger = self.admission.ledger.lock();
         let cap = self.max_spill_bytes.load(Ordering::Relaxed);
         let mut cur = self.cumulative_spill_bytes.load(Ordering::Relaxed);
@@ -2046,15 +2057,20 @@ impl MemoryArbitrator {
             let entry = per_stage.entry(node.to_string()).or_insert(0);
             *entry = entry.saturating_add(n);
         }
-        {
-            let mut written = self
-                .per_stage_spill_bytes_written
-                .lock()
-                .expect("per_stage_spill_bytes_written mutex poisoned");
-            let entry = written.entry(node.to_string()).or_insert(0);
-            *entry = entry.saturating_add(n);
+        if count_write {
+            self.record_reserved_spill_write(node, n);
         }
         false
+    }
+
+    /// Count bytes written against capacity already held by this stage.
+    pub(crate) fn record_reserved_spill_write(&self, node: &str, n: u64) {
+        let mut written = self
+            .per_stage_spill_bytes_written
+            .lock()
+            .expect("per_stage_spill_bytes_written mutex poisoned");
+        let entry = written.entry(node.to_string()).or_insert(0);
+        *entry = entry.saturating_add(n);
     }
 
     /// Release `n` bytes previously charged via [`Self::record_spill_bytes`] for
