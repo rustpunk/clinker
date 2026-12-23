@@ -1,0 +1,26 @@
+_compose:
+  name: chained_scores
+  inputs:
+    inp:
+      schema:
+        - { name: k, type: int }
+        - { name: amount, type: float }
+  outputs:
+    result: final_score
+  config_schema: {}
+nodes:
+  - type: composition
+    name: inner
+    input: inp
+    use: ./variable_ports.comp.yaml
+    inputs: {inp: inp}
+  - type: composition
+    name: next_score
+    input: inner
+    use: ./variable_score.comp.yaml
+    inputs: {value: inner}
+  - type: transform
+    name: final_score
+    input: next_score
+    config:
+      cxl: emit score = score

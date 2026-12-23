@@ -1,0 +1,15 @@
+_compose:
+  name: relay_score
+  inputs:
+    value:
+      schema:
+        - { name: score, type: int }
+  outputs:
+    result: relay
+  config_schema: {}
+nodes:
+  - type: transform
+    name: relay
+    input: value
+    config:
+      cxl: emit score = score

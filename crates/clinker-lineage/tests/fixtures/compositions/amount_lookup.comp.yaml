@@ -1,0 +1,17 @@
+_compose:
+  name: amount_lookup
+  inputs:
+    x: {schema: [{name: amount, type: int}]}
+    y: {schema: [{name: amount, type: int}]}
+  outputs: {out: shape}
+  config_schema: {}
+nodes:
+  - type: combine
+    name: shape
+    input: {facts: y, lookup: x}
+    config:
+      where: "facts.amount == lookup.amount"
+      propagate_ck: driver
+      match: first
+      on_miss: null_fields
+      cxl: emit total = facts.amount

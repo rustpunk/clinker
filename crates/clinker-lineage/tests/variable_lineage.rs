@@ -873,6 +873,7 @@ fn plain_caller_uses_first_declared_composition_output_for_variable_provenance()
     for (fixture, port, key) in [
         ("variable_ports.comp.yaml", "first", "threshold"),
         ("variable_ports_nested.comp.yaml", "result", "threshold"),
+        ("variable_ports_chain.comp.yaml", "result", "threshold"),
         ("variable_ports_reversed.comp.yaml", "second", "surcharge"),
     ] {
         let plan = compile(&yaml.replace("variable_ports.comp.yaml", fixture));
@@ -885,6 +886,25 @@ fn plain_caller_uses_first_declared_composition_output_for_variable_provenance()
         );
         assert_eq!(deps(&q, "out", None, Some("score")), [(key, Value, false)]);
         assert!(!q.incomplete.contains("out"));
+        if fixture == "variable_ports_chain.comp.yaml" {
+            assert!(q.incomplete.is_empty(), "{q:?}");
+            for (stage, port) in [
+                ("split.next_score", Some("result")),
+                ("split.next_score.relay", None),
+                ("split.final_score", None),
+            ] {
+                assert_eq!(deps(&q, stage, port, Some("score")), [(key, Value, false)]);
+            }
+            // The other port uses surcharge. Only the first feeds the relay.
+            assert_eq!(
+                deps(&q, "split.inner", Some("second"), Some("score")),
+                [("surcharge", Value, false)]
+            );
+            let columns = column_lineage_local_diagnostic_paths(&plan, &root());
+            let inputs = &columns.outputs[0].facet.fields["score"].input_fields;
+            assert_eq!(inputs.len(), 1);
+            assert_eq!(inputs[0].field, "k");
+        }
     }
 }
 

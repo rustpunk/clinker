@@ -370,13 +370,9 @@ impl VariableLineage {
                     }
                     let mut inner_plain = PlainInputs::default();
                     for (consumer, refs) in &body.node_input_refs {
-                        // A nested composition retains its primary input here,
-                        // but not the original per-port bindings.
-                        if body.name_to_idx.get(consumer).is_some_and(|&idx| {
-                            matches!(body.graph[idx], PlanNode::Composition { .. })
-                        }) {
-                            continue;
-                        }
+                        // For a nested call the binder records every input
+                        // binding here. All references to the same producer
+                        // must agree before we can use its default output.
                         for reference in refs {
                             inner_plain.raw(consumer, reference);
                         }

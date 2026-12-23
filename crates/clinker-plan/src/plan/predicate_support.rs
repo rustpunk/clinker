@@ -146,3 +146,131 @@ fn collect(f: impl FnOnce(&mut HashSet<String>)) -> BTreeSet<String> {
     f(&mut set);
     set.into_iter().collect()
 }
+
+/// Input columns controlling inline CXL filters on a resolved Transform,
+/// Combine or Aggregate. Combine input names stay qualified. Join keys remain available
+/// separately through [predicate_support]. Other operators return an empty set.
+///
+/// This is static column evidence. It cannot establish a particular row's fate.
+pub fn inline_filter_support(node: &PlanNode) -> BTreeSet<String> {
+    let (program, qualified) = match node {
+        PlanNode::Transform {
+            resolved: Some(payload),
+            ..
+        } => (&payload.typed.program, false),
+        PlanNode::Combine {
+            typed: Some(body), ..
+        } => (&body.program, true),
+        PlanNode::Aggregation { compiled, .. } => {
+            use cxl::analyzer::visitor::Visitor;
+            // Extraction has substituted local bindings and combined the
+            // filters. Grouping keys and accumulator inputs are separate.
+            let mut reads = FilterReads::default();
+            if let Some(filter) = &compiled.pre_agg_filter {
+                reads.visit_expr(filter);
+            }
+            return reads.0.into_keys().collect();
+        }
+        _ => return BTreeSet::new(),
+    };
+    let reads = FilterReads::block(&program.statements).0;
+    if qualified {
+        reads.into_values().flatten().collect()
+    } else {
+        // Nested member access belongs to the single input's base column.
+        reads.into_keys().collect()
+    }
+}
+
+// Group references by their first segment. Walk backward so unused lets,
+// unrelated emits and shadowed bindings never contribute input columns.
+#[derive(Default)]
+struct FilterReads(std::collections::BTreeMap<String, BTreeSet<String>>);
+
+impl FilterReads {
+    fn block(statements: &[cxl::ast::Statement]) -> Self {
+        use cxl::{analyzer::visitor::Visitor, ast::Statement};
+        let mut reads = Self::default();
+        for statement in statements.iter().rev() {
+            match statement {
+                Statement::Filter { predicate, .. } => reads.visit_expr(predicate),
+                Statement::Let { name, expr, .. } => {
+                    if reads.0.remove(name.as_ref()).is_some() {
+                        reads.visit_expr(expr);
+                    }
+                }
+                Statement::EmitEach {
+                    binding,
+                    source,
+                    body,
+                    ..
+                }
+                | Statement::ExplodeOuter {
+                    binding,
+                    source,
+                    body,
+                    ..
+                } => {
+                    let mut nested = Self::block(body);
+                    if nested.0.remove(binding.as_ref()).is_some() {
+                        reads.visit_expr(source);
+                    }
+                    reads.merge(nested);
+                }
+                _ => {}
+            }
+        }
+        reads
+    }
+
+    fn merge(&mut self, other: Self) {
+        for (name, fields) in other.0 {
+            self.0.entry(name).or_default().extend(fields);
+        }
+    }
+}
+
+impl cxl::analyzer::visitor::Visitor for FilterReads {
+    fn visit_expr(&mut self, expr: &cxl::ast::Expr) {
+        use cxl::ast::Expr;
+        match expr {
+            Expr::FieldRef { name, .. } if !name.starts_with('$') => {
+                self.0
+                    .entry(name.to_string())
+                    .or_default()
+                    .insert(name.to_string());
+            }
+            Expr::QualifiedFieldRef { parts, .. } => {
+                if let Some(first) = parts.first().filter(|p| !p.starts_with('$')) {
+                    self.0
+                        .entry(first.to_string())
+                        .or_default()
+                        .insert(parts.join("."));
+                }
+            }
+            Expr::ArrayComprehension {
+                source,
+                item,
+                predicate,
+                binding,
+                ..
+            } => {
+                self.visit_expr(source);
+                let mut inner = Self::default();
+                inner.visit_expr(item);
+                if let Some(test) = predicate {
+                    inner.visit_expr(test);
+                }
+                inner.0.remove(binding.as_ref());
+                self.merge(inner);
+            }
+            Expr::Closure { body, param, .. } => {
+                let mut inner = Self::default();
+                inner.visit_expr(body);
+                inner.0.remove(param.as_ref());
+                self.merge(inner);
+            }
+            _ => cxl::analyzer::visitor::walk_expr(self, expr),
+        }
+    }
+}

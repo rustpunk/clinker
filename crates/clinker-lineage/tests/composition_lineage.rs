@@ -1057,3 +1057,346 @@ nodes:
         );
     }
 }
+
+/// Both aliases read a column named amount. Swapping the caller bindings
+/// changes the value source while both join keys still affect each sink.
+#[test]
+fn repeated_nested_join_keeps_driver_and_lookup_evidence_separate() {
+    use TransformationSubtype::{Identity, Join};
+    let lineage = lineage_of(
+        r#"
+pipeline: {name: pairs}
+nodes:
+  - type: source
+    name: returns
+    config: {name: returns, type: csv, path: data/returns.csv, schema: [{name: amount, type: int}]}
+  - type: source
+    name: credits
+    config: {name: credits, type: csv, path: data/credits.csv, schema: [{name: amount, type: int}]}
+  - type: composition
+    name: first
+    input: returns
+    use: ../compositions/paired_inputs.comp.yaml
+    inputs: {a: returns, b: credits}
+  - type: composition
+    name: second
+    input: credits
+    use: ../compositions/paired_inputs.comp.yaml
+    inputs: {b: returns, a: credits}
+  - type: sink
+    name: out1
+    input: first
+    config: {name: out1, type: csv, path: data/first.csv}
+  - type: sink
+    name: out2
+    input: second
+    config: {name: out2, type: csv, path: data/second.csv}
+"#,
+    );
+    let credits = file_dataset("data/credits.csv");
+    let returns = file_dataset("data/returns.csv");
+    assert_eq!(lineage.inputs.len(), 2);
+    assert_eq!(lineage.outputs.len(), 2);
+    for (sink, driver) in [("data/first.csv", &returns), ("data/second.csv", &credits)] {
+        let name = file_dataset(sink);
+        let out = lineage
+            .outputs
+            .iter()
+            .find(|out| out.dataset.name == name)
+            .unwrap();
+        assert_field(
+            &out.facet.fields,
+            "total",
+            &[direct(driver, "amount", Identity)],
+        );
+        assert_eq!(out.facet.dataset.len(), 2);
+        for source in [&credits, &returns] {
+            assert!(
+                out.facet
+                    .dataset
+                    .contains(&indirect(source, "amount", &[Join])),
+                "{:?}",
+                out.facet.dataset
+            );
+        }
+    }
+}
+
+#[test]
+fn inline_filters_influence_survival_without_supplying_the_joined_value() {
+    use TransformationSubtype::{Filter, Identity, Join};
+    let yaml = r#"
+pipeline: {name: filtered}
+nodes:
+  - type: source
+    name: accounts
+    config: {name: accounts, type: csv, path: data/accounts.csv, schema: [{name: id, type: int}, {name: active, type: bool}, {name: amount, type: int}]}
+  - type: transform
+    name: kept
+    input: accounts
+    config:
+      cxl: |
+        let eligible = active
+        filter eligible
+        emit id = id
+        emit amount = amount
+  - type: source
+    name: rates
+    config: {name: rates, type: csv, path: data/rates.csv, schema: [{name: id, type: int}, {name: amount, type: int}]}
+  - type: combine
+    name: priced
+    input: {facts: kept, lookup: rates}
+    config:
+      where: "facts.id == lookup.id"
+      propagate_ck: driver
+      match: first
+      on_miss: skip
+      cxl: |
+        let allowed = lookup.amount > 0
+        filter allowed
+        emit total = facts.amount
+  - type: sink
+    name: out
+    input: priced
+    config: {name: out, type: csv, path: data/out.csv}
+"#;
+    let plan = compile_fixture(yaml);
+    for node in plan.dag().graph.node_weights() {
+        let columns = clinker_plan::plan::predicate_support::inline_filter_support(node);
+        let expected: &[&str] = match node.name() {
+            "kept" => &["active"],
+            "priced" => &["lookup.amount"],
+            _ => &[],
+        };
+        assert_eq!(
+            columns.iter().map(String::as_str).collect::<Vec<_>>(),
+            expected,
+            "{}",
+            node.name()
+        );
+    }
+    let lineage = column_lineage_local_diagnostic_paths(&plan, &fixtures_root());
+    let out = only_output(&lineage);
+    let accounts = file_dataset("data/accounts.csv");
+    let rates = file_dataset("data/rates.csv");
+    assert_field(
+        &out.facet.fields,
+        "total",
+        &[direct(&accounts, "amount", Identity)],
+    );
+    for (src, field, sub) in [
+        (&accounts, "active", Filter),
+        (&rates, "amount", Filter),
+        (&rates, "id", Join),
+        (&accounts, "id", Join),
+    ] {
+        assert!(
+            out.facet.dataset.contains(&indirect(src, field, &[sub])),
+            "{:?}",
+            out.facet.dataset
+        );
+    }
+    assert_eq!(out.facet.dataset.len(), 4);
+}
+
+#[test]
+fn filter_bindings_do_not_turn_shadowed_columns_into_controls() {
+    let yaml = r#"
+pipeline: {name: local_names}
+nodes:
+  - type: source
+    name: src
+    config:
+      name: src
+      type: csv
+      path: data/src.csv
+      schema:
+        - {name: amount, type: int}
+        - {name: active, type: bool}
+        - {name: it, type: int}
+        - {name: label, type: string}
+  - type: transform
+    name: kept
+    input: src
+    config:
+      cxl: |
+        let values = [item for item in [amount] if active]
+        let ok = values.any(it => it > 0)
+        filter ok
+        emit description = label
+  - type: sink
+    name: out
+    input: kept
+    config: {name: out, type: csv, path: data/out.csv}
+"#;
+    let plan = compile_fixture(yaml);
+    let target = plan
+        .dag()
+        .graph
+        .node_weights()
+        .find(|n| n.name() == "kept")
+        .unwrap();
+    assert_eq!(
+        clinker_plan::plan::predicate_support::inline_filter_support(target),
+        ["active".to_string(), "amount".to_string()].into()
+    );
+    let lineage = column_lineage_local_diagnostic_paths(&plan, &fixtures_root());
+    let out = only_output(&lineage);
+    let src = src_name();
+    assert_eq!(
+        out.facet.dataset,
+        vec![
+            indirect(&src, "active", &[TransformationSubtype::Filter]),
+            indirect(&src, "amount", &[TransformationSubtype::Filter])
+        ]
+    );
+}
+
+#[test]
+fn pre_aggregation_filters_keep_grouping_and_aggregate_inputs_separate() {
+    use TransformationSubtype::{Aggregation, Filter, GroupBy};
+    let plan = compile_fixture(
+        r#"
+pipeline: {name: totals}
+nodes:
+  - type: source
+    name: sales
+    config:
+      name: sales
+      type: csv
+      path: data/sales.csv
+      schema:
+        - {name: region, type: string}
+        - {name: active, type: bool}
+        - {name: amount, type: int}
+        - {name: posted, type: bool}
+  - type: aggregate
+    name: summary
+    input: sales
+    config:
+      group_by: [region]
+      cxl: |
+        let ok = active
+        filter ok
+        filter posted
+        emit region = region
+        emit total = sum(amount)
+  - type: sink
+    name: out
+    input: summary
+    config: {name: out, type: csv, path: data/totals.csv}
+"#,
+    );
+    let lineage = column_lineage_local_diagnostic_paths(&plan, &fixtures_root());
+    let out = only_output(&lineage);
+    let sales = file_dataset("data/sales.csv");
+    assert_field(
+        &out.facet.fields,
+        "total",
+        &[direct(&sales, "amount", Aggregation)],
+    );
+    assert_eq!(
+        out.facet.dataset,
+        vec![
+            indirect(&sales, "active", &[Filter]),
+            indirect(&sales, "posted", &[Filter]),
+            indirect(&sales, "region", &[GroupBy]),
+        ]
+    );
+    let stage = plan
+        .dag()
+        .graph
+        .node_weights()
+        .find(|n| n.name() == "summary")
+        .unwrap();
+    assert_eq!(
+        clinker_plan::plan::predicate_support::inline_filter_support(stage),
+        ["active".to_string(), "posted".to_string()].into()
+    );
+}
+
+#[test]
+fn filtered_composition_separates_survival_from_the_joined_value() {
+    use TransformationSubtype::{Filter, Join, Transformation};
+    let lineage = lineage_of(
+        r#"
+pipeline: {name: filtered_call}
+nodes:
+  - type: source
+    name: sales
+    config:
+      name: sales
+      type: csv
+      path: data/sales.csv
+      schema:
+        - {name: id, type: int}
+        - {name: enabled, type: bool}
+        - {name: accepted, type: bool}
+        - {name: amount, type: int}
+  - type: source
+    name: rates
+    config: {name: rates, type: csv, path: data/rates.csv, schema: [{name: id, type: int}, {name: amount, type: int}]}
+  - type: transform
+    name: prepare
+    input: sales
+    config:
+      cxl: |
+        filter enabled
+        emit id = id
+        emit accepted = accepted
+        emit amount = amount
+  - type: composition
+    name: clean
+    input: prepare
+    use: ../compositions/filtered.comp.yaml
+    inputs: {rows: prepare}
+  - type: combine
+    name: joined
+    input: {facts: clean, lookup: rates}
+    config:
+      where: "facts.id == lookup.id"
+      propagate_ck: driver
+      match: first
+      on_miss: skip
+      cxl: |
+        filter lookup.amount > 0
+        emit total = facts.amount
+  - type: transform
+    name: finish
+    input: joined
+    config:
+      cxl: |
+        filter total > 0
+        emit net = total + 1
+  - type: sink
+    name: out
+    input: finish
+    config: {name: out, type: csv, path: data/out.csv}
+"#,
+    );
+    let out = only_output(&lineage);
+    let sales = file_dataset("data/sales.csv");
+    let rates = file_dataset("data/rates.csv");
+    assert_field(
+        &out.facet.fields,
+        "net",
+        &[direct(&sales, "amount", Transformation)],
+    );
+    assert_eq!(out.facet.dataset.len(), 6);
+    for (source, field, role) in [
+        (&sales, "enabled", Filter),
+        (&sales, "accepted", Filter),
+        (&sales, "amount", Filter),
+        (&rates, "amount", Filter),
+        (&sales, "id", Join),
+        (&rates, "id", Join),
+    ] {
+        assert!(
+            out.facet
+                .dataset
+                .contains(&indirect(source, field, &[role])),
+            "{:?}",
+            out.facet.dataset
+        );
+    }
+}

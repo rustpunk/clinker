@@ -13,8 +13,8 @@
 //! (filter / join / group-by / sort / conditional), tracing through composition
 //! bodies to true source columns.
 //! Envelope (`$doc`) reads are traced too — as DIRECT lineage on the originating
-//! source for value-carrying reads, and as INDIRECT influence for reads in a
-//! route / cull / combine predicate; see that module's documented limitations for
+//! source for value-carrying reads, and as INDIRECT influence for reads in
+//! route, cull or join predicates and inline filters. See the builder docs for
 //! the cases still out of scope. The [`emit`] module assembles a built lineage into
 //! run events ready for [`openlineage::write_ndjson`] from one caller-owned,
 //! immutable lifecycle snapshot.

@@ -1,0 +1,19 @@
+_compose:
+  name: filtered
+  inputs:
+    rows:
+      schema:
+        - {name: id, type: int}
+        - {name: accepted, type: bool}
+        - {name: amount, type: int}
+  outputs: {result: select_sales}
+  config_schema: {}
+nodes:
+  - type: transform
+    name: select_sales
+    input: rows
+    config:
+      cxl: |
+        filter accepted
+        emit id = id
+        emit amount = amount

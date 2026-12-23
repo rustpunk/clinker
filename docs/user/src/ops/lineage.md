@@ -66,7 +66,9 @@ and expose the transform output. This affects editor evidence only.
 
 When a composition has several outputs, a plain input such as
 `input: split` takes the first declared output. Reordering the outputs
-can change which variable supplies a field at the sink. If two ports share
+can change which variable supplies a field at the sink. This also applies
+when one nested call passes its result to another through a plain binding
+such as `inputs: {value: split}`. If two ports share
 that terminal or a named reference loses its port during compilation,
 the editor reports incomplete coverage.
 
@@ -361,7 +363,8 @@ Because `--lineage` reads no data, it runs instantly and works on a pipeline who
 
 Lineage is derived from the compiled plan, so a few constructs are approximated:
 
-- A column-grain `$doc` read is traced as DIRECT lineage (see [`fields`](#reading-the-columnlineage-facet) above) in a transform projection, a combine body, a composition body, and an **aggregate** emit, attributed only to a source whose envelope declares the section. A `$doc` read in an **influence predicate** -- a route condition, a cull `drop_group_when`, or a combine `where` -- is surfaced as INDIRECT influence (`FILTER` for route and cull, `JOIN` for combine). Two `$doc` cases remain uncovered: a whole-section **envelope echo** (an output header/footer regenerated from a source document section, with no output column or expression); and any `$doc` reference in a **Reshape** rule, which the compiler rejects outright (Reshape re-runs its rules after a per-group spill that drops envelope context), so there is no Reshape envelope lineage to produce.
+- A `$doc` field used in a transform, combine, composition or aggregate output contributes DIRECT lineage only from an input whose envelope declares that section. A route condition, a cull decision or an inline CXL filter contributes INDIRECT `FILTER` influence. A combine `where` predicate contributes INDIRECT `JOIN` influence. Whole-section envelope echoes have no output expression to trace. Reshape rules cannot reference `$doc` because a group spill drops envelope context.
 - A **match: collect** combine declared without a projection body produces coarse column lineage: each collected column derives (as `TRANSFORMATION`) from *every* build-side column, because there is no body expression to pin the exact source column.
-- INDIRECT influence covers route/cull predicates, join keys, aggregate grouping, and correlation sort over **record columns** (and `$doc` envelope terms in route/cull/combine predicates, as above). For Reshape and Cull, `partition_by` contributes `GROUP_BY` and `order_by` contributes `SORT`. Reshape rule guards also contribute `CONDITIONAL`. A field can have several roles. Aggregate pre-aggregation and transform-inline filters remain uncovered.
+- A field may have several roles. Inline filters in Transform, Combine and Aggregate determine which rows survive. In a join, a field used only by the body filter has a different role from a match key. For an aggregate that filters on `active`, groups by `region` and sums `amount`, the dataset records `active` as `FILTER` and `region` as `GROUP_BY`. The sum records `amount` as a DIRECT `AGGREGATION` input. Static lineage cannot say which individual rows passed the filter.
+- Correlation sort contributes `SORT` influence. For Reshape and Cull, `partition_by` contributes `GROUP_BY` and `order_by` contributes `SORT`. Reshape rule guards also contribute `CONDITIONAL`.
 - Constant and `count(*)` columns (which have no source input) are omitted from `fields`; engine-stamped columns (`$ck.*`, `$meta.*`, `$source.*`) are skipped, mirroring the default writer.

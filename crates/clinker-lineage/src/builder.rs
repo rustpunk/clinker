@@ -1,25 +1,25 @@
 //! Column-level lineage: walk a compiled plan back to its sources.
 //!
-//! [`column_lineage`] walks `compiled.dag()` in topological order and, for every
+//! [`column_lineage_external`] walks `compiled.dag()` in topological order and, for every
 //! output (sink) dataset, computes two kinds of OpenLineage column lineage:
 //!
 //! - **DIRECT** (value-derivation): for each output column, the **Source**
 //!   dataset columns its *value* is derived from, in
 //!   [`ColumnLineageDatasetFacet::fields`].
 //! - **INDIRECT** (influence): the Source columns that influence the dataset as a
-//!   whole — filtering (Route / Cull), joining (Combine), grouping (Aggregation),
+//!   whole — filtering (Route / Cull / inline CXL), joining (Combine), grouping (Aggregation),
 //!   sorting (Sort), conditional reshaping (Reshape `when:`) — collected once in
 //!   [`ColumnLineageDatasetFacet::dataset`].
 //!
 //! External dataset identity comes from an explicit
-//! [`LineageIdentityContext`](crate::logical_identity::LineageIdentityContext);
-//! the legacy path resolver is isolated to the local diagnostic entry point.
+//! [`LineageIdentityContext`].
+//! The legacy path resolver is isolated to the local diagnostic entry point.
 //! Value derivation and influence are read off each operator's retained
 //! typed/compiled program. A **multi-record** flat-file source splits per record
 //! type: each record type declares its own columns, so each becomes its own
 //! logical dataset (`<base>#<id>`) inheriting the source's bound identity, and
 //! column lineage is attributed per record type rather than to the one flat
-//! superset dataset (see [`seed_multi_record_source`]).
+//! superset dataset (see `seed_multi_record_source`).
 //!
 //! Because topo order processes every upstream node first, the working maps store
 //! terminals already resolved back to a Source dataset column — never an
@@ -48,10 +48,9 @@
 //! sources whose envelope actually declares the section (`declared_doc_sections`),
 //! so a multi-source fan-in never emits a false edge to a source whose document
 //! cannot carry it. The same DIRECT rule covers a `$doc` read inside an Aggregate
-//! emit (the read survives in the post-extraction residual). A `$doc` read inside
-//! an influence predicate — a Route condition, a Cull `drop_group_when`, or a
-//! Combine `where:` — instead surfaces as INDIRECT influence on those same feeding
-//! sources (`FILTER` for Route / Cull, `JOIN` for Combine).
+//! emit. A Route condition, a Cull decision or an inline Transform, Combine
+//! or Aggregate filter contributes INDIRECT FILTER influence. A Combine
+//! `where:` predicate contributes INDIRECT JOIN influence.
 //!
 //! ## Subtype model
 //!
@@ -65,7 +64,7 @@
 //!
 //! - A column-grain `$doc` read is attributed (as DIRECT) in a Transform
 //!   projection, a Combine body, a Composition body, and an Aggregate emit, and
-//!   (as INDIRECT influence) in a Route / Cull / Combine `where:` predicate. Two
+//!   as INDIRECT influence in the predicates and filters listed above. Two
 //!   `$doc` cases remain unattributed: a whole-section echo (`*_from_doc`) at
 //!   document grain (no output column or CXL expression); and any `$doc` reference
 //!   in a Reshape rule — the planner rejects those outright (`bind_reshape`'s E200
@@ -79,9 +78,7 @@
 //!   multi-record sources are unaffected.
 //! - A `match: collect` combine (no projection body) is resolved coarsely.
 //! - INDIRECT influence covers the predicate / grouping / sort surfaces above (for
-//!   record columns, plus `$doc` terms in the Route / Cull / Combine predicates);
-//!   an aggregate's pre-aggregation row `filter` and a Transform-inline `filter`
-//!   are not (yet) attributed as influence.
+//!   record columns and the supported envelope reads described above).
 //! - Constant and `count(*)` columns (no source input) are omitted from `fields`.
 //! - Engine-stamped columns (`$ck.*` / `$meta.*` / `$source.*` / `$widened`) are
 //!   skipped, mirroring the default-writer strip.
@@ -184,10 +181,9 @@ pub fn column_lineage_local_diagnostic_paths(
 
 /// Build lineage with an explicit, prevalidated external identity context.
 ///
-/// Unlike [`column_lineage`], this production path never receives a base
-/// directory and cannot derive or hash a source/output path. Every emitted
-/// source and output must have one exact context binding, keyed by the node's
-/// [qualified name](qualified_node).
+/// This production path never receives a base directory. Every emitted source
+/// and output needs one exact context binding keyed by its qualified node name.
+/// See [`column_lineage_local_diagnostic_paths`] for local inspection.
 pub fn column_lineage_external(
     compiled: &CompiledPlan,
     identities: &LineageIdentityContext,
@@ -1505,6 +1501,22 @@ fn collect_field_emits(
                 );
                 env.insert(name.to_string(), resolved);
             }
+            Statement::Filter { predicate, .. } => {
+                // Resolve in the same lexical environment as an emit, but
+                // a predicate only determines which rows survive.
+                let mut reads = ResolvedExprLineage::default();
+                resolve_expr_role(
+                    predicate,
+                    ExprRole::Indirect(IndirectSub::Filter),
+                    Subtype::Transformation,
+                    env,
+                    resolve_unbound,
+                    doc_sources,
+                    declared_sections,
+                    &mut reads,
+                );
+                merge_influence(nested_influence, reads.influence);
+            }
             Statement::Emit {
                 name,
                 expr,
@@ -1782,7 +1794,22 @@ fn resolve_expr_role(
             recurse(receiver, role, out);
             recurse(index, role, out);
         }
-        Expr::Closure { body, .. } => recurse(body, role, out),
+        Expr::Closure { param, body, .. } => {
+            // The receiver already contributes its lineage. The element
+            // parameter can shadow an unrelated column of the same name.
+            let mut inner = env.clone();
+            inner.insert(param.to_string(), ResolvedExprLineage::default());
+            resolve_expr_role(
+                body,
+                role,
+                local,
+                &inner,
+                resolve_unbound,
+                doc_sources,
+                declared_sections,
+                out,
+            );
+        }
         Expr::Literal { .. }
         | Expr::FieldRef { .. }
         | Expr::QualifiedFieldRef { .. }
@@ -2644,6 +2671,25 @@ fn node_indirect_influence(
         }
         PlanNode::Aggregation { compiled, .. } => {
             let up = single_upstream(dag, idx);
+            if let Some(filter) = &compiled.pre_agg_filter {
+                for col in clinker_plan::plan::predicate_support::inline_filter_support(node) {
+                    add_upstream_influence(
+                        &mut inf,
+                        upstream_col(lineage, up, &col),
+                        IndirectSub::Filter,
+                    );
+                }
+                // The column query deliberately excludes envelope reads.
+                let mut paths = Vec::new();
+                collect_doc_paths_in_expr(filter, &mut paths);
+                add_doc_influence(
+                    &mut inf,
+                    &paths,
+                    node_doc_srcs,
+                    declared_sections,
+                    IndirectSub::Filter,
+                );
+            }
             for col in &compiled.group_by_fields {
                 add_upstream_influence(
                     &mut inf,
@@ -4948,6 +4994,21 @@ nodes:
                 direct(src, "$doc.Head.fx_rate", Aggregation),
                 direct(src, "amount", Aggregation),
             ],
+        );
+
+        // The same envelope field can also decide which rows contribute.
+        let filtered = lineage_of(&yaml.replace(
+            "emit region = region",
+            "filter $doc.Head.fx_rate > 0\n        emit region = region",
+        ));
+        let output = only_output(&filtered);
+        assert_eq!(&output.facet.fields, fields);
+        assert_eq!(
+            output.facet.dataset,
+            vec![
+                indirect(src, "$doc.Head.fx_rate", &[TransformationSubtype::Filter]),
+                indirect(src, "region", &[TransformationSubtype::GroupBy]),
+            ]
         );
     }
 

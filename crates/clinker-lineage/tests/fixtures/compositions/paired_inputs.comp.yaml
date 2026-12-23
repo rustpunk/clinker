@@ -1,0 +1,13 @@
+_compose:
+  name: paired_inputs
+  inputs:
+    a: {schema: [{name: amount, type: int}]}
+    b: {schema: [{name: amount, type: int}]}
+  outputs: {out: nested}
+  config_schema: {}
+nodes:
+  - type: composition
+    name: nested
+    input: a
+    use: ./amount_lookup.comp.yaml
+    inputs: {x: b, y: a}
