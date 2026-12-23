@@ -347,6 +347,47 @@ impl CompiledPlan {
         Ok(boundary)
     }
 
+    /// Explicit profile metadata in this exact invocation. An absent or
+    /// ambiguous address never falls back to a sibling with the same name.
+    /// Hosts must filter the result to fields authorized for display.
+    pub fn debug_field_roles(
+        &self,
+        address: &AuthoredNodeAddress,
+    ) -> std::collections::BTreeMap<String, clinker_format::FieldRole> {
+        let mut scope = Scope::root(self);
+        for call in address.call_path() {
+            let Some(child) = scope
+                .find(call)
+                .ok()
+                .and_then(|idx| scope.child(&scope.graph[idx]))
+            else {
+                return Default::default();
+            };
+            scope = child;
+        }
+        let name = address.node_name();
+        if scope.find(name).is_err() {
+            return Default::default();
+        }
+        if let Some(body) = scope.body {
+            return body
+                .replay_material
+                .as_ref()
+                .and_then(|material| material.field_roles.get(name))
+                .cloned()
+                .unwrap_or_default();
+        }
+        if let Some(schema) = self.bound_schemas().get(name) {
+            return schema.field_roles();
+        }
+        self.config()
+            .nodes
+            .iter()
+            .find(|n| n.value.name() == name)
+            .map(|n| n.value.field_roles())
+            .unwrap_or_default()
+    }
+
     /// Resolve an authored location and verify any requested port on this plan.
     pub fn resolve_debug_boundary(
         &self,

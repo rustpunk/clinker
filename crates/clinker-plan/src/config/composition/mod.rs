@@ -311,6 +311,33 @@ impl CompositionFile {
         ))
     }
 
+    // Debug replay needs to separate the edited operator from its enclosing
+    // contract. Keep fingerprints and sparse role declarations, never another YAML tree.
+    #[cfg(feature = "debugger")]
+    pub(crate) fn replay_material(&self) -> Option<crate::plan::composition_body::ReplayMaterial> {
+        let mut nodes = IndexMap::with_capacity(self.nodes.len());
+        for node in &self.nodes {
+            let mut value = serde_json::to_value(&node.value).ok()?;
+            strip_node_deployment_locators(&mut value);
+            let digest = hash_semantic_json(&value);
+            if nodes.insert(node.value.name().to_owned(), digest).is_some() {
+                return None;
+            }
+        }
+        Some(crate::plan::composition_body::ReplayMaterial {
+            signature: hash_semantic_json(&semantic_signature(&self.signature)),
+            field_roles: self
+                .nodes
+                .iter()
+                .filter_map(|node| {
+                    let roles = node.value.field_roles();
+                    (!roles.is_empty()).then(|| (node.value.name().to_owned(), roles))
+                })
+                .collect(),
+            nodes,
+        })
+    }
+
     /// BLAKE3 of this composition's execution meaning: the typed contract
     /// and the typed body as they stand right now, excluding deployment
     /// locators, spans, and description text.

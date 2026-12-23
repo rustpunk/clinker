@@ -1682,6 +1682,10 @@ fn bind_call(
     // schema file they name, and the identity has to be of the body that
     // binds, not the body the file spelled.
     bound_body.semantic_digest = body_file.semantic_digest();
+    #[cfg(feature = "debugger")]
+    {
+        bound_body.replay_material = body_file.replay_material().map(Box::new);
+    }
     bound_body.resource_bindings = call_resources.clone();
     bound_body.source_instances = source_instances;
     bound_body.graph = body_graph;

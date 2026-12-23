@@ -503,6 +503,50 @@ mod cuts {
     }
 
     #[test]
+    fn nested_record_replay_separates_the_selected_operator_from_its_ancestors() {
+        use Compatibility::*;
+        let body = INNER
+            .replace(
+                "  - type: transform",
+                r#"  - type: transform
+    name: adjust
+    input: inp
+    config: { cxl: 'emit amount = amount + 2' }
+  - type: transform"#,
+            )
+            .replace(
+                "    input: inp\n    config:\n",
+                "    input: adjust\n    config:\n",
+            );
+        let plan = compile_with_inner(PIPELINE, &body);
+        let vars = EffectiveRuntimeVariables::default();
+        let policy = inputs();
+        let observed = plan.debug_observation_identity(&vars).unwrap();
+        let mut base = request(&observed, &vars, &policy, shape("first"), Phase::After);
+        base.capture = Capture::Record;
+        let original = plan.preview_cut(base).unwrap();
+        assert_eq!(names(&original), ["orders", "adjust", "shape"]);
+        let edit = body.replace("cxl: emit amount = amount", "cxl: emit amount = amount + 1");
+        for (inner, expected) in [
+            (edit.clone(), EditedTarget),
+            (edit.replace("amount + 2", "amount + 3"), Recapture),
+            (edit.replace("name: inner", "name: changed"), Recapture),
+            (format!("# formatting only\n{body}"), Unchanged),
+        ] {
+            let fresh = compile_with_inner(PIPELINE, &inner);
+            let identity = fresh.debug_observation_identity(&vars).unwrap();
+            let mut req = request(&identity, &vars, &policy, shape("first"), Phase::After);
+            req.capture = Capture::Record;
+            let cut = fresh.preview_cut(req).unwrap();
+            assert_eq!(cut.compare_record_plan(&original), expected);
+            assert_eq!(
+                cut.replay_fragment(&original).is_ok(),
+                expected == EditedTarget
+            );
+        }
+    }
+
+    #[test]
     fn ingress_follows_nested_call_bindings_without_running_siblings() {
         let plan = compile(PIPELINE);
         let vars = Default::default();
@@ -940,4 +984,73 @@ fn membership_requires_unique_ports_and_closed_unambiguous_rows() {
         row: Some(row),
     });
     assert_eq!(node.field_membership(None, "amount"), None);
+}
+
+#[test]
+fn field_roles_resolve_only_in_the_requested_call_path() {
+    use clinker_plan::config::FieldRole;
+    let plan = compile_with_inner(
+        &PIPELINE.replace("amount, type: int", "amount, type: int, role: identifier"),
+        &INNER.replace(
+            "name: shape",
+            "name: shape\n    field_roles: {amount: measure}",
+        ),
+    );
+    let root = AuthoredNodeAddress::new(&[], "orders");
+    assert_eq!(
+        plan.debug_field_roles(&root)["amount"],
+        FieldRole::Identifier
+    );
+    for call in ["first", "second"] {
+        assert_eq!(
+            plan.debug_field_roles(&shape(call).address)["amount"],
+            FieldRole::Measure
+        );
+    }
+    assert!(plan.debug_field_roles(&shape("absent").address).is_empty());
+    assert!(
+        plan.debug_field_roles(&AuthoredNodeAddress::new(&[], "shape"))
+            .is_empty()
+    );
+}
+
+#[test]
+fn sibling_bodies_with_identical_leaf_names_keep_distinct_roles() {
+    use clinker_plan::config::FieldRole;
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path();
+    let bodies = root.join("compositions");
+    std::fs::create_dir(&bodies).unwrap();
+    std::fs::create_dir(root.join("pipelines")).unwrap();
+    let mut yaml = PIPELINE.to_owned();
+    for (call, role) in [("first", "identifier"), ("second", "category")] {
+        yaml = yaml.replacen(
+            "../compositions/outer.comp.yaml",
+            &format!("../compositions/{call}.comp.yaml"),
+            1,
+        );
+        let wrapper = OUTER
+            .replace("name: outer", &format!("name: {call}"))
+            .replace("./inner.comp.yaml", &format!("./inner_{call}.comp.yaml"));
+        std::fs::write(bodies.join(format!("{call}.comp.yaml")), wrapper).unwrap();
+        let child = INNER
+            .replace("name: inner", &format!("name: inner_{call}"))
+            .replace(
+                "name: shape",
+                &format!("name: shape\n    field_roles: {{amount: {role}}}"),
+            );
+        std::fs::write(bodies.join(format!("inner_{call}.comp.yaml")), child).unwrap();
+    }
+    let plan = parse_config(&yaml)
+        .unwrap()
+        .compile(&CompileContext::with_pipeline_dir(root, "pipelines"))
+        .unwrap();
+    assert_eq!(
+        plan.debug_field_roles(&shape("second").address)["amount"],
+        FieldRole::Category
+    );
+    assert_eq!(
+        plan.debug_field_roles(&shape("first").address)["amount"],
+        FieldRole::Identifier
+    );
 }

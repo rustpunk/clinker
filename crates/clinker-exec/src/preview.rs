@@ -289,6 +289,14 @@ impl Program {
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
     }
+    /// Declared profile roles at an exact invocation. Authorize field names
+    /// before including any resulting metadata in a display projection.
+    pub fn field_roles(
+        &self,
+        address: &AuthoredNodeAddress,
+    ) -> std::collections::BTreeMap<String, clinker_plan::config::FieldRole> {
+        self.plan.debug_field_roles(address)
+    }
     /// Discover invocation-scoped nodes, ordered ports and local requirements.
     pub fn boundaries(&self) -> Vec<Boundary<'_>> {
         self.plan.debug_boundaries()

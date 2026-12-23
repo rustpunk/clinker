@@ -90,12 +90,15 @@ pub struct NodeHeader {
     pub input: Spanned<NodeInput>,
     #[serde(default, rename = "_notes")]
     pub notes: Option<serde_json::Value>,
+    /// Explicit output field interpretations, keyed by exposed field name.
+    #[serde(default)]
+    pub field_roles: IndexMap<String, clinker_format::FieldRole>,
 }
 
 impl Serialize for NodeHeader {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut state = s.serialize_struct("NodeHeader", 4)?;
+        let mut state = s.serialize_struct("NodeHeader", 5)?;
         state.serialize_field("name", &self.name)?;
         if self.description.is_some() {
             state.serialize_field("description", &self.description)?;
@@ -107,6 +110,11 @@ impl Serialize for NodeHeader {
             state.serialize_field("_notes", &self.notes)?;
         } else {
             state.skip_field("_notes")?;
+        }
+        if !self.field_roles.is_empty() {
+            state.serialize_field("field_roles", &self.field_roles)?;
+        } else {
+            state.skip_field("field_roles")?;
         }
         state.end()
     }
@@ -140,12 +148,15 @@ pub struct CompositionHeader {
     pub input: Option<Spanned<NodeInput>>,
     #[serde(default, rename = "_notes")]
     pub notes: Option<serde_json::Value>,
+    /// Explicit output field interpretations, keyed by exposed field name.
+    #[serde(default)]
+    pub field_roles: IndexMap<String, clinker_format::FieldRole>,
 }
 
 impl Serialize for CompositionHeader {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut state = s.serialize_struct("CompositionHeader", 4)?;
+        let mut state = s.serialize_struct("CompositionHeader", 5)?;
         state.serialize_field("name", &self.name)?;
         if self.description.is_some() {
             state.serialize_field("description", &self.description)?;
@@ -160,6 +171,11 @@ impl Serialize for CompositionHeader {
             state.serialize_field("_notes", &self.notes)?;
         } else {
             state.skip_field("_notes")?;
+        }
+        if !self.field_roles.is_empty() {
+            state.serialize_field("field_roles", &self.field_roles)?;
+        } else {
+            state.skip_field("field_roles")?;
         }
         state.end()
     }
@@ -181,12 +197,15 @@ pub struct MergeHeader {
     pub inputs: Vec<Spanned<NodeInput>>,
     #[serde(default, rename = "_notes")]
     pub notes: Option<serde_json::Value>,
+    /// Explicit output field interpretations, keyed by exposed field name.
+    #[serde(default)]
+    pub field_roles: IndexMap<String, clinker_format::FieldRole>,
 }
 
 impl Serialize for MergeHeader {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::{SerializeSeq, SerializeStruct};
-        let mut state = s.serialize_struct("MergeHeader", 4)?;
+        let mut state = s.serialize_struct("MergeHeader", 5)?;
         state.serialize_field("name", &self.name)?;
         if self.description.is_some() {
             state.serialize_field("description", &self.description)?;
@@ -209,6 +228,11 @@ impl Serialize for MergeHeader {
             state.serialize_field("_notes", &self.notes)?;
         } else {
             state.skip_field("_notes")?;
+        }
+        if !self.field_roles.is_empty() {
+            state.serialize_field("field_roles", &self.field_roles)?;
+        } else {
+            state.skip_field("field_roles")?;
         }
         state.end()
     }
@@ -240,12 +264,15 @@ pub struct CombineHeader {
     pub input: IndexMap<String, Spanned<NodeInput>>,
     #[serde(default, rename = "_notes")]
     pub notes: Option<serde_json::Value>,
+    /// Explicit output field interpretations, keyed by exposed field name.
+    #[serde(default)]
+    pub field_roles: IndexMap<String, clinker_format::FieldRole>,
 }
 
 impl Serialize for CombineHeader {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::{SerializeMap, SerializeStruct};
-        let mut state = s.serialize_struct("CombineHeader", 4)?;
+        let mut state = s.serialize_struct("CombineHeader", 5)?;
         state.serialize_field("name", &self.name)?;
         if self.description.is_some() {
             state.serialize_field("description", &self.description)?;
@@ -268,6 +295,11 @@ impl Serialize for CombineHeader {
             state.serialize_field("_notes", &self.notes)?;
         } else {
             state.skip_field("_notes")?;
+        }
+        if !self.field_roles.is_empty() {
+            state.serialize_field("field_roles", &self.field_roles)?;
+        } else {
+            state.skip_field("field_roles")?;
         }
         state.end()
     }
@@ -306,12 +338,15 @@ pub struct EnvelopeHeader {
     pub trailer: Option<Spanned<NodeInput>>,
     #[serde(default, rename = "_notes")]
     pub notes: Option<serde_json::Value>,
+    /// Explicit output field interpretations, keyed by exposed field name.
+    #[serde(default)]
+    pub field_roles: IndexMap<String, clinker_format::FieldRole>,
 }
 
 impl Serialize for EnvelopeHeader {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut state = s.serialize_struct("EnvelopeHeader", 6)?;
+        let mut state = s.serialize_struct("EnvelopeHeader", 7)?;
         state.serialize_field("name", &self.name)?;
         if self.description.is_some() {
             state.serialize_field("description", &self.description)?;
@@ -333,6 +368,11 @@ impl Serialize for EnvelopeHeader {
             state.serialize_field("_notes", &self.notes)?;
         } else {
             state.skip_field("_notes")?;
+        }
+        if !self.field_roles.is_empty() {
+            state.serialize_field("field_roles", &self.field_roles)?;
+        } else {
+            state.skip_field("field_roles")?;
         }
         state.end()
     }

@@ -28,7 +28,8 @@ pub use crate::plan::index::AnalyticWindowSpec;
 pub use aggregate::*;
 pub use canonical::{CanonicalError, expand_multi_value_shorthand};
 pub use clinker_format::{
-    Column, Discriminator, RECORD_TYPE_COLUMN, RecordType, SourceSchema, StructureConstraint,
+    Column, Discriminator, FieldRole, RECORD_TYPE_COLUMN, RecordType, SourceSchema,
+    StructureConstraint,
 };
 pub use compile_context::{CompileContext, ConfigOverrides};
 pub use composition::{

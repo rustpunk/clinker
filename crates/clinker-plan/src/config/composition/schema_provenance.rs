@@ -125,6 +125,7 @@ pub fn column_attrs(col: &Column) -> Vec<(&'static str, serde_json::Value)> {
         name,
         source_name,
         ty,
+        role,
         start,
         width,
         end,
@@ -164,6 +165,7 @@ pub fn column_attrs(col: &Column) -> Vec<(&'static str, serde_json::Value)> {
         };
     }
     opt!(source_name, "source_name");
+    opt!(role, "role");
     opt!(start, "start");
     opt!(width, "width");
     opt!(end, "end");

@@ -83,6 +83,37 @@ fn producer(input: &Producer) -> Value {
     json!([input.address.render(), input.port])
 }
 
+// Follow the exact bound body at each call, even when sibling calls share
+// a file. The root call and all resolved parameter values are already in
+// semantic_material. Inside the chain include every call site and signature.
+fn nested_material(
+    plan: &CompiledPlan,
+    address: &AuthoredNodeAddress,
+) -> Result<(Value, Value), CutError> {
+    let missing = || CutError::Resolve(ResolveError::IdentityUnavailable);
+    let mut scope = Scope::root(plan);
+    let mut path = Vec::new();
+    for call in address.call_path() {
+        let idx = scope.find(call).map_err(CutError::Resolve)?;
+        if let Some(parent) = scope.body {
+            let body = parent.replay_material.as_ref().ok_or_else(missing)?;
+            path.push(json!([call, body.nodes.get(call).ok_or_else(missing)?]));
+        }
+        scope = scope.child(&scope.graph[idx]).ok_or_else(missing)?;
+        let child = scope
+            .body
+            .and_then(|b| b.replay_material.as_ref())
+            .ok_or_else(missing)?;
+        path.push(json!([call, child.signature]));
+    }
+    let target = scope
+        .body
+        .and_then(|b| b.replay_material.as_ref())
+        .and_then(|m| m.nodes.get(address.node_name()))
+        .ok_or_else(missing)?;
+    Ok((Value::Array(path), json!(target)))
+}
+
 pub(super) fn derive(
     plan: &CompiledPlan,
     request: &Request<'_>,
@@ -121,28 +152,55 @@ pub(super) fn derive(
                 .map(|terminal| producer(&terminal.producer)),
         );
     }
-    // A nested body has a single bound semantic digest. Preserve the entire
-    // observation until its call-site bindings can be projected independently.
     let nested = !target.address.call_path().is_empty();
-    let guard = nested.then(|| {
-        json!([
-            request.observed.fingerprint.digest_hex(),
-            request.observed.output_order
-        ])
-    });
+    let scoped = nested && request.capture == Capture::Record && request.phase == Phase::After;
+    let (guard, local) = if scoped {
+        let (path, local) = nested_material(plan, &target.address)?;
+        let mut ancestors = Vec::new();
+        for step in steps {
+            let address = &step.boundary.address;
+            if address != &target.address && !address.call_path().is_empty() {
+                let (chain, node) = nested_material(plan, address)?;
+                ancestors.push(json!([address.render(), chain, node]));
+            }
+        }
+        (
+            Some(json!([
+                "bound-record-v1",
+                path,
+                ancestors,
+                request.observed.output_order
+            ])),
+            local,
+        )
+    } else {
+        let guard = nested.then(|| {
+            json!([
+                request.observed.fingerprint.digest_hex(),
+                request.observed.output_order
+            ])
+        });
+        let local = plan
+            .semantic_material(
+                request.variables,
+                |name| nested || name == target.address.node_name(),
+                true,
+            )
+            .map_err(unavailable)?;
+        (guard, local)
+    };
     let upstream = plan
-        .semantic_material(request.variables, |name| nested || names.contains(name))
+        .semantic_material(
+            request.variables,
+            |name| nested || names.contains(name),
+            !scoped,
+        )
         .map_err(unavailable)?;
     let upstream = canonical_fingerprint(json!({
         "scope":"debugger.ingress.v1", "semantic":upstream,"nested":guard,
         "operators":operators, "arms":arms, "inputs":ports(&target.inputs)
     }))
     .map_err(unavailable)?;
-    let local = plan
-        .semantic_material(request.variables, |name| {
-            nested || name == target.address.node_name()
-        })
-        .map_err(unavailable)?;
     let target=canonical_fingerprint(json!({
         "scope":"debugger.target.v1", "semantic":local, "address":target.address.render(),
         "inputs":ports(&target.inputs), "outputs":ports(&target.outputs), "eligibility":target.replay

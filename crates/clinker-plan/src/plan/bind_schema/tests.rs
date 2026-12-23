@@ -835,6 +835,7 @@ fn fresh_node_name_disambiguates_collisions_in_scope() {
                             inputs: Vec::new(),
                             description: None,
                             notes: None,
+                            field_roles: Default::default(),
                         },
                         config: crate::config::pipeline_node::MergeBody {
                             mode: crate::config::MergeMode::default(),

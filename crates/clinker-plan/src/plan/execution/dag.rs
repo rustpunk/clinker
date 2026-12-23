@@ -1268,6 +1268,8 @@ mod port_tag_guard_tests {
             signature_path: std::path::PathBuf::from("compositions/test.comp.yaml"),
             semantic_name: "test".to_string(),
             semantic_digest: [0; 32],
+            #[cfg(feature = "debugger")]
+            replay_material: None,
             resource_bindings: indexmap::IndexMap::new(),
             source_instances: Vec::new(),
             graph: body_graph,

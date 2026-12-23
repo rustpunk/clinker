@@ -97,6 +97,38 @@ all `numeric` declarations to concrete types before executing the pipeline.
 See [Numeric schema authoring](../ops/validation.md) and the
 [`guess` command](../ops/cli-reference.md#clinker-guess).
 
+### Optional field roles for profiling
+
+A physical integer can represent a key, a category code or a quantity. Use
+`role` when a viewer needs to distinguish those cases.
+
+```yaml
+schema:
+  - {name: sku, type: int, role: identifier}
+  - {name: region, type: int, role: category}
+  - {name: quantity, type: int, role: measure}
+```
+
+Use `identifier` to examine distinct and repeated keys, `category` to examine
+frequencies, and `measure` to examine numeric ranges and unusual values.
+For a derived field, declare its role beside the stage name.
+
+```yaml
+- type: transform
+  name: price_order
+  input: orders
+  field_roles: {subtotal: measure}
+  config:
+    cxl: emit subtotal = quantity * unit_price
+```
+
+These hints belong to the declared output. An author can assign a role at
+another stage independently. They neither cast values nor require uniqueness.
+A channel schema patch can add or modify a column role and renaming the column
+preserves it. Multi-record layouts must agree on the role for a shared name.
+Omitting these keys retains the existing YAML shape. Older readers that reject
+unknown keys need an upgrade before using the annotations.
+
 ### `long_unique` — storage hint for high-cardinality text
 
 A string column may carry an optional `long_unique: true` flag. It is an

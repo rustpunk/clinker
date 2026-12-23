@@ -539,6 +539,8 @@ struct TransformPayload {
     input: crate::yaml::Spanned<crate::config::node_header::NodeInput>,
     #[serde(default, rename = "_notes")]
     notes: Option<serde_json::Value>,
+    #[serde(default)]
+    field_roles: IndexMap<String, clinker_format::FieldRole>,
     config: TransformBody,
 }
 
@@ -550,6 +552,7 @@ impl TransformPayload {
                 description: self.description,
                 input: self.input,
                 notes: self.notes,
+                field_roles: self.field_roles,
             },
             self.config,
         )
@@ -565,6 +568,8 @@ struct AggregatePayload {
     input: crate::yaml::Spanned<crate::config::node_header::NodeInput>,
     #[serde(default, rename = "_notes")]
     notes: Option<serde_json::Value>,
+    #[serde(default)]
+    field_roles: IndexMap<String, clinker_format::FieldRole>,
     config: AggregateBody,
 }
 
@@ -576,6 +581,7 @@ impl AggregatePayload {
                 description: self.description,
                 input: self.input,
                 notes: self.notes,
+                field_roles: self.field_roles,
             },
             self.config,
         )
@@ -591,6 +597,8 @@ struct RoutePayload {
     input: crate::yaml::Spanned<crate::config::node_header::NodeInput>,
     #[serde(default, rename = "_notes")]
     notes: Option<serde_json::Value>,
+    #[serde(default)]
+    field_roles: IndexMap<String, clinker_format::FieldRole>,
     config: RouteBody,
 }
 
@@ -602,6 +610,7 @@ impl RoutePayload {
                 description: self.description,
                 input: self.input,
                 notes: self.notes,
+                field_roles: self.field_roles,
             },
             self.config,
         )
@@ -617,6 +626,8 @@ struct SinkPayload {
     input: crate::yaml::Spanned<crate::config::node_header::NodeInput>,
     #[serde(default, rename = "_notes")]
     notes: Option<serde_json::Value>,
+    #[serde(default)]
+    field_roles: IndexMap<String, clinker_format::FieldRole>,
     config: SinkBody,
 }
 
@@ -628,6 +639,7 @@ impl SinkPayload {
                 description: self.description,
                 input: self.input,
                 notes: self.notes,
+                field_roles: self.field_roles,
             },
             self.config,
         )
@@ -645,6 +657,8 @@ struct ReshapePayload {
     input: crate::yaml::Spanned<crate::config::node_header::NodeInput>,
     #[serde(default, rename = "_notes")]
     notes: Option<serde_json::Value>,
+    #[serde(default)]
+    field_roles: IndexMap<String, clinker_format::FieldRole>,
     config: ReshapeBody,
 }
 
@@ -656,6 +670,7 @@ impl ReshapePayload {
                 description: self.description,
                 input: self.input,
                 notes: self.notes,
+                field_roles: self.field_roles,
             },
             self.config,
         )
@@ -673,6 +688,8 @@ struct CullPayload {
     input: crate::yaml::Spanned<crate::config::node_header::NodeInput>,
     #[serde(default, rename = "_notes")]
     notes: Option<serde_json::Value>,
+    #[serde(default)]
+    field_roles: IndexMap<String, clinker_format::FieldRole>,
     config: CullBody,
 }
 
@@ -684,6 +701,7 @@ impl CullPayload {
                 description: self.description,
                 input: self.input,
                 notes: self.notes,
+                field_roles: self.field_roles,
             },
             self.config,
         )
@@ -705,6 +723,8 @@ struct EnvelopePayload {
     trailer: Option<crate::yaml::Spanned<crate::config::node_header::NodeInput>>,
     #[serde(default, rename = "_notes")]
     notes: Option<serde_json::Value>,
+    #[serde(default)]
+    field_roles: IndexMap<String, clinker_format::FieldRole>,
     config: EnvelopeBody,
 }
 
@@ -718,6 +738,7 @@ impl EnvelopePayload {
                 header: self.header,
                 trailer: self.trailer,
                 notes: self.notes,
+                field_roles: self.field_roles,
             },
             self.config,
         )
@@ -735,6 +756,8 @@ struct MergePayload {
     inputs: Vec<crate::yaml::Spanned<crate::config::node_header::NodeInput>>,
     #[serde(default, rename = "_notes")]
     notes: Option<serde_json::Value>,
+    #[serde(default)]
+    field_roles: IndexMap<String, clinker_format::FieldRole>,
     /// Optional on Merge — defaults to an empty `MergeBody`.
     #[serde(default)]
     config: Option<MergeBody>,
@@ -748,6 +771,7 @@ impl MergePayload {
                 description: self.description,
                 inputs: self.inputs,
                 notes: self.notes,
+                field_roles: self.field_roles,
             },
             self.config.unwrap_or_default(),
         )
@@ -765,6 +789,8 @@ struct CombinePayload {
     input: IndexMap<String, crate::yaml::Spanned<crate::config::node_header::NodeInput>>,
     #[serde(default, rename = "_notes")]
     notes: Option<serde_json::Value>,
+    #[serde(default)]
+    field_roles: IndexMap<String, clinker_format::FieldRole>,
     config: CombineBody,
 }
 
@@ -776,6 +802,7 @@ impl CombinePayload {
                 description: self.description,
                 input: self.input,
                 notes: self.notes,
+                field_roles: self.field_roles,
             },
             self.config,
         )
@@ -794,6 +821,8 @@ struct CompositionPayload {
     input: Option<crate::yaml::Spanned<crate::config::node_header::NodeInput>>,
     #[serde(default, rename = "_notes")]
     notes: Option<serde_json::Value>,
+    #[serde(default)]
+    field_roles: IndexMap<String, clinker_format::FieldRole>,
     #[serde(rename = "use")]
     r#use: PathBuf,
     #[serde(default)]
@@ -832,6 +861,7 @@ impl CompositionPayload {
                 description: self.description,
                 input: self.input,
                 notes: self.notes,
+                field_roles: self.field_roles,
             },
             r#use: self.r#use,
             inputs: self.inputs,
@@ -1035,6 +1065,28 @@ impl PipelineNode {
             PipelineNode::Combine { header, .. } => &header.name,
             PipelineNode::Envelope { header, .. } => &header.name,
         }
+    }
+
+    /// Explicit field roles for profiling this stage. Resolve these once
+    /// per schema, outside the row path. Lineage inheritance is separate.
+    pub fn field_roles(&self) -> std::collections::BTreeMap<String, clinker_format::FieldRole> {
+        let roles = match self {
+            Self::Source { config, .. } => return config.schema.field_roles(),
+            Self::Transform { header, .. }
+            | Self::Aggregate { header, .. }
+            | Self::Route { header, .. }
+            | Self::Sink { header, .. }
+            | Self::Reshape { header, .. }
+            | Self::Cull { header, .. } => &header.field_roles,
+            Self::Merge { header, .. } => &header.field_roles,
+            Self::Combine { header, .. } => &header.field_roles,
+            Self::Envelope { header, .. } => &header.field_roles,
+            Self::Composition { header, .. } => &header.field_roles,
+        };
+        roles
+            .iter()
+            .map(|(field, role)| (field.clone(), *role))
+            .collect()
     }
 
     /// Name of the upstream consumer-side input, when the variant has
@@ -2656,6 +2708,7 @@ nodes:
             description: None,
             input: input_map,
             notes: None,
+            field_roles: IndexMap::new(),
         };
         let body = CombineBody {
             where_expr: CxlSource::unspanned("a.id == b.id"),
@@ -3315,6 +3368,49 @@ nodes:
                 );
             }
             other => panic!("round-trip changed the variant: {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod field_role_tests {
+    use super::*;
+    use clinker_format::FieldRole;
+
+    #[test]
+    fn field_role_roundtrip_and_closed_vocabulary() {
+        let source = "type: source\nname: orders\nconfig: {name: orders, type: csv, path: orders.csv, schema: [{name: sku, type: int, role: identifier}]}";
+        let stage = "type: transform\nname: enrich\ninput: orders\nfield_roles: {region: category, total: measure}\nconfig: {cxl: 'emit total = sku'}";
+        for (text, field, role) in [
+            (source, "sku", FieldRole::Identifier),
+            (stage, "total", FieldRole::Measure),
+            (stage, "region", FieldRole::Category),
+        ] {
+            let node: PipelineNode = crate::yaml::from_str(text).unwrap();
+            assert_eq!(node.field_roles().get(field).copied(), Some(role));
+            assert_eq!(node.field_roles().get("undeclared"), None);
+            let json = serde_json::to_value(node).unwrap();
+            let parsed: PipelineNode = serde_json::from_value(json).unwrap();
+            assert_eq!(parsed.field_roles().get(field).copied(), Some(role));
+        }
+        for invalid in [
+            source.replace("identifier", "histogram"),
+            stage.replace("category", "histogram"),
+        ] {
+            assert!(crate::yaml::from_str::<PipelineNode>(&invalid).is_err());
+        }
+        for legacy in [
+            source.replace(", role: identifier", ""),
+            stage.replace("field_roles: {region: category, total: measure}\n", ""),
+        ] {
+            let parsed: PipelineNode = crate::yaml::from_str(&legacy).unwrap();
+            assert!(!serde_json::to_string(&parsed).unwrap().contains("\"role"));
+            assert!(
+                serde_json::to_value(parsed)
+                    .unwrap()
+                    .get("field_roles")
+                    .is_none()
+            );
         }
     }
 }

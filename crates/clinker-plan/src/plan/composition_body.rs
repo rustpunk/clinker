@@ -13,6 +13,16 @@ use crate::config::composition::ResourceBinding;
 use super::deferred_region::{DeferredRegion, ParentContinuation};
 use super::execution::{CompiledSourceInstance, PlanEdge, PlanNode};
 
+/// Per-call fingerprints for checked debugger replay after composition binding.
+#[cfg(feature = "debugger")]
+#[derive(Debug, Clone)]
+pub struct ReplayMaterial {
+    pub(crate) signature: [u8; 32],
+    pub(crate) nodes: IndexMap<String, [u8; 32]>,
+    pub(crate) field_roles:
+        IndexMap<String, std::collections::BTreeMap<String, clinker_format::FieldRole>>,
+}
+
 /// Opaque handle into `CompileArtifacts.composition_bodies`. Each
 /// `PipelineNode::Composition` in `CompiledPlan` carries one of these
 /// pointing at its bound body.
@@ -115,6 +125,10 @@ pub struct BoundBody {
     /// were folded in, excluding deployment-only locators. Two call sites
     /// of one file differ here when a channel patched one of them.
     pub semantic_digest: [u8; 32],
+
+    /// Absent when the debugger cannot identify every authored operator.
+    #[cfg(feature = "debugger")]
+    pub replay_material: Option<Box<ReplayMaterial>>,
 
     /// Secret-free logical resource bindings for this call site.
     ///
@@ -270,6 +284,8 @@ impl BoundBody {
             signature_path,
             semantic_name: String::new(),
             semantic_digest: [0; 32],
+            #[cfg(feature = "debugger")]
+            replay_material: None,
             resource_bindings: IndexMap::new(),
             source_instances: Vec::new(),
             graph: DiGraph::new(),

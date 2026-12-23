@@ -207,6 +207,9 @@ pub struct ColumnPatch {
     /// CXL type. Required for `add`; on `modify`, retypes the column.
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub ty: Option<Type>,
+    /// Profiling role of the exposed column.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<FieldRole>,
     /// Physical source column read FROM (see [`Column::source_name`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_name: Option<String>,
@@ -327,6 +330,7 @@ impl<'de> Deserialize<'de> for SchemaColumnOp {
             // would disable that check and drop saphyr spans).
             #[serde(rename = "type")]
             ty: Option<Type>,
+            role: Option<FieldRole>,
             source_name: Option<String>,
             start: Option<usize>,
             width: Option<usize>,
@@ -355,6 +359,7 @@ impl<'de> Deserialize<'de> for SchemaColumnOp {
             fn modify_leaf(self) -> ColumnPatch {
                 ColumnPatch {
                     ty: self.ty,
+                    role: self.role,
                     source_name: self.source_name,
                     start: self.start,
                     width: self.width,
@@ -1356,6 +1361,7 @@ fn apply_column_patch(
     set!(default, "default");
     set!(coerce, "coerce");
     set!(allowed_values, "enum");
+    set!(role, "role");
     set!(long_unique, "long_unique");
     set!(multiple, "multiple");
     set!(fields, "fields");
@@ -2094,6 +2100,28 @@ nodes:
             .iter()
             .find(|c| c.name == name)
             .expect("column present")
+    }
+
+    #[test]
+    fn field_role_survives_channel_add_modify_and_rename() {
+        let mut config = csv_pipeline();
+        apply(&mut config, "src", patch_from_yaml(
+            "schema:\n  cust_id: { role: identifier }\n  region: { add: { type: int, role: category } }\n",
+        )).unwrap();
+        apply(
+            &mut config,
+            "src",
+            patch_from_yaml("schema:\n  cust_id: { rename: customer_id }\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            column_named(&config, "customer_id").role,
+            Some(FieldRole::Identifier)
+        );
+        assert_eq!(
+            column_named(&config, "region").role,
+            Some(FieldRole::Category)
+        );
     }
 
     #[test]

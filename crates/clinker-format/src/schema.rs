@@ -110,6 +110,19 @@ pub struct FixedWidthCountField {
     pub width: usize,
 }
 
+/// Author-declared interpretation for field profiling. This metadata never
+/// changes physical extraction, value coercion, or the runtime record.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FieldRole {
+    /// A key or label whose numeric distance has no meaning.
+    Identifier,
+    /// A discrete set of classes, including numeric codes.
+    Category,
+    /// A numeric quantity with meaningful ranges and differences.
+    Measure,
+}
+
 /// One declared source column — the superset of the historical format-layer
 /// `FieldDef` and CXL-layer `ColumnDecl`. Carries a single `type`
 /// ([`cxl::typecheck::Type`]) that drives both byte-level parsing and
@@ -130,6 +143,9 @@ pub struct Column {
     /// and compile-time CXL typechecking.
     #[serde(rename = "type")]
     pub ty: Type,
+    /// Optional interpretation for profiling this exposed column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<FieldRole>,
 
     // --- physical extraction (fixed-width / positional) ---
     /// Fixed-width start offset (0-based byte index).
@@ -220,6 +236,7 @@ impl Column {
             name: name.into(),
             source_name: None,
             ty,
+            role: None,
             start: None,
             width: None,
             end: None,
@@ -335,6 +352,36 @@ pub enum SourceSchema {
 }
 
 impl SourceSchema {
+    /// Declared roles of exposed columns. Multi-record layouts must agree
+    /// on the role wherever a field occurs. Resolve external schemas first.
+    pub fn field_roles(&self) -> std::collections::BTreeMap<String, FieldRole> {
+        use std::collections::BTreeMap;
+        match self {
+            Self::Columns(columns) => columns
+                .iter()
+                .filter_map(|c| Some((c.name.clone(), c.role?)))
+                .collect(),
+            Self::MultiRecord { record_types, .. } => {
+                let mut roles = BTreeMap::new();
+                for column in record_types.iter().flat_map(|record| &record.columns) {
+                    roles
+                        .entry(&column.name)
+                        .and_modify(|prior| {
+                            if *prior != column.role {
+                                *prior = None;
+                            }
+                        })
+                        .or_insert(column.role);
+                }
+                roles
+                    .into_iter()
+                    .filter_map(|(name, role)| Some((name.clone(), role?)))
+                    .collect()
+            }
+            Self::Generated(_) | Self::File(_) => BTreeMap::new(),
+        }
+    }
+
     /// The single-record column list, if this is a [`SourceSchema::Columns`].
     pub fn as_columns(&self) -> Option<&[Column]> {
         match self {

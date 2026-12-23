@@ -972,6 +972,7 @@ fn build_composition_node(
             description: None,
             input: header_input,
             notes: None,
+            field_roles: Default::default(),
         },
         r#use: use_path,
         inputs,

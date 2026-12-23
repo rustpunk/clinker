@@ -131,7 +131,7 @@ impl CompiledPlan {
         &self,
         runtime_variables: &EffectiveRuntimeVariables,
     ) -> Result<SemanticFingerprint, SemanticFingerprintError> {
-        let identity = self.semantic_material(runtime_variables, |_| true)?;
+        let identity = self.semantic_material(runtime_variables, |_| true, true)?;
         canonical_fingerprint(identity)
     }
 
@@ -141,6 +141,7 @@ impl CompiledPlan {
         &self,
         runtime_variables: &EffectiveRuntimeVariables,
         include: impl Fn(&str) -> bool,
+        whole_bodies: bool,
     ) -> Result<serde_json::Value, SemanticFingerprintError> {
         let nodes = self
             .config()
@@ -159,6 +160,7 @@ impl CompiledPlan {
         let mut composition_bodies = self
             .composition_bodies()
             .iter()
+            .filter(|_| whole_bodies)
             .map(|(id, body)| {
                 serde_json::json!({
                     "ordinal": id.0,
