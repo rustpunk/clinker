@@ -39,6 +39,10 @@ Representative code and manifest evidence cited by those docs includes:
 
 ## Entries
 
+### Filtered pairs in a paused Combine
+
+The optional debugger exposes one-based driver and lookup positions for matched pairs removed by a join body filter. Complete retained inputs distinguish repeated source records by event. The original count query remains independent. See the finite preview guide for authorization and bounds.
+
 ### Pipeline variable lineage for editors
 
 `crates/clinker-lineage/src/builder/variables.rs` derives authoring evidence
@@ -598,3 +602,67 @@ Reshape and Cull in the finite preview now call the shared hard-limit check duri
 - Grouped debugger partitions now start with a compact page for short frames and can use one intermediate page for small overflows. Reclaim releases each page by its actual allocation size. Ordinary capture pages retain the same allocation size on 64-bit hosts.
 
 - Sealed debugger batches now check spill capacity before moving a read cursor. When quota prevents a replay, the previous join and downstream output remain available. Spill accounting distinguishes reserved capacity from bytes written.
+
+- The optional preview API can inspect the ordered input to a captured single-input operator. The retained session keeps one optional forwarded port index. Inspection streams the existing authenticated frames through the bounded display projection. No operator executes and no additional record collection, lineage edge or execution span is created.
+
+- Opt-in multi-input preview retention moves sealed producer streams into the original capture at final consumption. Aliases share the same pages. The shared ledger charges handles and spool metadata, and existing page reclamation and spill limits continue through release. Projection adds no operator, row routing, lineage change or execution lifecycle. Ordinary captures and replay results retain output only.
+
+### Retain typed transform outcomes for authorized inspection
+
+Private debugger frames now use version 2. A rejection carries a fixed category derived from the typed evaluation error alongside its private message. Reusing earlier stages preserves that category. Selection::inspect_outcomes permits a host that separately authorized causes and source associations to request a bounded transform display. Rejected events stay restricted. Ordinary readers omit reasons. The feature remains optional and offline.
+
+### Compare unchanged retained targets
+
+The optional debugger exposes Selection::compare for a fresh comparison at a pause point even when only a later stage changed. Cut::comparison_fragment permits Unchanged and EditedTarget with the same after-phase record, limits, layout and dependency checks. Cut::replay_fragment and Selection::replay still require EditedTarget. Both paths authenticate the original, reproduce all target outcomes, then dispatch the candidate using the retained inputs and original lease. Comparing a target does not qualify any downstream execution.
+
+### Preserve finite multi-source transform outcomes
+
+The optional debugger accounts for filtered and rejected transform inputs in the execution digest and event and byte budgets. Only a selected target retains these outcomes for inspection. Intermediate streams and retained ingress contain emitted records only. Under continue, a rejection stores the classified reason with an empty diagnostic. Fail-fast still ends capture. MultiCapture::inspect_outcomes requires host authorization for reasons and parent identities. Other inspection methods retain their row-only contract. MultiCapture::is_group_target distinguishes compiled Reshape and Cull targets from transforms when the same field grants cover several stages.
+
+### Route rejection evidence
+
+The debugger feature exposes Selection::inspect_route_failures and MultiCapture::inspect_route_failures for whole-route captures after evaluation. Hosts must separately authorize failure reasons and driver identities across the route. The projection carries a closed reason and one-based driving input, plus source name for merged inputs. It omits terminal, lookup, cells and diagnostic text. The private zero port of a rejection never establishes destination membership. Under continue, failed multi-source route decisions consume the same digest and event and byte budgets as other outcomes and never enter a consumer stream. Fail-fast still aborts the capture.
+
+### Bounded transcript restoration
+
+The optional debugger counts entries and value atoms during frame validation. Borrowed iterators carry remaining counts so restoring a retained input can check schema width and the combined field and private variable budget before allocating a row. Counts include containers and map keys. The serialized format is unchanged.
+
+### Exact lookup events in a retained join
+
+The optional debugger advances private frames to version 3. A matched Combine row retains both source identities and both immediate parent positions, including when the build side contains multiple emissions from the same source row. The display version stays unchanged. An explicitly authorized retained join can link complete original input and output pages by position. Raw sequences never enter the display. This concerns observed debug events only. Compiled field lineage, production outcomes and telemetry are unchanged.
+
+### Named Combine debugger inputs
+
+With the debugger feature, direct Combine inputs can be selected by compiled alias, including inside repeated composition calls. Changing the alias order invalidates the earlier observation. The before-stage sample still requires every input. The optional metadata does not extend the executor's supported replay scopes.
+
+### Invocation-scoped debugger batches
+
+Nested joins and concatenations can consume bounded virtual inputs through compiled caller bindings. Retained input pages respect port visibility. Changing a binding, a crossed schema or the selected invocation invalidates reuse. Tests compare repeated calls with ordinary execution and exercise edits against the same retained inputs.
+
+### Finite batch discovery
+
+The optional preview facade distinguishes available batch operations from the classes a selection requires. Compiled setup checks join locality before input binding. Hosts can request root sources without matching executor operators. The current frame requirement is version 3.
+
+### Completion counters and driver destinations
+
+The gated preview facade exposes private whole-batch accounting independently of per-driver Route and Cull output presence. Both read the sealed target under the original access and storage limits. Storage accounting and display counts keep their existing meanings.
+
+### Per-driver Combine decisions
+
+The finite debugger offers `BatchCapability::JoinStops` for hosts authorized to inspect a driver across all participating inputs. Successful capture separates skipped misses, filtered matches and filtered null-filled misses. Existing capture methods and stored frames remain compatible.
+
+### Inline CXL filter lineage
+
+Plan consumers can request inline filter columns independently of Route, Cull and Combine WHERE predicates. OpenLineage now identifies Transform and Combine filter influences, including through local variables. Closure parameters no longer create a dependency on an unrelated source column of the same name.
+
+### Pre-aggregation filter influence
+
+The plan query and OpenLineage now include the columns controlling which rows enter an aggregate. Filter reads include local substitutions and the exporter also traces declared envelope fields.
+
+### Variable lineage between nested calls
+
+Variable lineage follows a unique first declared output between nested composition calls when every binding from that producer is bare. Named or mixed references with a missing producer port remain incomplete.
+
+### Inspect unmatched driver events
+
+RetainedJoinMisses reports the original driver position and whether Combine skipped the input, filtered the null-filled row or emitted it. It uses existing private inspection storage and leaves ordinary execution and lineage unchanged.
