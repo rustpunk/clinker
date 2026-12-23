@@ -67,11 +67,14 @@ fn encode_at(out: &mut Encoder<'_>, value: &Value, depth: usize) -> Result<(), E
     out.write(&atom)
 }
 
-pub(super) fn validate(bytes: &mut &[u8]) -> Result<(), Error> {
+pub(super) fn validate(bytes: &mut &[u8]) -> Result<usize, Error> {
     validate_at(bytes, 0)
 }
 
-fn validate_at(bytes: &mut &[u8], depth: usize) -> Result<(), Error> {
+fn validate_at(bytes: &mut &[u8], depth: usize) -> Result<usize, Error> {
+    // Each counted token consumes at least one byte, so the total is
+    // bounded by the frame, even for an invalid declared container length.
+    let mut atoms = 1;
     let atom = take::<Atom<'_>>(bytes)?;
     match atom {
         Atom::Array(count) | Atom::Map(count) => {
@@ -79,11 +82,13 @@ fn validate_at(bytes: &mut &[u8], depth: usize) -> Result<(), Error> {
                 return Err(Error::Depth);
             }
             for _ in 0..count {
-                if matches!(atom, Atom::Map(_)) && !matches!(take::<Atom<'_>>(bytes)?, Atom::Key(_))
-                {
-                    return Err(Error::Invalid);
+                if matches!(atom, Atom::Map(_)) {
+                    if !matches!(take::<Atom<'_>>(bytes)?, Atom::Key(_)) {
+                        return Err(Error::Invalid);
+                    }
+                    atoms += 1;
                 }
-                validate_at(bytes, depth + 1)?;
+                atoms += validate_at(bytes, depth + 1)?;
             }
         }
         Atom::Key(_) => return Err(Error::Invalid),
@@ -98,7 +103,7 @@ fn validate_at(bytes: &mut &[u8], depth: usize) -> Result<(), Error> {
         }
         _ => {}
     }
-    Ok(())
+    Ok(atoms)
 }
 
 // Called only after validation and a whole-row count check. A container's
@@ -174,7 +179,7 @@ mod tests {
         encode(&mut out, &Value::Null)?;
         let total = out.len();
         let mut stream = &buf[..total];
-        validate(&mut stream)?;
+        assert_eq!(validate(&mut stream)?, 13);
         assert_eq!(stream.len(), total - len);
         let mut bytes = &buf[..len];
         for expected in [

@@ -60,6 +60,7 @@ nodes:
         |text: &str| host.compile(&parse_config(text).unwrap(), &context, Default::default());
     let original = compile(yaml)?;
     let changed = compile(&yaml.replace("n * 2", "n * 3"))?;
+    let downstream = compile(&yaml.replace("name: out", "name: report"))?;
     let upstream = compile(&yaml.replace("n + 10", "n + 20"))?;
     let address = |name| AuthoredNodeAddress::new(&[], name);
     let select = |name| Selector {
@@ -69,6 +70,8 @@ nodes:
     let source = address("orders");
     let first = host.select(&original, source.clone(), select("total"), Phase::After)?;
     let second = host.select(&changed, source.clone(), select("total"), Phase::After)?;
+    let unchanged = host.select(&downstream, source.clone(), select("total"), Phase::After)?;
+    let child_only = host.select(&changed, source.clone(), select("prepare"), Phase::After)?;
     let stale = host.select(&upstream, source.clone(), select("total"), Phase::After)?;
     let earlier = host.select(&original, source.clone(), select("prepare"), Phase::After)?;
     let revised = host.select(&upstream, source.clone(), select("prepare"), Phase::After)?;
@@ -96,6 +99,53 @@ nodes:
     CALLS.take();
     let mut base = first.capture(&access, input(), &mut slot)?;
     assert_eq!(CALLS.take(), (1, 1));
+    // An unchanged target is only admissible on the comparison path.
+    assert!(matches!(
+        first.replay(&mut base, &access, &unchanged, &mut read, &mut slot),
+        Err(Error::Incompatible)
+    ));
+    assert!(matches!(
+        first.compare(&mut base, &access, &stale, &mut read, &mut slot),
+        Err(Error::Incompatible)
+    ));
+    assert_eq!(CALLS.take(), (0, 0));
+    let mut comparison = first.compare(&mut base, &access, &unchanged, &mut read, &mut slot)?;
+    assert_eq!(CALLS.take(), (0, 2));
+    let page = unchanged.inspect(
+        &mut comparison,
+        &access,
+        Display {
+            terminal: 0,
+            grants: &[Grant {
+                terminal: 0,
+                field: "n",
+            }],
+            limit: N::MIN,
+        },
+        &mut read,
+        &mut slot,
+    )?;
+    assert!(
+        std::str::from_utf8(page.json)
+            .unwrap()
+            .contains(r#""value":"24""#)
+    );
+    comparison.release();
+    let mut result = earlier.compare(&mut prior, &access, &child_only, &mut read, &mut slot)?;
+    assert_eq!(CALLS.take(), (0, 2));
+    result.release();
+    let wrong_revision = Access {
+        revision: [9; 32],
+        ..access
+    };
+    assert!(
+        first
+            .compare(&mut base, &wrong_revision, &unchanged, &mut read, &mut slot)
+            .is_err()
+    );
+    assert_eq!(CALLS.take(), (0, 0));
+    assert_eq!(read, [0; 4096]);
+    assert_eq!(slot, [0; 4096]);
     for _ in 0..2 {
         let mut edited = first.replay(&mut base, &access, &second, &mut read, &mut slot)?;
         assert_eq!(CALLS.take(), (0, 2));

@@ -15,17 +15,24 @@ use crate::{
         route_dispatch::RouteDispatch,
         transform::{bind_transform, evaluate_single_transform},
     },
-    pipeline::memory::{MemoryArbitrator, ledger::Requester},
-    preview::{Arm, Error, Limits, Snapshot},
+    pipeline::memory::{
+        MemoryArbitrator,
+        ledger::{Grant, Requester},
+    },
+    preview::{Error, Limits, Snapshot},
 };
-use clinker_plan::plan::execution::PlanNode;
+use clinker_plan::plan::{
+    PlanNodeId,
+    debugger::cut::{BatchEdge, BatchStep},
+    execution::PlanNode,
+};
 use clinker_record::Record;
-use combine_dispatch::preview::Build;
+use combine_dispatch::preview::{Build, Decisions, Observation, ProbeDecision};
 use cxl::eval::{EvalContext, FixedClock, SkipReason, StableEvalContext};
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, rc::Rc, sync::Arc};
 
 type Item = (Record, SourceRowId);
-type Streams<'p> = HashMap<(&'p str, Option<&'p str>), Rows>;
+type Streams<'p> = HashMap<(PlanNodeId, Option<&'p str>), Rows>;
 // Keep only the compiled layout alongside the private frames. No second
 // input-sized index or Vec<Record> is needed to follow a data edge.
 struct Rows {
@@ -64,9 +71,9 @@ impl Rows {
                 .get(origin.source as usize)
                 .ok_or(Error::Incompatible)?;
             let node = batch
-                .nodes
+                .steps
                 .iter()
-                .find(|n| n.name() == input.source.node_name())
+                .find(|s| &s.address == input.source)
                 .ok_or(Error::Incompatible)?;
             before_restore(&row, frame.len())?;
             let record = transcript::restore_input(
@@ -83,7 +90,7 @@ impl Rows {
             })?;
             apply(
                 record,
-                SourceRowId::new(node.id(), origin.ordinal),
+                SourceRowId::new(node.node.id(), origin.ordinal),
                 position.sequence,
                 frame,
             )
@@ -101,9 +108,25 @@ impl Rows {
             .budget
             .reserve(bytes as u64, Requester::governed())
             .map_err(|_| Error::Budget)?;
+        // Two rows with identical source identities may be distinct emissions
+        // of an earlier join. Keep their exact positions in hash insertion order.
+        let sequence_charge = batch
+            .budget
+            .reserve(
+                count
+                    .checked_mul(std::mem::size_of::<u64>())
+                    .ok_or(Error::Budget)? as u64,
+                Requester::governed(),
+            )
+            .map_err(|_| Error::Budget)?;
+        let mut sequences = Vec::new();
+        sequences
+            .try_reserve_exact(count)
+            .map_err(|_| Error::Budget)?;
         let mut rows = Vec::new();
         rows.try_reserve_exact(count).map_err(|_| Error::Budget)?;
-        self.visit(batch, |record, id, _| {
+        self.visit(batch, |record, id, sequence| {
+            sequences.push(sequence);
             charge
                 .try_grow(record.estimated_heap_size() as u64)
                 .map_err(|_| Error::Budget)?;
@@ -112,14 +135,16 @@ impl Rows {
         })?;
         Ok(Build {
             items: rows,
+            sequences,
+            sequence_charge,
             charge,
         })
     }
 }
 
 pub(crate) struct Batch<'a> {
-    pub nodes: &'a [&'a PlanNode],
-    pub arms: &'a [Arm<'a>],
+    pub strategy: clinker_plan::config::ErrorStrategy,
+    pub steps: &'a [BatchStep<'a>],
     pub inputs: &'a [&'a Snapshot<'a>],
     pub vars: indexmap::IndexMap<String, clinker_record::Value>,
     pub budget: &'a Arc<MemoryArbitrator>,
@@ -131,12 +156,54 @@ pub(crate) struct Batch<'a> {
     pub poll: &'a dyn Fn() -> Result<(), Error>,
 }
 
+// Each alias owns one handle. A shared producer retains one sealed spool
+// and its metadata charge regardless of the number of aliases.
+struct Ingress {
+    arms: Vec<Rc<(BatchPages, Grant)>>,
+    decisions: Option<Decisions>,
+    _handles: Grant,
+}
+
 pub(crate) struct Output {
+    ingress: Option<Ingress>,
     pages: Option<BatchPages>,
     pub digest: blake3::Hash,
+    pub events: u64,
+    pub frame_bytes: u64,
 }
 
 impl Output {
+    pub(crate) fn join_decisions(&self) -> Result<Option<&Decisions>, Error> {
+        Ok(self
+            .ingress
+            .as_ref()
+            .ok_or(Error::Denied)?
+            .decisions
+            .as_ref())
+    }
+
+    pub(crate) fn join_sizes(&self) -> Result<([usize; 2], usize), Error> {
+        let [left, right] = self.ingress.as_ref().ok_or(Error::Denied)?.arms.as_slice() else {
+            return Err(Error::Incompatible);
+        };
+        Ok((
+            [left.0.len()?, right.0.len()?],
+            self.pages.as_ref().ok_or(Error::Incomplete)?.len()?,
+        ))
+    }
+
+    pub(crate) fn visit_input(
+        &self,
+        index: usize,
+        visit: impl FnMut(&[u8]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.ingress
+            .as_ref()
+            .and_then(|i| i.arms.get(index))
+            .ok_or(Error::Denied)?
+            .0
+            .visit(visit)
+    }
     pub(crate) fn visit(&self, visit: impl FnMut(&[u8]) -> Result<(), Error>) -> Result<(), Error> {
         self.pages.as_ref().ok_or(Error::Incomplete)?.visit(visit)
     }
@@ -175,17 +242,64 @@ impl Meter<'_> {
         terminal: u32,
         item: Item,
         parent: Option<u64>,
-        lookup: Option<SourceRowId>,
+        lookup: Option<(SourceRowId, u64)>,
     ) -> Result<(), Error> {
+        let (record, id) = &item;
+        let origin = self.origin(*id)?;
+        let event = match lookup {
+            None => Event::Row(origin, record),
+            Some((source, sequence)) => {
+                Event::Joined(origin, self.origin(source)?, sequence, record)
+            }
+        };
+        let size = self.write(slot, terminal, parent, event)?;
+        if slot != self.target || self.retain {
+            rows.schema.get_or_insert_with(|| record.schema().clone());
+            rows.pages.append(&self.scratch[..size])?;
+        }
+        Ok(())
+    }
+
+    fn origin(&self, id: SourceRowId) -> Result<Origin, Error> {
+        Ok(Origin {
+            source: *self.sources.get(&id.source()).ok_or(Error::Incomplete)?,
+            ordinal: id.ordinal(),
+        })
+    }
+
+    fn stopped(
+        &mut self,
+        rows: &mut Rows,
+        slot: u32,
+        id: SourceRowId,
+        parent: u64,
+        cause: Option<transcript::RejectCause>,
+    ) -> Result<(), Error> {
+        let origin = self.origin(id)?;
+        // Only keep the closed reason. Diagnostics may contain input values.
+        let event = match cause {
+            None => Event::Dropped(origin),
+            Some(reason) => Event::Rejected(origin, reason, ""),
+        };
+        let size = self.write(slot, 0, Some(parent), event)?;
+        // Stops count toward replay and quotas but never enter a consumer stream.
+        if slot == self.target && self.retain {
+            rows.pages.append(&self.scratch[..size])?;
+        }
+        Ok(())
+    }
+
+    fn write(
+        &mut self,
+        slot: u32,
+        terminal: u32,
+        parent: Option<u64>,
+        event: Event<'_>,
+    ) -> Result<usize, Error> {
         (self.poll)()?;
         if self.events >= self.limits.rows.get() {
             return Err(Error::Budget);
         }
-        let (record, id) = &item;
-        let origin = Origin {
-            source: *self.sources.get(&id.source()).ok_or(Error::Incomplete)?,
-            ordinal: id.ordinal(),
-        };
         let pos = Position {
             sequence: self.events,
             // The final spool interleaves every terminal in dispatch order.
@@ -195,34 +309,21 @@ impl Meter<'_> {
             // source ordinal and any matched lookup source.
             parent,
         };
-        let event = match lookup {
-            None => Event::Row(origin, record),
-            Some(parent) => Event::Joined(
-                origin,
-                Origin {
-                    source: *self
-                        .sources
-                        .get(&parent.source())
-                        .ok_or(Error::Incomplete)?,
-                    ordinal: parent.ordinal(),
-                },
-                record,
-            ),
-        };
         let size = transcript::encode(self.scratch, pos, event).map_err(|_| Error::Budget)?;
         self.left = self.left.checked_sub(size as u64).ok_or(Error::Budget)?;
         self.hash.update(&self.scratch[..size]);
         self.events += 1;
-        if slot != self.target || self.retain {
-            rows.schema.get_or_insert_with(|| record.schema().clone());
-            rows.pages.append(&self.scratch[..size])?;
-        }
-        Ok(())
+        Ok(size)
     }
 }
 
 impl<'a> Batch<'a> {
-    pub fn run(mut self, scratch: &mut [u8]) -> Result<Output, Error> {
+    pub fn run(
+        mut self,
+        scratch: &mut [u8],
+        keep_inputs: bool,
+        mut watch: Option<&mut combine_dispatch::preview::Watch>,
+    ) -> Result<Output, Error> {
         let epoch = chrono::DateTime::UNIX_EPOCH.naive_utc();
         let empty = Arc::<str>::from("");
         let stable = StableEvalContext {
@@ -239,7 +340,7 @@ impl<'a> Batch<'a> {
         };
         let mut meter = Meter {
             sources: HashMap::new(),
-            target: u32::try_from(self.nodes.len().checked_sub(1).ok_or(Error::Incomplete)?)
+            target: u32::try_from(self.steps.len().checked_sub(1).ok_or(Error::Incomplete)?)
                 .map_err(|_| Error::Budget)?,
             retain: self.retain,
             scratch,
@@ -257,31 +358,43 @@ impl<'a> Batch<'a> {
         };
         // A bare Cull reference and its explicit main alias consume the
         // same pages. Use the same key for lookup and last-reader release.
-        let stream_key = |arm: &Arm<'a>| {
-            let port = arm.port.filter(|p| {
-                *p != "main"
-                    || !self
-                        .nodes
-                        .iter()
-                        .any(|n| matches!(n, PlanNode::Cull { .. }) && n.name() == arm.producer)
-            });
-            (arm.producer, port)
+        let stream_key = |arm: &BatchEdge<'a>| {
+            let port = arm
+                .port
+                .filter(|p| *p != "main" || !matches!(arm.producer, PlanNode::Cull { .. }));
+            (arm.producer.id(), port)
         };
         let mut streams = Streams::new();
+        let mut ingress = None;
+        let mut decisions = None;
         let mut readers = HashMap::new();
-        for arm in self.arms {
+        for arm in self.steps.iter().flat_map(|step| &step.inputs) {
             *readers.entry(stream_key(arm)).or_insert(0usize) += 1;
         }
-        for (index, node) in self.nodes.iter().copied().enumerate() {
+        for (index, step) in self.steps.iter().enumerate() {
+            let node = step.node;
             (self.poll)()?;
             let slot = u32::try_from(index).map_err(|_| Error::Budget)?;
             let name = node.name();
-            let arms = self
-                .arms
-                .iter()
-                .filter(|arm| arm.consumer == name)
-                .collect::<Vec<_>>();
-            let stream = |arm: &Arm<'a>| streams.get(&stream_key(arm)).ok_or(Error::Incomplete);
+            let arms = &step.inputs;
+            let stream = |arm: &BatchEdge<'a>| -> Result<&Rows, Error> {
+                let rows = streams.get(&stream_key(arm)).ok_or(Error::Incomplete)?;
+                // Restoring a frame checks it against the sealed stream layout.
+                // Every crossed port must accept that same unchanged layout.
+                if let Some(schema) = &rows.schema {
+                    for crossing in &arm.crossings {
+                        crate::executor::schema_check::check_input_schema(
+                            crossing.layout,
+                            schema,
+                            name,
+                            "composition",
+                            arm.producer.name(),
+                        )
+                        .map_err(|_| Error::Incompatible)?;
+                    }
+                }
+                Ok(rows)
+            };
             let mut rows = new_rows()?;
             let mut branches = HashMap::new();
             let base = EvalContext {
@@ -301,7 +414,7 @@ impl<'a> Batch<'a> {
                         .inputs
                         .iter()
                         .enumerate()
-                        .find(|(_, s)| s.source.node_name() == name)
+                        .find(|(_, s)| s.source == &step.address)
                         .ok_or(Error::Incomplete)?;
                     meter.sources.insert(
                         node.id(),
@@ -317,13 +430,13 @@ impl<'a> Batch<'a> {
                     }
                 }
                 PlanNode::Merge { output_schema, .. } => {
-                    for arm in &arms {
+                    for arm in arms {
                         stream(arm)?.visit(&self, |row, id, parent| {
                             let merged = merge_dispatch::canonical_record(
                                 output_schema,
                                 row,
                                 name,
-                                arm.producer,
+                                arm.local,
                             )
                             .map_err(|_| Error::Incompatible)?;
                             meter.push(&mut rows, slot, (merged, id), Some(parent))
@@ -332,6 +445,7 @@ impl<'a> Batch<'a> {
                 }
                 PlanNode::Combine {
                     driving_input,
+                    combine_inputs: Some(inputs),
                     build_inputs,
                     ..
                 } => {
@@ -340,18 +454,31 @@ impl<'a> Batch<'a> {
                     };
                     let side = |alias: &str| {
                         stream(
-                            arms.iter()
-                                .find(|a| a.qualifier == Some(alias))
+                            inputs
+                                .get_index_of(alias)
+                                .and_then(|i| arms.get(i))
                                 .ok_or(Error::Incomplete)?,
                         )
                     };
+                    let driver = side(driving_input)?;
                     let build = side(build)?.build(&self)?;
+                    let observation = if slot != meter.target {
+                        None
+                    } else if keep_inputs && build.items.len() <= 100 && driver.pages.len()? <= 100
+                    {
+                        Some(Observation::Retained(
+                            decisions.insert([ProbeDecision::default(); 100]),
+                        ))
+                    } else {
+                        watch.take().map(Observation::Driver)
+                    };
                     combine_dispatch::preview::probe(
                         node,
-                        |apply| side(driving_input)?.visit(&self, apply),
+                        |apply| driver.visit(&self, apply),
                         build,
                         &base,
                         self.budget,
+                        observation,
                         |item| match item {
                             None => (self.poll)(),
                             Some((item, parent, lookup)) => {
@@ -428,20 +555,36 @@ impl<'a> Batch<'a> {
                             source_row: id.ordinal(),
                             ..base
                         };
-                        for (record, status) in evaluate_single_transform(
+                        let outputs = match evaluate_single_transform(
                             &row,
                             name,
                             &mut evaluator,
                             &ctx,
                             output_schema,
-                        )
-                        .map_err(|_| Error::Execution)?
-                        {
+                        ) {
+                            Ok(outputs) => outputs,
+                            Err((_, error))
+                                if self.strategy
+                                    == clinker_plan::config::ErrorStrategy::Continue =>
+                            {
+                                return meter.stopped(
+                                    &mut rows,
+                                    slot,
+                                    id,
+                                    parent,
+                                    Some(transcript::RejectCause::classify(&error)),
+                                );
+                            }
+                            Err(_) => return Err(Error::Execution),
+                        };
+                        for (record, status) in outputs {
                             match status {
                                 Ok(()) => {
                                     meter.push(&mut rows, slot, (record, id), Some(parent))?
                                 }
-                                Err(SkipReason::Filtered) => {}
+                                Err(SkipReason::Filtered) => {
+                                    meter.stopped(&mut rows, slot, id, parent, None)?
+                                }
                                 _ => return Err(Error::Unsupported),
                             }
                         }
@@ -465,10 +608,22 @@ impl<'a> Batch<'a> {
                             source_row: id.ordinal(),
                             ..base
                         };
-                        let names = route
-                            .dispatch(&row, &ctx, clinker_plan::config::ErrorStrategy::FailFast)
+                        let names = match route
+                            .dispatch(&row, &ctx, self.strategy)
                             .map_err(|_| Error::Execution)?
-                            .map_err(|_| Error::Execution)?;
+                        {
+                            Ok(names) => names,
+                            // Dispatch is atomic even when a later inclusive predicate fails.
+                            Err(error) => {
+                                return meter.stopped(
+                                    &mut rows,
+                                    slot,
+                                    id,
+                                    parent,
+                                    Some(transcript::RejectCause::classify(&error)),
+                                );
+                            }
+                        };
                         for port in names {
                             meter.hash.update(&(port.len() as u64).to_le_bytes());
                             meter.hash.update(port.as_bytes());
@@ -499,6 +654,46 @@ impl<'a> Batch<'a> {
                 }
                 _ => return Err(Error::Unsupported),
             }
+            if keep_inputs && slot == meter.target {
+                let reserve = |bytes: usize| {
+                    self.budget
+                        .reserve(bytes as u64, Requester::governed())
+                        .map_err(|_| Error::Budget)
+                };
+                let handles = reserve(
+                    arms.len()
+                        .checked_mul(size_of::<Rc<(BatchPages, Grant)>>())
+                        .ok_or(Error::Budget)?,
+                )?;
+                let mut saved = Vec::new();
+                saved
+                    .try_reserve_exact(arms.len())
+                    .map_err(|_| Error::Budget)?;
+                for (i, arm) in arms.iter().enumerate() {
+                    (self.poll)()?;
+                    let key = stream_key(arm);
+                    let pages = if let Some(rows) = streams.remove(&key) {
+                        let charge = reserve(
+                            size_of::<(BatchPages, Grant)>()
+                                + 2 * size_of::<usize>()
+                                + BatchPages::indirect_bytes(self.root),
+                        )?;
+                        Rc::new((rows.pages, charge))
+                    } else {
+                        let prior = arms[..i]
+                            .iter()
+                            .position(|other| stream_key(other) == key)
+                            .ok_or(Error::Incomplete)?;
+                        Rc::clone(&saved[prior])
+                    };
+                    saved.push(pages);
+                }
+                ingress = Some(Ingress {
+                    arms: saved,
+                    decisions: decisions.take(),
+                    _handles: handles,
+                });
+            }
             // Drop each stream and its charge immediately after its last
             // consumer, including repeated aliases of a shared producer.
             for arm in arms {
@@ -511,11 +706,11 @@ impl<'a> Batch<'a> {
             }
             if branches.is_empty() {
                 rows.pages.seal()?;
-                streams.insert((name, None), rows);
+                streams.insert((node.id(), None), rows);
             } else {
                 for (port, branch) in branches {
                     let implicit = matches!(node, PlanNode::Cull { .. }) && port == "main";
-                    let key = (name, (!implicit).then_some(port));
+                    let key = (node.id(), (!implicit).then_some(port));
                     if readers.contains_key(&key) {
                         branch.pages.seal()?;
                         streams.insert(key, branch);
@@ -524,11 +719,14 @@ impl<'a> Batch<'a> {
             }
         }
         (self.poll)()?;
-        let target = self.nodes.last().ok_or(Error::Incomplete)?.name();
+        let target = self.steps.last().ok_or(Error::Incomplete)?.node.id();
         let output = streams.remove(&(target, None)).ok_or(Error::Incomplete)?;
         Ok(Output {
+            ingress,
             pages: self.retain.then_some(output.pages),
             digest: meter.hash.finalize(),
+            events: meter.events,
+            frame_bytes: meter.limits.bytes.get() - meter.left,
         })
     }
 }

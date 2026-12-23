@@ -60,7 +60,10 @@ pub use clinker_plan::{
 };
 pub use clinker_record::{Record, Value};
 pub use error::Error;
-pub use multi::{Arm, InputSet, MultiCapture, MultiSelection, MultiStorageReport};
+pub use multi::{
+    Arm, BatchOperation, InputSet, JoinLinks, JoinStops, MultiCapture, MultiSelection,
+    MultiStorageReport, MultiSummary,
+};
 use std::{
     num::{NonZeroU64, NonZeroUsize},
     path::Path,
@@ -89,7 +92,7 @@ pub const VERSIONS: Versions = Versions {
     frame: transcript::VERSION,
 };
 
-/// Execution classes supported by this build. Individual selections may
+/// Core record classes. See [BATCH_CAPABILITIES] for finite batches. Selections may
 /// require stronger evidence than their operator class suggests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Capability {
@@ -122,6 +125,74 @@ pub const CAPABILITIES: &[Capability] = &[
     Capability::Baseline,
     Capability::Edit,
 ];
+
+/// Optional finite batch operations. Each needs its own host authorization.
+/// Unknown extensions confer no permissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum BatchCapability {
+    /// Bind the complete set of immutable virtual inputs, including EOF.
+    VirtualInputs,
+    /// Merge in compiled concatenation order.
+    ConcatMerge,
+    /// Deterministic binary hash Combine with first or all matches.
+    BinaryHashCombine,
+    /// Resolve supported operations inside a specific invocation.
+    ScopedCalls,
+    /// Top-level Reshape or Cull with complete ordered inputs.
+    CompletePartition,
+    /// Project authorized outcomes and contributors from a sealed capture.
+    Outcomes,
+    /// Keep the selected stage's input streams for the original pause.
+    RetainedIngress,
+    /// Reproduce the original before replaying an edited batch.
+    Replay,
+    /// Extend the paused target through a compatible unary chain.
+    Downstream,
+    /// Private completion counters covering all selected terminals.
+    CompletionSummary,
+    /// Check authorized destinations for one driving input across named ports.
+    DriverDestinations,
+    /// Explain selected join decisions for one authorized driving input.
+    JoinStops,
+    /// Read exact matched pairs suppressed by the body of a paused join.
+    FilteredJoinPairs,
+    /// Read proven misses by original driver position on a paused join.
+    RetainedJoinMisses,
+}
+
+/// Build support only. Check [MultiSelection::required_capabilities] for the
+/// selected graph and check optional operations separately. Neither check
+/// substitutes for source grants, complete evidence or budget admission.
+pub const BATCH_CAPABILITIES: &[BatchCapability] = &[
+    BatchCapability::VirtualInputs,
+    BatchCapability::ConcatMerge,
+    BatchCapability::BinaryHashCombine,
+    BatchCapability::ScopedCalls,
+    BatchCapability::CompletePartition,
+    BatchCapability::Outcomes,
+    BatchCapability::RetainedIngress,
+    BatchCapability::Replay,
+    BatchCapability::Downstream,
+    BatchCapability::CompletionSummary,
+    BatchCapability::DriverDestinations,
+    BatchCapability::JoinStops,
+    BatchCapability::FilteredJoinPairs,
+    BatchCapability::RetainedJoinMisses,
+];
+
+/// What the original Combine did after it proved no lookup matched.
+/// No failed comparison or filtered matched pair is a miss.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum JoinMiss {
+    /// The join skipped the driver without running the body.
+    Skipped,
+    /// The body rejected the null-filled row with a filter.
+    Filtered,
+    /// The body emitted a row with no matching lookup event.
+    Emitted,
+}
 
 /// Finite host reservation. Reserve the operator working set, scratch
 /// buffers and two decoded rows separately. Apply a worker deadline.
@@ -443,6 +514,36 @@ impl Selection<'_> {
         )
     }
 
+    /// Inspect the ordered rows that actually entered the retained target.
+    ///
+    /// Requires an original after-stage capture of the whole single-input
+    /// operator. Authorize the input independently of every output, including
+    /// the association with the virtual source. Use terminal zero and fresh
+    /// input field grants. An input ordinal may repeat after expansion.
+    /// Reading the transcript never re-executes a preceding operator.
+    pub fn inspect_ingress<'b>(
+        &self,
+        capsule: &mut Capsule,
+        access: &Access<'_>,
+        display: Display<'_>,
+        read: &mut [u8],
+        output: &'b mut [u8],
+    ) -> Result<Page<'b>, Error> {
+        if capsule.2 != Operation::Capture {
+            read.fill(0);
+            output.fill(0);
+            return Err(Error::Denied);
+        }
+        self.inspect_subset(
+            capsule,
+            access,
+            display,
+            inspection::Association::Ingress,
+            read,
+            output,
+        )
+    }
+
     /// Include the original one-based source ordinal for each visible event.
     /// Use only after authorizing every association for the sole virtual source
     /// in this snapshot. An ordinal can repeat and is never a cross-source key.
@@ -484,6 +585,56 @@ impl Selection<'_> {
             access,
             request.display,
             inspection::Association::Only(request.input),
+            read,
+            output,
+        )
+    }
+
+    /// Inspect a transform with explicit authorization for fixed outcome reasons
+    /// and source associations. As with inspect_input, the host must verify an
+    /// optional ordinal against this snapshot. None authorizes all associations.
+    /// Diagnostics remain private and rejected pages remain restricted.
+    pub fn inspect_outcomes<'b>(
+        &self,
+        capsule: &mut Capsule,
+        access: &Access<'_>,
+        display: Display<'_>,
+        input: Option<NonZeroU64>,
+        read: &mut [u8],
+        output: &'b mut [u8],
+    ) -> Result<Page<'b>, Error> {
+        self.inspect_subset(
+            capsule,
+            access,
+            display,
+            inspection::Association::Outcomes(input),
+            read,
+            output,
+        )
+    }
+
+    /// Inspect failed route evaluations separately from every branch. Requires
+    /// authorization for the whole route, reasons and driving input identities.
+    /// The host must validate the optional ordinal against the same snapshot.
+    /// Each event omits terminal, cells and diagnostics.
+    pub fn inspect_route_failures<'b>(
+        &self,
+        capsule: &mut Capsule,
+        access: &Access<'_>,
+        limit: NonZeroU64,
+        input: Option<NonZeroU64>,
+        read: &mut [u8],
+        output: &'b mut [u8],
+    ) -> Result<Page<'b>, Error> {
+        self.inspect_subset(
+            capsule,
+            access,
+            Display {
+                terminal: 0,
+                grants: &[],
+                limit,
+            },
+            inspection::Association::RouteFailures(input),
             read,
             output,
         )
@@ -562,6 +713,32 @@ impl Selection<'_> {
         read: &mut [u8],
         encode: &mut [u8],
     ) -> Result<Capsule, Error> {
+        self.run_target(capsule, access, edited, read, encode, false)
+    }
+
+    /// Compare a fresh selection against an authenticated pause point, even
+    /// when only a later stage changed. Both targets run on the retained
+    /// inputs. The result grants no access to downstream outputs.
+    pub fn compare(
+        &self,
+        capsule: &mut Capsule,
+        access: &Access<'_>,
+        candidate: &Selection<'_>,
+        read: &mut [u8],
+        encode: &mut [u8],
+    ) -> Result<Capsule, Error> {
+        self.run_target(capsule, access, candidate, read, encode, true)
+    }
+
+    fn run_target(
+        &self,
+        capsule: &mut Capsule,
+        access: &Access<'_>,
+        edited: &Selection<'_>,
+        read: &mut [u8],
+        encode: &mut [u8],
+        allow_unchanged: bool,
+    ) -> Result<Capsule, Error> {
         read.fill(0);
         encode.fill(0);
         self.check(capsule)?;
@@ -577,7 +754,7 @@ impl Selection<'_> {
         Ok(Capsule(
             capsule
                 .0
-                .replay_edit(self.baseline(access)?, edit, read, encode)?,
+                .replay_target(self.baseline(access)?, edit, read, encode, allow_unchanged)?,
             self.host.identity.clone(),
             Operation::Replay,
         ))

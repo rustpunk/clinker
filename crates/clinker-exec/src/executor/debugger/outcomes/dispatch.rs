@@ -483,7 +483,11 @@ impl<'plan> Recorder<'plan, '_> {
                 index,
                 parent,
                 0,
-                Event::Rejected(self.origin(), message),
+                Event::Rejected(
+                    self.origin(),
+                    super::transcript::RejectCause::classify(&error),
+                    message,
+                ),
                 scratch,
             )?;
         }

@@ -3,16 +3,14 @@
 //! semantic meaning, and a shared source is charged only once.
 use super::*;
 use crate::executor::debugger::transcript::{self, Event, Origin, Position};
-use clinker_plan::plan::execution::{DependencyType, PlanNode};
+use clinker_plan::plan::execution::PlanNode;
 use clinker_record::{Schema, owned_storage::SharedStorage};
-use petgraph::{Incoming, visit::EdgeRef};
-use std::collections::HashSet;
 
 /// One input of an operator in a finite preview. A producer can occur more
 /// than once, including under distinct aliases or on separate Route ports.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Arm<'a> {
-    /// Authored consumer in this top-level plan.
+    /// Local consumer name. Use scoped_arms for a nested selection.
     pub consumer: &'a str,
     /// Combine qualifier, absent for positional inputs.
     pub qualifier: Option<&'a str>,
@@ -33,14 +31,14 @@ struct Input {
 pub struct MultiSelection<'a> {
     host: &'a Preview<'a>,
     program: &'a Program,
-    nodes: Vec<&'a PlanNode>,
+    steps: Vec<cut::BatchStep<'a>>,
     sources: Vec<Input>,
     terminals: Vec<Option<&'a str>>,
     arms: Vec<Arm<'a>>,
 }
 
 impl Preview<'_> {
-    /// Discover inputs for a top-level Transform, Route, Merge or Combine.
+    /// Discover inputs for a Transform, Route, Merge or Combine.
     /// Only data dependencies with fully resolved virtual sources qualify.
     pub fn multi_inputs<'a>(
         &'a self,
@@ -63,15 +61,7 @@ impl Preview<'_> {
         program: &'a Program,
         target: &AuthoredNodeAddress,
     ) -> Result<MultiSelection<'a>, Error> {
-        let selection = self.select_batch(program, target, true)?;
-        if !selection
-            .nodes
-            .iter()
-            .any(|node| matches!(node, PlanNode::Reshape { .. } | PlanNode::Cull { .. }))
-        {
-            return Err(Error::Unsupported);
-        }
-        Ok(selection)
+        self.select_batch(program, target, true)
     }
 
     fn select_batch<'a>(
@@ -83,7 +73,7 @@ impl Preview<'_> {
         if self.revoked.0.is_requested() || !Arc::ptr_eq(&self.identity, &program.identity) {
             return Err(Error::Denied);
         }
-        if !target.call_path().is_empty() {
+        if complete_partitions && !target.call_path().is_empty() {
             return Err(Error::Requirement(ReplayRequirement::NestedScope));
         }
         let plan = &program.plan;
@@ -97,53 +87,42 @@ impl Preview<'_> {
                 &program.variables,
             )
             .map_err(Error::Resolve)?;
-        let dag = plan.dag();
-        let graph = &dag.graph;
-        let selected = dag
-            .topo_order
-            .iter()
-            .copied()
-            .find(|&i| graph[i].id() == boundary.id)
-            .ok_or(Error::Incomplete)?;
-        let mut required = HashSet::from([selected]);
-        let mut groups = Vec::new();
-        let mut nodes = Vec::new();
+        let setup = match plan.debug_batch_setup(target) {
+            Err(cut::CutError::Unsupported(_, ReplayRequirement::IsolatedOutput)) => {
+                return Err(Error::Unsupported);
+            }
+            result => result?,
+        };
+        if setup.requires_partition() != complete_partitions {
+            return Err(Error::Unsupported);
+        }
+        let mut steps = setup.into_steps();
         let mut sources = Vec::new();
-        for &index in dag.topo_order.iter().rev() {
-            if !required.remove(&index) {
-                continue;
-            }
-            let node = &graph[index];
-            nodes.push(node);
-            let mut edges = Vec::new();
-            for edge in graph.edges_directed(index, Incoming) {
-                if !matches!(edge.weight().dependency_type, DependencyType::Data) {
-                    return Err(Error::Unsupported);
-                }
-                required.insert(edge.source());
-                edges.push((
-                    graph[edge.source()].name(),
-                    edge.weight().producer_port.as_deref(),
-                ));
-            }
+        let mut arms = Vec::new();
+        for step in &mut steps {
+            let node = step.node;
+            let address = step.address.clone();
             let consumer = node.name();
-            let address = AuthoredNodeAddress::new(&[], consumer);
-            let mut arms = Vec::new();
-            let mut take =
-                |qualifier, producer: &'a str, port: Option<&'a str>| -> Result<(), Error> {
-                    let i = edges
-                        .iter()
-                        .position(|e| *e == (producer, port))
-                        .ok_or(Error::Incomplete)?;
-                    edges.swap_remove(i);
-                    arms.push(Arm {
-                        consumer,
-                        qualifier,
-                        producer,
-                        port,
-                    });
-                    Ok(())
-                };
+            let edges = &mut step.inputs;
+            let mut next = 0;
+            // Join and merge dispatch use operator order. Match the spelling
+            // inside the body before following the resolved caller binding.
+            let mut take = |qualifier, producer: &str, port: Option<&str>| -> Result<(), Error> {
+                let i = edges[next..]
+                    .iter()
+                    .position(|edge| (edge.local, edge.local_port) == (producer, port))
+                    .ok_or(Error::Incomplete)?;
+                edges.swap(next, next + i);
+                let edge = &edges[next];
+                next += 1;
+                arms.push(Arm {
+                    consumer,
+                    qualifier,
+                    producer: edge.producer.name(),
+                    port: edge.port,
+                });
+                Ok(())
+            };
             match node {
                 PlanNode::Source { .. } => {
                     if sources.len() as u64 >= self.budget.limits.sources.get() {
@@ -203,56 +182,43 @@ impl Preview<'_> {
                 | PlanNode::Route { .. }
                 | PlanNode::Reshape { .. }
                 | PlanNode::Cull { .. } => {
-                    let b = plan
-                        .resolve_debug_boundary(&Selector {
-                            address,
-                            port: None,
-                        })
-                        .map_err(Error::Resolve)?;
-                    let required_scope = match node {
-                        PlanNode::Reshape { .. } if complete_partitions => {
+                    match node {
+                        PlanNode::Reshape { .. } => {
                             crate::executor::reshape_dispatch::preview::cache_bytes(node)?;
-                            ReplayEligibility::Unsupported(ReplayRequirement::CompletePartition)
                         }
-                        PlanNode::Cull { compiled, .. } if complete_partitions => {
+                        PlanNode::Cull { compiled, .. } => {
                             crate::executor::cull_dispatch::preview::check(compiled)?;
-                            ReplayEligibility::Unsupported(ReplayRequirement::CompletePartition)
                         }
-                        PlanNode::Reshape { .. } | PlanNode::Cull { .. } => {
-                            return Err(Error::Unsupported);
-                        }
-                        _ => ReplayEligibility::ExactRecord,
-                    };
-                    if b.replay != required_scope || edges.len() != 1 {
+                        _ => {}
+                    }
+                    if edges.len() != 1 {
                         return Err(Error::Unsupported);
                     }
-                    let (producer, port) = edges.pop().ok_or(Error::Incomplete)?;
+                    let edge = &edges[0];
                     arms.push(Arm {
                         consumer,
                         qualifier: None,
-                        producer,
-                        port,
+                        producer: edge.producer.name(),
+                        port: edge.port,
                     });
+                    next = 1;
                 }
                 _ => return Err(Error::Unsupported),
             }
-            if !edges.is_empty() {
+            if next != edges.len() {
                 return Err(Error::Incomplete);
             }
-            groups.push(arms);
         }
-        if !required.is_empty() || sources.is_empty() {
+        if sources.is_empty() || steps.last().is_none_or(|s| s.address != *target) {
             return Err(Error::Incomplete);
         }
-        sources.reverse();
-        nodes.reverse();
         Ok(MultiSelection {
             host: self,
             program,
-            nodes,
+            steps,
             terminals: boundary.outputs.iter().map(|port| port.name).collect(),
             sources,
-            arms: groups.into_iter().rev().flatten().collect(),
+            arms,
         })
     }
 }
@@ -277,25 +243,50 @@ impl InputSet<'_> {
         self.selection.arms()
     }
 
+    /// Direct inputs to the selected invocation, in terminal order. Never
+    /// match by local name alone when a caller can reuse a body stage name.
+    pub fn target_arms(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (&Arm<'_>, &AuthoredNodeAddress)> + Clone {
+        let selection = self.selection;
+        let edges = selection
+            .steps
+            .last()
+            .map_or(&[][..], |s| s.inputs.as_slice());
+        let start = selection.arms.len() - edges.len();
+        selection.arms[start..]
+            .iter()
+            .zip(edges)
+            .map(|(arm, edge)| (arm, &selection.steps[edge.producer_index].address))
+    }
+
     /// Direct edges that carry source row identity, grouped by consumer
     /// in execution order. A Merge can have several driving edges. A
     /// Combine carries the probe identity only, even on a lookup hit.
     /// These are possible paths. Inspect observed events to establish
     /// actual membership and multiplicity.
     pub fn driving_arms(&self) -> impl Iterator<Item = &Arm<'_>> {
-        let mut nodes = self.selection.nodes.iter().copied().peekable();
-        self.arms().iter().filter(move |arm| {
-            while nodes.peek().is_some_and(|node| node.name() != arm.consumer) {
-                nodes.next();
-            }
-            match nodes.peek() {
-                Some(PlanNode::Combine { driving_input, .. }) => {
-                    arm.qualifier == Some(driving_input.as_str())
+        self.scoped_driving_arms().map(|(_, arm, _)| arm)
+    }
+
+    /// As driving_arms, but preserve both call paths when tracing a driver
+    /// through a composition. A local stage name alone is not a history key.
+    pub fn scoped_driving_arms(
+        &self,
+    ) -> impl Iterator<Item = (&AuthoredNodeAddress, &Arm<'_>, &AuthoredNodeAddress)> {
+        self.selection
+            .steps
+            .iter()
+            .flat_map(|s| s.inputs.iter().map(move |_| s.node))
+            .zip(self.selection.scoped_arms())
+            .filter_map(|(node, edge)| match node {
+                PlanNode::Combine { driving_input, .. }
+                    if edge.1.qualifier != Some(driving_input.as_str()) =>
+                {
+                    None
                 }
-                Some(_) => true,
-                None => false,
-            }
-        })
+                _ => Some(edge),
+            })
     }
 
     /// Visit each distinct source and its own revision once in plan order.
@@ -304,7 +295,91 @@ impl InputSet<'_> {
     }
 }
 
+fn same_row(left: &clinker_plan::plan::Row, right: &clinker_plan::plan::Row) -> bool {
+    left.tail == right.tail
+        && left.fields().eq(right.fields())
+        && left
+            .field_names()
+            .all(|name| left.is_nameable(name) == right.is_nameable(name))
+}
+
 impl MultiSelection<'_> {
+    /// Additional classes needed to capture this selected ancestry, once per
+    /// class. Optional inspection, retention and replay are separate choices.
+    pub fn required_capabilities(&self) -> impl Iterator<Item = BatchCapability> {
+        use BatchCapability::*;
+        let mut merge = false;
+        let mut join = false;
+        let mut scoped = false;
+        let mut partition = false;
+        for step in &self.steps {
+            scoped |= !step.address.call_path().is_empty();
+            match step.node {
+                PlanNode::Merge { .. } => merge = true,
+                PlanNode::Combine { .. } => join = true,
+                PlanNode::Reshape { .. } | PlanNode::Cull { .. } => partition = true,
+                _ => {}
+            }
+        }
+        [
+            Some(VirtualInputs),
+            merge.then_some(ConcatMerge),
+            join.then_some(BinaryHashCombine),
+            scoped.then_some(ScopedCalls),
+            partition.then_some(CompletePartition),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    fn same_target(&self, other: &Self) -> bool {
+        let Some((old, new)) = self.steps.last().zip(other.steps.last()) else {
+            return false;
+        };
+        if old.address != new.address || old.node.kind_name() != new.node.kind_name() {
+            return false;
+        }
+        if old.address.call_path().is_empty() {
+            return true;
+        }
+        // Never reuse an invocation across a rewired call, even when both
+        // versions reference the same set of snapshots and local names.
+        self.arms == other.arms
+            && self.steps.len() == other.steps.len()
+            && self.steps.iter().zip(&other.steps).all(|(a, b)| {
+                if let (
+                    PlanNode::Combine {
+                        driving_input: l, ..
+                    },
+                    PlanNode::Combine {
+                        driving_input: r, ..
+                    },
+                ) = (a.node, b.node)
+                    && l != r
+                {
+                    return false;
+                }
+                a.address == b.address
+                    && a.node.kind_name() == b.node.kind_name()
+                    && a.inputs.len() == b.inputs.len()
+                    && a.inputs.iter().zip(&b.inputs).all(|(l, r)| {
+                        let (Some(left), Some(right)) = (l.row, r.row) else {
+                            return false;
+                        };
+                        same_row(left, right)
+                            && l.producer_index == r.producer_index
+                            && l.local == r.local
+                            && l.local_port == r.local_port
+                            && l.crossings.len() == r.crossings.len()
+                            && l.crossings.iter().zip(&r.crossings).all(|(x, y)| {
+                                x.port == y.port
+                                    && x.layout.columns() == y.layout.columns()
+                                    && same_row(x.row, y.row)
+                            })
+                    })
+            })
+    }
+
     /// Distinct sources required for capture, in compiled dependency order.
     pub fn sources(&self) -> impl Iterator<Item = &AuthoredNodeAddress> {
         self.sources.iter().map(|s| &s.address)
@@ -313,6 +388,20 @@ impl MultiSelection<'_> {
     pub fn arms(&self) -> &[Arm<'_>] {
         &self.arms
     }
+    /// Ordered edges with both endpoints scoped to this compilation's
+    /// authored call chain. Synthetic input ports are not execution stages.
+    pub fn scoped_arms(
+        &self,
+    ) -> impl Iterator<Item = (&AuthoredNodeAddress, &Arm<'_>, &AuthoredNodeAddress)> {
+        self.steps
+            .iter()
+            .flat_map(|step| step.inputs.iter().map(move |edge| (&step.address, edge)))
+            .zip(&self.arms)
+            .map(|((consumer, edge), arm)| {
+                (consumer, arm, &self.steps[edge.producer_index].address)
+            })
+    }
+
     /// Create a record using the exact compiled source layout.
     pub fn empty_row(&self, address: &AuthoredNodeAddress) -> Result<Record, Error> {
         let schema = &self
@@ -440,4 +529,6 @@ impl MultiSelection<'_> {
 }
 
 mod run;
-pub use run::{MultiCapture, MultiStorageReport};
+pub use run::{
+    BatchOperation, JoinLinks, JoinStops, MultiCapture, MultiStorageReport, MultiSummary,
+};

@@ -70,6 +70,9 @@ pub struct RetainedExecution {
     phase: Phase,
     transform: bool,
     show_origin: bool,
+    // None means the virtual source directly feeds the selected stage.
+    // Otherwise only this final forwarded port reaches its input.
+    ingress_port: Option<usize>,
     limits: baseline::Limits,
 }
 
@@ -118,6 +121,10 @@ impl Execution {
         let show_origin = transform
             && manifest.stages.is_empty()
             && manifest.selector.address.call_path().is_empty();
+        let ingress_port = manifest
+            .stages
+            .last()
+            .map(|stage| stage.offset + stage.forward);
         let session = Session::commit_observations(scope, lease, observations, scratch)?;
         Ok(RetainedExecution {
             session,
@@ -126,6 +133,7 @@ impl Execution {
             phase,
             transform,
             show_origin,
+            ingress_port,
         })
     }
 }
@@ -133,6 +141,9 @@ impl Execution {
 pub(crate) enum Association {
     Default,
     Only(NonZeroU64),
+    Outcomes(Option<NonZeroU64>),
+    RouteFailures(Option<NonZeroU64>),
+    Ingress,
     All,
 }
 
@@ -211,11 +222,35 @@ impl RetainedExecution {
         output.fill(0);
         let cut = request.cut;
         self.authorize(request.scope, cut, request.revision)?;
-        let point = cut
-            .terminals()
-            .get(request.terminal)
-            .filter(|t| t.visible)
-            .ok_or(Error::Denied)?;
+        if matches!(association, Association::Outcomes(_)) && !self.transform {
+            return Err(Error::Denied);
+        }
+        let failures = matches!(association, Association::RouteFailures(_));
+        if failures
+            && (self.transform || self.phase != Phase::After || cut.request().target.port.is_some())
+        {
+            return Err(Error::Denied);
+        }
+        let ingress = matches!(association, Association::Ingress);
+        let row = if ingress {
+            if self.phase != Phase::After
+                || request.terminal != 0
+                || cut.request().target.port.is_some()
+            {
+                return Err(Error::Denied);
+            }
+            let target = cut.steps().last().ok_or(Error::Invalid)?;
+            let [input] = target.boundary.inputs.as_slice() else {
+                return Err(Error::Denied);
+            };
+            input.row.ok_or(Error::Invalid)?
+        } else {
+            cut.terminals()
+                .get(request.terminal)
+                .filter(|t| t.visible)
+                .ok_or(Error::Denied)?
+                .row
+        };
         let limits = cut.request().limits;
         let limit = request.limit.get().min(limits.rows.get());
         let capacity = output
@@ -235,14 +270,29 @@ impl RetainedExecution {
                 invalid = true;
                 return;
             };
-            if pos.parent.is_none() || pos.port as usize != request.terminal {
+            // Port zero is only a private placeholder for a failed decision.
+            // Ancestors have distinct offsets beyond the target ports.
+            if failures && !matches!(event,View::Rejected(..)) { return; }
+            if ingress {
+                // Source frames have no parent. A filtered or rejected
+                // ancestor never handed a record to the selected operator.
+                if pos.parent.map(|_| pos.port as usize) != self.ingress_port
+                    || !matches!(event, View::Row(..)) {
+                    return;
+                }
+            } else if pos.parent.is_none() || pos.port as usize != request.terminal {
                 return;
             }
             let masked = std::cell::Cell::new(false);
+            let mut reason = None;
             let (origin, outcome, fields) = match event {
                 View::Row(origin, row) => (origin, "row", Some(row.fields)),
-                View::Dropped(origin) if self.transform => (origin, "dropped", None),
-                View::Rejected(origin, _) if self.transform => {
+                View::Dropped(origin) if self.transform => {
+                    reason = Some(Reason::Filtered);
+                    (origin, "dropped", None)
+                }
+                View::Rejected(origin, cause, _) if self.transform || failures => {
+                    reason = Some(Reason::Rejected(cause));
                     masked.set(true);
                     (origin, "rejected", None)
                 }
@@ -253,7 +303,7 @@ impl RetainedExecution {
                     return;
                 }
             };
-            if matches!(association,Association::Only(id) if origin.source != 0 || origin.ordinal != id.get()) {
+            if matches!(association,Association::Only(id) | Association::Outcomes(Some(id)) | Association::RouteFailures(Some(id)) if origin.source != 0 || origin.ordinal != id.get()) {
                 return;
             }
             if events == limit {
@@ -262,13 +312,14 @@ impl RetainedExecution {
             }
             let item = Event {
                 version: VERSION,
-                terminal: request.terminal,
+                terminal: (!failures).then_some(request.terminal),
                 source:None,lookup:None,
                 outcome,
-                input: (self.show_origin || matches!(association,Association::All) && origin.source == 0).then_some(Ordinal(origin.ordinal)),
+                reason: if failures || matches!(association, Association::Outcomes(_)) { reason } else { None },
+                input: (failures || self.show_origin || matches!(association,Association::All | Association::Ingress | Association::Outcomes(None)) && origin.source == 0).then_some(Ordinal(origin.ordinal)),
                 cells: fields.map(|fields| Cells {
                     fields,
-                    row: point.row,
+                    row,
                     terminal: request.terminal,
                     grants: request.grants,
                     reshape_audit: false,
@@ -324,12 +375,23 @@ struct Lookup<'a> {
 }
 
 #[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Reason {
+    Filtered,
+    #[serde(untagged)]
+    Rejected(transcript::RejectCause),
+}
+
+#[derive(serde::Serialize)]
 struct Event<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     lookup: Option<Lookup<'a>>,
     version: u16,
-    terminal: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    terminal: Option<usize>,
     outcome: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<Reason>,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -464,8 +526,9 @@ pub(crate) fn batch_row(
     let restricted = std::cell::Cell::new(false);
     let item = Event {
         version: VERSION,
-        terminal,
+        terminal: Some(terminal),
         outcome: "row",
+        reason: None,
         lookup: lookup.map(|(source, n)| Lookup {
             source,
             input: Ordinal(n),
@@ -481,6 +544,33 @@ pub(crate) fn batch_row(
             masked: &restricted,
         }),
     };
+    write_batch(item, output).map(|size| (size, restricted.get()))
+}
+
+pub(crate) fn batch_stop(
+    terminal: Option<usize>,
+    origin: (&str, u64),
+    cause: Option<transcript::RejectCause>,
+    output: &mut [u8],
+) -> Result<(usize, bool), DisplayError> {
+    let item = Event {
+        version: VERSION,
+        terminal,
+        lookup: None,
+        source: Some(origin.0),
+        input: Some(Ordinal(origin.1)),
+        cells: None,
+        outcome: if cause.is_some() {
+            "rejected"
+        } else {
+            "dropped"
+        },
+        reason: Some(cause.map_or(Reason::Filtered, Reason::Rejected)),
+    };
+    write_batch(item, output).map(|size| (size, cause.is_some()))
+}
+
+fn write_batch(item: Event<'_>, output: &mut [u8]) -> Result<usize, DisplayError> {
     let capacity = output.len();
     let mut writer = &mut *output;
     serde_json::to_writer(&mut writer, &item).map_err(|e| {
@@ -494,5 +584,5 @@ pub(crate) fn batch_row(
         return Err(DisplayError::Buffer);
     }
     writer[0] = b'\n';
-    Ok((capacity - writer.len() + 1, restricted.get()))
+    Ok(capacity - writer.len() + 1)
 }

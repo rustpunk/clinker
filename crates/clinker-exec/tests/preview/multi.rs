@@ -41,6 +41,18 @@ fn ordered_arms_share_one_bound_source_and_reject_incomplete_sets() {
     let host = Preview::negotiate(VERSIONS, limits(4), root.path(), Cancel::default()).unwrap();
     let plan = program(&host, root.path(), MULTI).unwrap();
     let selected = host.multi_inputs(&plan, &addr("joined")).unwrap();
+    use BatchCapability::*;
+    assert!(
+        selected
+            .required_capabilities()
+            .eq([VirtualInputs, ConcatMerge, BinaryHashCombine])
+    );
+    assert!(
+        host.multi_inputs(&plan, &addr("merged"))
+            .unwrap()
+            .required_capabilities()
+            .eq([VirtualInputs, ConcatMerge])
+    );
     assert_eq!(selected.sources().count(), 2);
     assert_eq!(
         selected
@@ -294,6 +306,108 @@ fn verified_merge_join_replay() {
     );
     let mut original = set.capture(&owner, &mut scratch).unwrap();
     original.verify(&owner, &mut scratch).unwrap();
+    let input = |terminal| Display {
+        terminal,
+        grants: &[
+            Grant {
+                terminal: 0,
+                field: "n",
+            },
+            Grant {
+                terminal: 1,
+                field: "n",
+            },
+        ],
+        limit: n(10),
+    };
+    assert!(matches!(
+        original.inspect_ingress(&owner, input(0), &mut scratch),
+        Err(Error::Denied)
+    ));
+    let mut retained = set.capture_with_ingress(&owner, &mut scratch).unwrap();
+    retained.verify(&owner, &mut scratch).unwrap();
+    let links = retained.retained_join_links(&owner).unwrap().unwrap();
+    assert_eq!(links.driver, 0);
+    assert_eq!(links.rows(), &[[1, 0], [2, 3], [3, 1], [4, 1], [5, 3]]);
+    for (arm, expected) in [(0, &[3, 1, 2, 2, 1][..]), (1, &[2, 2, 1][..])] {
+        let page = retained
+            .inspect_ingress(&owner, input(arm), &mut scratch)
+            .unwrap();
+        assert_eq!(numbers(page.json, "n"), expected);
+        assert!(!page.restricted);
+    }
+    let masked = retained
+        .inspect_ingress(
+            &owner,
+            Display {
+                grants: &[Grant {
+                    terminal: 0,
+                    field: "n",
+                }],
+                limit: n(1),
+                ..input(1)
+            },
+            &mut scratch,
+        )
+        .unwrap();
+    assert!(masked.restricted);
+    assert_eq!(masked.end, End::RowLimit);
+    let mut stale = access(&cancel);
+    stale.revision = [99; 32];
+    assert!(matches!(
+        retained.inspect_ingress(&stale, input(0), &mut scratch),
+        Err(Error::Incompatible)
+    ));
+    assert!(matches!(
+        retained.inspect_ingress(&owner, input(2), &mut scratch),
+        Err(Error::Denied)
+    ));
+    assert!(matches!(
+        retained.retained_join_links(&stale),
+        Err(Error::Incompatible)
+    ));
+    let repeated = yaml.replace("lookup: orders", "lookup: merged");
+    let shared_plan = program(&host, root.path(), &repeated).unwrap();
+    let shared = host.multi_inputs(&shared_plan, &addr("joined")).unwrap();
+    let alias_orders = records(&shared, &orders, &[2, 2, 1]);
+    let alias_returns = records(&shared, &returns, &[3, 1]);
+    let alias_files = [
+        Snapshot {
+            source: &orders,
+            rows: &alias_orders,
+            revision: [1; 32],
+            completion: Ok(()),
+        },
+        Snapshot {
+            source: &returns,
+            rows: &alias_returns,
+            revision: [2; 32],
+            completion: Ok(()),
+        },
+    ];
+    let both = shared
+        .bind(&grants, &alias_files, &cancel, &mut scratch)
+        .unwrap();
+    let aliases = both.capture_with_ingress(&owner, &mut scratch).unwrap();
+    let links = aliases.retained_join_links(&owner).unwrap().unwrap();
+    assert_eq!(links.rows(), &[[1, 1], [2, 2], [3, 3], [4, 3], [5, 2]]);
+    for arm in 0..2 {
+        let page = aliases
+            .inspect_ingress(&owner, input(arm), &mut scratch)
+            .unwrap();
+        assert_eq!(numbers(page.json, "n"), [3, 1, 2, 2, 1]);
+    }
+    retained.release();
+    assert!(matches!(
+        retained.retained_join_links(&owner),
+        Err(Error::Released)
+    ));
+    scratch.fill(8);
+    assert!(matches!(
+        retained.inspect_ingress(&owner, input(0), &mut scratch),
+        Err(Error::Released)
+    ));
+    assert_eq!(scratch, [0; 8192]);
     let display = || Display {
         terminal: 0,
         grants: &[Grant {
@@ -362,6 +476,14 @@ fn verified_merge_join_replay() {
         .bind(&grants, &snapshots, &cancel, &mut scratch)
         .unwrap();
     let replay = original.replay(&owner, &new, &mut scratch).unwrap();
+    assert_eq!(
+        replay.summary(&owner).unwrap().operation,
+        BatchOperation::Replay
+    );
+    assert_eq!(
+        original.summary(&owner).unwrap().operation,
+        BatchOperation::Capture
+    );
     replay.verify(&owner, &mut scratch).unwrap();
     let page = replay.inspect(&owner, display(), &mut scratch).unwrap();
     assert_eq!(totals(page.json), [12, 12, 12, 12, 11, 13, 11]);
@@ -464,6 +586,7 @@ fn verified_merge_join_replay() {
         End::ByteLimit
     );
     original.release();
+    assert!(matches!(original.summary(&owner), Err(Error::Released)));
     assert!(matches!(
         original.verify(&owner, &mut scratch),
         Err(Error::Released)
@@ -477,6 +600,9 @@ fn verified_merge_join_replay() {
 }
 
 fn totals(json: &[u8]) -> Vec<i64> {
+    numbers(json, "total")
+}
+fn numbers(json: &[u8], name: &str) -> Vec<i64> {
     std::str::from_utf8(json)
         .unwrap()
         .lines()
@@ -486,7 +612,7 @@ fn totals(json: &[u8]) -> Vec<i64> {
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|c| c["name"] == "total")
+                .find(|c| c["name"] == name)
                 .unwrap()["value"]
                 .as_str()
                 .unwrap()
@@ -597,6 +723,25 @@ fn routed_join_obeys_a_single_event_limit_and_rechecks_authority() {
             )
             .unwrap();
         let owner = access(&cancel);
+        let merge = host.multi_inputs(&plan, &addr("merged")).unwrap();
+        let grants = [(&orders, [1; 32]), (&returns, [2; 32])];
+        let routed = merge.bind(&grants, &files, &cancel, &mut scratch).unwrap();
+        let streams = routed.capture_with_ingress(&owner, &mut scratch).unwrap();
+        let positive = streams
+            .inspect_ingress(
+                &owner,
+                Display {
+                    terminal: 1,
+                    grants: &[Grant {
+                        terminal: 1,
+                        field: "n",
+                    }],
+                    limit: n(5),
+                },
+                &mut scratch,
+            )
+            .unwrap();
+        assert_eq!(numbers(positive.json, "n"), [2, 2]);
         let result = set.capture(&owner, &mut scratch);
         assert_eq!(scratch, [0; 8192]);
         if limit == 19 {
@@ -616,6 +761,7 @@ fn routed_join_obeys_a_single_event_limit_and_rechecks_authority() {
         assert_eq!(totals(page.json), [1, 2, 2, 2, 2]);
         assert_eq!(totals(page.json), live(&yaml));
         revoke.request();
+        assert!(matches!(capture.summary(&owner), Err(Error::Denied)));
         assert!(matches!(
             capture.verify(&owner, &mut scratch),
             Err(Error::Denied)
@@ -718,6 +864,32 @@ fn shared_pages_spill_on_pressure_and_survive_repeated_reads() {
             page.json.to_vec()
         };
         let saved = inspect(&paused);
+        if quota == 1 << 20 {
+            let original = set.capture_with_ingress(&owner, &mut scratch).unwrap();
+            let mut buffer = vec![0; 512 * 1024];
+            for _ in 0..2 {
+                let page = original
+                    .inspect_ingress(
+                        &owner,
+                        Display {
+                            terminal: 0,
+                            grants: &[Grant {
+                                terminal: 0,
+                                field: "payload",
+                            }],
+                            limit: n(100),
+                        },
+                        &mut buffer,
+                    )
+                    .unwrap();
+                assert_eq!(page.json, saved);
+                let report = original.storage_report(&owner).unwrap();
+                assert!(report.charged_bytes <= limit);
+                if limit == 96 * 1024 {
+                    assert!(report.live_spill_bytes > report.spill_bytes);
+                }
+            }
+        }
         assert!(matches!(
             paused.capture_downstream(&owner, &inputs, &mut scratch),
             Err(Error::Incompatible)
@@ -762,6 +934,9 @@ fn shared_pages_spill_on_pressure_and_survive_repeated_reads() {
             return None;
         }
         let mut capture = downstream.unwrap();
+        let summary = capture.summary(&owner).unwrap();
+        assert_eq!(summary.operation, BatchOperation::Downstream);
+        assert_eq!(capture.summary(&owner).unwrap(), summary);
         assert_eq!(saved, inspect(&capture));
         assert!(matches!(
             capture.capture_downstream(&owner, &inputs, &mut scratch),
@@ -939,6 +1114,59 @@ fn terminal_route_separates_grants_and_filters_drivers_before_paging() {
         .unwrap();
     assert!(hidden.restricted);
     assert_eq!(hidden.end, End::RowLimit);
+    let summary = capture.summary(&owner).unwrap();
+    assert_eq!(summary.operation, BatchOperation::Capture);
+    assert_eq!((summary.sources, summary.input_rows), (2, 4));
+    // Four source frames, four merged, four joined, four routed.
+    assert_eq!(summary.events, 16);
+    assert!(summary.frame_bytes > set.input_bytes());
+    assert_eq!(
+        (summary.emitted, summary.dropped, summary.rejected),
+        (4, 0, 0)
+    );
+    let mut seen = [true; 2];
+    capture
+        .observed_terminals(&owner, &orders, n(1), &mut seen)
+        .unwrap();
+    assert_eq!(seen, [false, true]);
+    capture
+        .observed_terminals(&owner, &returns, n(1), &mut seen)
+        .unwrap();
+    assert_eq!(seen, [true, false]);
+    for (source, ordinal) in [(&orders, n(3)), (&addr("absent"), n(1))] {
+        seen.fill(true);
+        assert!(matches!(
+            capture.observed_terminals(&owner, source, ordinal, &mut seen),
+            Err(Error::Denied)
+        ));
+        assert_eq!(seen, [false; 2]);
+    }
+    let mut short = [true];
+    assert!(matches!(
+        capture.observed_terminals(&owner, &orders, n(1), &mut short),
+        Err(Error::Denied)
+    ));
+    assert_eq!(short, [false]);
+    let mut wrong = access(&cancel);
+    wrong.scope.user = [0; 32];
+    assert!(matches!(capture.summary(&wrong), Err(Error::Denied)));
+    wrong = access(&cancel);
+    wrong.revision = [0; 32];
+    assert!(matches!(capture.summary(&wrong), Err(Error::Incompatible)));
+    let stop = Cancel::default();
+    stop.request();
+    let stopped = access(&stop);
+    assert!(matches!(capture.summary(&stopped), Err(Error::Cancelled)));
+    for blocked in [wrong, stopped] {
+        seen.fill(true);
+        assert!(
+            capture
+                .observed_terminals(&blocked, &orders, n(1), &mut seen)
+                .is_err()
+        );
+        assert_eq!(seen, [false; 2]);
+    }
+    assert_eq!(capture.summary(&owner).unwrap(), summary);
     assert!(
         !std::str::from_utf8(hidden.json)
             .unwrap()
@@ -1008,6 +1236,11 @@ fn partition_selection_requires_both_complete_inputs_and_preserves_cross_source_
         Err(Error::Unsupported)
     ));
     let selected = host.partition_inputs(&plan, &target).unwrap();
+    assert!(
+        selected
+            .required_capabilities()
+            .any(|c| c == BatchCapability::CompletePartition)
+    );
     let orders = addr("orders");
     let returns = addr("returns");
     let row = |source: &AuthoredNodeAddress, value| {
@@ -1041,7 +1274,29 @@ fn partition_selection_requires_both_complete_inputs_and_preserves_cross_source_
     let bound = selected
         .bind(&grants, &files, &cancel, &mut scratch)
         .unwrap();
-    let capture = bound.capture(&owner, &mut scratch).unwrap();
+    let capture = bound.capture_with_ingress(&owner, &mut scratch).unwrap();
+    let before = capture
+        .inspect_ingress(
+            &owner,
+            Display {
+                terminal: 0,
+                grants: &[],
+                limit: n(10),
+            },
+            &mut scratch,
+        )
+        .unwrap();
+    assert_eq!(before.events, 3);
+    let mut seen = [true; 2];
+    capture
+        .observed_terminals(&owner, &orders, n(2), &mut seen)
+        .unwrap();
+    assert_eq!(seen, [true, false]);
+    capture
+        .observed_terminals(&owner, &orders, n(1), &mut seen)
+        .unwrap();
+    assert_eq!(seen, [false, true]);
+    assert!(before.restricted);
     assert_eq!(
         capture.terminals(&owner).unwrap(),
         [Some("main"), Some("duplicates")]
@@ -1076,4 +1331,374 @@ fn partition_selection_requires_both_complete_inputs_and_preserves_cross_source_
         }
     }
     assert!(root.path().read_dir().unwrap().next().is_none());
+}
+
+#[test]
+fn merged_transform_stops() {
+    for (strategy, target, events) in [
+        ("continue", "pick", 12),
+        ("continue", "finish", 14),
+        ("fail_fast", "pick", 12),
+        ("continue", "pick", 11),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let cancel = Cancel::default();
+        let mut b = limits(20);
+        b.memory = n(512 << 20);
+        b.limits.rows = n(events);
+        let host = Preview::negotiate(VERSIONS, b, root.path(), Cancel::default()).unwrap();
+        let yaml = MULTI.split("  - type: combine").next().unwrap().replace(
+            "nodes:",
+            &format!("error_handling: {{strategy: {strategy}}}\nnodes:"),
+        ) + r#"  - type: transform
+    name: pick
+    input: merged
+    config:
+      cxl: |
+        filter 6 / (n - 1) > 0
+        emit n = n
+  - type: transform
+    name: finish
+    input: pick
+    config: {cxl: 'emit n = n'}
+  - type: sink
+    name: out
+    input: finish
+    config: {name: out, type: csv, path: out.csv}
+"#;
+        let plan = program(&host, root.path(), &yaml).unwrap();
+        let sel = host.multi_inputs(&plan, &addr(target)).unwrap();
+        let orders = addr("orders");
+        let returns = addr("returns");
+        let grants = [(&orders, [1; 32]), (&returns, [2; 32])];
+        let left = records(&sel, &orders, &[0, 3]);
+        let right = records(&sel, &returns, &[1, 2]);
+        let files = [
+            Snapshot {
+                source: &orders,
+                rows: &left,
+                revision: [1; 32],
+                completion: Ok(()),
+            },
+            Snapshot {
+                source: &returns,
+                rows: &right,
+                revision: [2; 32],
+                completion: Ok(()),
+            },
+        ];
+        let mut scratch = [0; 8192];
+        let set = sel.bind(&grants, &files, &cancel, &mut scratch).unwrap();
+        let owner = access(&cancel);
+
+        let result = set.capture_with_ingress(&owner, &mut scratch);
+        if strategy == "fail_fast" {
+            assert!(matches!(result, Err(Error::Execution)));
+            continue;
+        }
+        if events == 11 {
+            assert!(matches!(result, Err(Error::Budget)));
+            continue;
+        }
+        let captured = result.unwrap();
+        let totals = captured.summary(&owner).unwrap();
+        assert_eq!(totals.events, events);
+        let stops = u64::from(target == "pick");
+        assert_eq!(
+            (totals.emitted, totals.dropped, totals.rejected),
+            (2, stops, stops)
+        );
+        let mut seen = [true];
+        assert!(matches!(
+            captured.observed_terminals(&owner, &orders, n(1), &mut seen),
+            Err(Error::Unsupported)
+        ));
+        assert_eq!(seen, [false]);
+        assert!(!captured.is_group_target(&owner).unwrap());
+        captured.verify(&owner, &mut scratch).unwrap();
+        let display = |limit| Display {
+            terminal: 0,
+            grants: &[Grant {
+                terminal: 0,
+                field: "n",
+            }],
+            limit: n(limit),
+        };
+        let rows = captured
+            .inspect_parents(&owner, None, display(10), &mut scratch)
+            .unwrap();
+        assert_eq!(numbers(rows.json, "n"), [2, 3]);
+        let input = captured
+            .inspect_ingress(&owner, display(10), &mut scratch)
+            .unwrap();
+        if target == "finish" {
+            assert_eq!(numbers(input.json, "n"), [2, 3]);
+            let page = captured
+                .inspect_outcomes(&owner, None, display(10), &mut scratch)
+                .unwrap();
+            assert_eq!(numbers(page.json, "n"), [2, 3]);
+            continue;
+        }
+        assert_eq!(numbers(input.json, "n"), [1, 2, 0, 3]);
+        let page = captured
+            .inspect_outcomes(&owner, None, display(10), &mut scratch)
+            .unwrap();
+        assert_eq!(page.events, 4);
+        assert!(page.restricted);
+        for (source, kind, reason) in [
+            (&returns, "rejected", "division_by_zero"),
+            (&orders, "dropped", "filtered"),
+        ] {
+            let page = captured
+                .inspect_outcomes(
+                    &owner,
+                    Some((source, n(1))),
+                    Display {
+                        grants: &[],
+                        ..display(1)
+                    },
+                    &mut scratch,
+                )
+                .unwrap();
+            assert_eq!(page.events, 1);
+            assert_eq!(page.end, End::Complete);
+            assert_eq!(page.restricted, kind == "rejected");
+            let event: serde_json::Value = serde_json::from_slice(page.json).unwrap();
+            assert_eq!(
+                event,
+                serde_json::json!({"version":1,"terminal":0,"source":source.node_name(),"input":"1","outcome":kind,"reason":reason})
+            );
+        }
+        let page = captured
+            .inspect_outcomes(&owner, None, display(1), &mut scratch)
+            .unwrap();
+        assert_eq!(page.end, End::RowLimit);
+        let mut tiny = [1; 10];
+        let page = captured
+            .inspect_outcomes(&owner, None, display(10), &mut tiny)
+            .unwrap();
+        assert_eq!(page.end, End::ByteLimit);
+        assert_eq!(tiny, [0; 10]);
+    }
+}
+
+#[test]
+fn merged_route_failures_are_not_outputs() {
+    for (strategy, target, events) in [
+        ("continue", "pick", 12),
+        ("continue", "finish", 13),
+        ("fail_fast", "pick", 12),
+        ("continue", "pick", 11),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let cancel = Cancel::default();
+        let mut b = limits(20);
+        b.memory = n(512 << 20);
+        b.limits.rows = n(events);
+        let host = Preview::negotiate(VERSIONS, b, root.path(), Cancel::default()).unwrap();
+        let yaml = MULTI.split("  - type: combine").next().unwrap().replace(
+            "nodes:",
+            &format!("error_handling: {{strategy: {strategy}}}\nnodes:"),
+        ) + r#"  - type: route
+    name: pick
+    input: merged
+    config:
+      mode: inclusive
+      conditions: {positive: "n > 0", other: "6 / (n - 1) < 0"}
+      default: rest
+  - type: transform
+    name: finish
+    input: pick.positive
+    config: {cxl: 'emit n = n'}
+  - type: sink
+    name: out
+    input: finish
+    config: {name: out, type: csv, path: out.csv}
+"#;
+        let plan = program(&host, root.path(), &yaml).unwrap();
+        let sel = host.multi_inputs(&plan, &addr(target)).unwrap();
+        let orders = addr("orders");
+        let returns = addr("returns");
+        let grants = [(&orders, [1; 32]), (&returns, [2; 32])];
+        let left = records(&sel, &orders, &[1, 0]);
+        let right = records(&sel, &returns, &[1, 2]);
+        let files = [
+            Snapshot {
+                source: &orders,
+                rows: &left,
+                revision: [1; 32],
+                completion: Ok(()),
+            },
+            Snapshot {
+                source: &returns,
+                rows: &right,
+                revision: [2; 32],
+                completion: Ok(()),
+            },
+        ];
+        let mut scratch = [0; 8192];
+        let set = sel.bind(&grants, &files, &cancel, &mut scratch).unwrap();
+        let owner = access(&cancel);
+
+        let result = set.capture_with_ingress(&owner, &mut scratch);
+        if strategy == "fail_fast" {
+            assert!(matches!(result, Err(Error::Execution)));
+            continue;
+        }
+        if events == 11 {
+            assert!(matches!(result, Err(Error::Budget)));
+            continue;
+        }
+        let captured = result.unwrap();
+        assert!(!captured.is_group_target(&owner).unwrap());
+        captured.verify(&owner, &mut scratch).unwrap();
+
+        if target == "finish" {
+            let rows = captured
+                .inspect_parents(
+                    &owner,
+                    None,
+                    Display {
+                        terminal: 0,
+                        grants: &[],
+                        limit: n(4),
+                    },
+                    &mut scratch,
+                )
+                .unwrap();
+            assert_eq!(rows.events, 1);
+            assert!(matches!(
+                captured.inspect_route_failures(&owner, None, n(2), &mut scratch),
+                Err(Error::Denied)
+            ));
+            continue;
+        }
+        for (terminal, expected) in [1, 1, 0].into_iter().enumerate() {
+            let rows = captured
+                .inspect_outcomes(
+                    &owner,
+                    None,
+                    Display {
+                        terminal,
+                        grants: &[],
+                        limit: n(4),
+                    },
+                    &mut scratch,
+                )
+                .unwrap();
+            assert_eq!(rows.events, expected);
+            assert!(!std::str::from_utf8(rows.json).unwrap().contains("rejected"));
+        }
+        let short = captured
+            .inspect_route_failures(&owner, None, n(1), &mut scratch)
+            .unwrap();
+        assert_eq!(short.end, End::RowLimit);
+        assert_eq!(short.events, 1);
+        let totals = captured.summary(&owner).unwrap();
+        assert_eq!((totals.emitted, totals.dropped, totals.rejected), (2, 0, 2));
+        let mut seen = [true; 3];
+        captured
+            .observed_terminals(&owner, &orders, n(1), &mut seen)
+            .unwrap();
+        assert_eq!(seen, [false; 3]);
+        for source in [&orders, &returns] {
+            let page = captured
+                .inspect_route_failures(&owner, Some((source, n(1))), n(1), &mut scratch)
+                .unwrap();
+            assert_eq!(page.end, End::Complete);
+            assert!(page.restricted);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(page.json).unwrap(),
+                serde_json::json!({"version":1,"outcome":"rejected","source":source.node_name(),"input":"1","reason":"division_by_zero"})
+            );
+        }
+    }
+}
+
+#[path = "multi/nested.rs"]
+mod nested;
+
+#[test]
+fn unsupported_join_expressions_fail_before_virtual_input_binding() {
+    let root = tempfile::tempdir().unwrap();
+    let host = Preview::negotiate(VERSIONS, limits(4), root.path(), Cancel::default()).unwrap();
+    let yaml = MULTI.replace("emit total = facts.n", "emit total = now");
+    let plan = program(&host, root.path(), &yaml).unwrap();
+    assert!(host.multi_inputs(&plan, &addr("merged")).is_ok());
+    assert!(matches!(
+        host.multi_inputs(&plan, &addr("joined")),
+        Err(Error::Requirement(ReplayRequirement::RunContext))
+    ));
+    assert_eq!(root.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn inclusive_destinations_and_empty_snapshots_keep_exact_totals() {
+    let root = tempfile::tempdir().unwrap();
+    let cancel = Cancel::default();
+    let owner = access(&cancel);
+    let mut budget = limits(6);
+    budget.memory = n(128 << 20);
+    let host = Preview::negotiate(VERSIONS, budget, root.path(), Cancel::default()).unwrap();
+    let yaml = MULTI.split_once("  - type: combine").unwrap().0.to_owned()
+        + r#"  - type: route
+    name: split
+    input: merged
+    config:
+      mode: inclusive
+      conditions: {positive: "n > 0", large: "n > 10"}
+      default: rest
+  - type: sink
+    name: out
+    input: split.rest
+    config: {name: out, type: csv, path: out.csv}
+"#;
+    let plan = program(&host, root.path(), &yaml).unwrap();
+    let selected = host.multi_inputs(&plan, &addr("split")).unwrap();
+    let orders = addr("orders");
+    let returns = addr("returns");
+    let grants = [(&orders, [1; 32]), (&returns, [2; 32])];
+    for data in [&[12][..], &[]] {
+        let rows = records(&selected, &orders, data);
+        let inputs = [
+            Snapshot {
+                source: &orders,
+                revision: [1; 32],
+                rows: &rows,
+                completion: Ok(()),
+            },
+            Snapshot {
+                source: &returns,
+                revision: [2; 32],
+                rows: &[],
+                completion: Ok(()),
+            },
+        ];
+        let mut scratch = [0; 4096];
+        let bound = selected
+            .bind(&grants, &inputs, &cancel, &mut scratch)
+            .unwrap();
+        let mut capture = bound.capture(&owner, &mut scratch).unwrap();
+        let summary = capture.summary(&owner).unwrap();
+        let count = data.len() as u64;
+        assert_eq!((summary.sources, summary.input_rows), (2, count));
+        assert_eq!((summary.events, summary.emitted), (4 * count, 2 * count));
+        assert_eq!(summary.frame_bytes == 0, data.is_empty());
+        let mut seen = [true; 3];
+        let result = capture.observed_terminals(&owner, &orders, n(1), &mut seen);
+        if data.is_empty() {
+            assert!(matches!(result, Err(Error::Denied)));
+            assert_eq!(seen, [false; 3]);
+        } else {
+            result.unwrap();
+            assert_eq!(seen, [true, true, false]);
+        }
+        capture.release();
+        seen.fill(true);
+        assert!(matches!(
+            capture.observed_terminals(&owner, &orders, n(1), &mut seen),
+            Err(Error::Released)
+        ));
+        assert_eq!(seen, [false; 3]);
+    }
 }

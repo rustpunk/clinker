@@ -4,9 +4,9 @@
 
 ### Current artifact compatibility
 
-The executor accepts display v1, private ingress v2 and observation v3 with binary frame v1. The three checksums cover separate domains. Verify against a trusted seal and the current engine version. Recompute the ordered frame digest during private readback. Unknown versions, prior layouts missing required evidence and mismatched checksums require recapture. There is no implicit upgrade. Only executor-issued retained evidence can verify a baseline.
+The executor accepts display v1, private ingress v2 and observation v3 with binary frame v3. The three checksums cover separate domains. Verify against a trusted seal and the current engine version. Recompute the ordered frame digest during private readback. Unknown versions, prior layouts missing required evidence and mismatched checksums require recapture. There is no implicit upgrade. Only executor-issued retained evidence can verify a baseline.
 
-A direct multi-input display batch visits supplied snapshots in terminal order. It makes no claim about production merge order. Exact execution accepts one authorized unframed virtual source. The synchronous path uses the production row evaluators without starting ingestion workers or activating configured sources, sinks or dead-letter delivery. It can still use the private spill directory supplied by the host.
+A direct multi-input display batch visits supplied snapshots in terminal order. It makes no claim about production merge order. Record replay accepts one authorized unframed virtual source. Finite batch replay binds every required virtual input before execution. The synchronous path uses the production row evaluators without starting ingestion workers or activating configured sources, sinks or dead-letter delivery. It can still use the private spill directory supplied by the host.
 
 ## What stops at a breakpoint
 
@@ -36,11 +36,19 @@ Bind each capture to the plan's semantic fingerprint with effective runtime vari
 
 Enable `debugger` on `clinker-exec` and import `clinker_exec::preview`. The module rustdoc contains a runnable end-to-end example. This is a trusted in-process API. There is no network transport.
 
-1. Compare `CAPABILITIES` and pass the host’s required `Versions` to `Preview::negotiate`. Protocol 1 requires display page 1, private capsule 3 and frame 1. Every component must match. Recompile and recapture after an incompatible change. Supply a private directory, finite `Budget` and a revocation token. Reserve an artifact quota for every live handle plus temporary comparison storage. Apply deadlines and process memory limits at the host.
+1. Compare `CAPABILITIES` and pass the host’s required `Versions` to `Preview::negotiate`. Protocol 1 requires display page 1, private capsule 3 and frame 3. Every component must match. Recompile and recapture after an incompatible change. Supply a private directory, finite `Budget` and a revocation token. Reserve an artifact quota for every live handle plus temporary comparison storage. Apply deadlines and process memory limits at the host.
 2. Admit YAML and workspace resources inside an isolated compiler worker. Parsing can read environment variables. Compilation can consult paths and compositions. Use `Preview::compile` with the admitted configuration, explicit context and effective variables. Keep diagnostics private until sanitized. Discover authored addresses and ports with `Program::boundaries`. Local eligibility alone cannot authorize an entire path.
 3. Resolve source, target and phase with `Preview::select`. Use `Selection::empty_row` to obtain the source layout. Validate every supplied field and the immutable source revision. Report interrupted or failed reads explicitly. Construct `Access` from authenticated host state and pass a fresh cancellation signal, including when retrying. Interrupt a running operation with `Cancel::request` on its clone. Revoke the session separately on loss of access.
 4. Call `capture` for a complete finite observation. A successful call returns a private `Capsule`. Pass current grants to `inspect`. Check `Page::restricted` for masked data and `Page::end` for truncation. A limited page leaves the private evidence intact. Use `summary` only for an authorized whole-capture accounting view. No progress callback participates in execution.
 5. Call `verify` for an unchanged baseline. For an edit, compile and select again in the same negotiated session and call `replay` on the original selection. Inspect the separate result through the edited selection. Each run receives a fresh memory arbitrator and spill quota. Sweep idle handles, release individual captures and drop the session’s remaining handles on shutdown. Keep raw diagnostics, revisions, records, manifests and scope identifiers out of telemetry, OpenLineage and public responses.
+
+### Discover a finite batch
+
+Use `CAPABILITIES` for the original record workflow. Check `BATCH_CAPABILITIES` separately for finite batches. A build can offer binary hash joins while a specific join still depends on a clock and cannot run. Neither list grants access to data.
+
+For setup on an existing compilation, `CompiledPlan::debug_batch_setup` returns the ordered root sources and whether a complete partition is required. It checks the selected call chain and the locality of every contributing join expression. It cannot validate the supplied records. In the negotiated session use `Preview::multi_inputs` for ordinary batches or `Preview::partition_inputs` for eligible top-level grouped paths. Require every class returned by `MultiSelection::required_capabilities` and check optional operations separately. For example, a pause with input inspection needs `RetainedIngress`, and an edited batch additionally needs `Replay`. Refuse an unavailable operation. Recheck the selection after every edit.
+
+Authorize every source, revision and visible field before binding. The complete set, EOF, memory and spill budgets, cancellation and lease still apply. A scoped invocation can have several aliases for the same root input. Never infer arm order from the deduplicated source list.
 
 ## Which operations can replay
 
@@ -112,9 +120,9 @@ Each read attempt is charged, including the attempt that observes the end of eac
 
 The executor's `debugger::transcript` module encodes one unredacted event into caller-provided scratch space. The host must admit the storage before use, keep it private and clear it on release. Encoding failures clear the supplied slot. The decoder returns borrowed views, including ordered value tokens, without materializing a second copy. This path is separate from display JSON. Never send these frames to a browser, logging or telemetry.
 
-Version 1 uses four magic bytes `CLDF`, a little-endian 16-bit schema version, a little-endian 64-bit payload length, a postcard payload and a 32-byte BLAKE3 checksum covering the header and payload. Decoding validates version, exact length, integrity, event structure, causal direction and value nesting before exposing fields. The checksum detects corruption. Only accept host-created frames bound to an authorized manifest. The decoder does not authenticate a caller, prove map-key uniqueness, validate cross-frame order or enforce expiry.
+Version 3 uses four magic bytes `CLDF`, a little-endian 16-bit schema version, a little-endian 64-bit payload length, a postcard payload and a 32-byte BLAKE3 checksum covering the header and payload. Decoding validates version, exact length, integrity, event structure, causal direction and value nesting before exposing fields. The checksum detects corruption. Only accept host-created frames bound to an authorized manifest. The decoder does not authenticate a caller, prove map-key uniqueness, validate cross-frame order or enforce expiry.
 
-An event carries its sequence, terminal index and optional causal predecessor. Source ordinals refer to snapshot slots. Records contain ordered schema names and roles, typed values, scoped variables, document and framing identifiers, private source-file identity and ordered envelope sections. A structural close preserves both its final context and the representative record with original failure attribution. Drops and rejections have separate tags. Value tokens preserve map order, floating-point bits, decimal scale and leap seconds. Containers nest at most 64 levels. The frame schema is independent of runtime record and spill layouts.
+An event carries its sequence, terminal index and optional causal predecessor. Matched join events also carry the lookup parent sequence. Source ordinals refer to snapshot slots. Records contain ordered schema names and roles, typed values, scoped variables, document and framing identifiers, private source-file identity and ordered envelope sections. A structural close preserves both its final context and the representative record with original failure attribution. Drops and rejections have separate tags. Value tokens preserve map order, floating-point bits, decimal scale and leap seconds. Containers nest at most 64 levels. The frame schema is independent of runtime record and spill layouts.
 
 ### Private capture storage during a run
 
@@ -242,15 +250,25 @@ Require finite per-session and per-run limits for rows, bytes, scan work, elapse
 
 Use fixed operation and outcome labels for metrics. Keep payloads, expressions, variable values, file names and credentials out of telemetry. OpenLineage describes provenance independently of the debug transcript. Checkpoint recovery restarts production work and DLQ recovery handles rejected records. Neither establishes a complete debugger input or grants permission to replay external effects.
 
+### Finite batch completion and destinations
+
+After checking `BatchCapability::CompletionSummary`, an authorized host can call `MultiCapture::summary` to read private counts. The operation distinguishes an initial capture, an edited replay and an unchanged downstream extension. Each summary covers only that execution. The source count includes empty snapshots. Input rows count each source once even when several arms reference it. Event and logical frame byte totals come from the shared execution meter, including intermediates, across all ports. They differ from retained or spilled bytes in `storage_report`.
+
+Only the selected target contributes to emitted, dropped and rejected counts. An inclusive Route can emit more rows than it receives. A rejection before branch selection has no destination. Only an explicit drop event counts as dropped. A join without a matching row need not emit any event. A complete zero count is different from an unavailable summary. Never expose these private counts as page coverage or send them to telemetry or OpenLineage.
+
+To follow a pinned driver, check `BatchCapability::DriverDestinations` and call `observed_terminals` with its source, one-based input ordinal and one flag per compiled terminal. Authorize all its destination associations first. For Route and Cull, the flags identify outputs reached by at least one descendant. They reveal no values, reasons or multiplicities. A failure clears all flags. Discard the result on error and resolve names again after edits.
+
+Both operations check current access, scan the entire sealed target and poll for cancellation and expiry. Neither reads retained ingress or runs a baseline. Use `verify` to establish reproduction. A display limit has no bearing on these queries.
+
 ### Direct join contributions
 
 Use `MultiCapture::inspect_parents` only after authorizing source associations for every frozen input. Optionally supply a driving source and its one-based ordinal. For each directly matched join emission the display includes a `lookup` object with `source` and a decimal string `input`. This identifies the source of the chosen build record. Repeated descendants of one source can share that identity. Missing metadata cannot explain the absence of a row. Follow later stages by driver and inspect the earlier join separately. Field grants remain independent.
 
-Existing inspection calls continue to omit lookup evidence. The private version 1 tag list adds Joined at the end for process-local batch streams only. Previously assigned tags and layouts remain unchanged. There is no import or interchange of these private streams.
+Ordinary value inspection omits lookup evidence. The private version 3 `Joined` frame encodes both source origins and the immediate lookup parent alongside the probe parent. Earlier layouts require recapture. There is no import or interchange of these private streams.
 
 ### Immediate batch event links
 
-Each source frame begins without a parent. In a finite multi-input capture, each Merge, Transform or Route emission carries the sequence of its incoming event. A Combine result carries the sequence of the probe event, with matched lookup source evidence recorded separately. Multiple results can share one parent. A named port may skip sequence numbers because other ports emitted events between them.
+Each source frame begins without a parent. In a finite multi-input capture, each Merge, Transform or Route emission carries the sequence of its incoming event. A Combine result carries the sequence of the probe event. A match also records the lookup event sequence. Both parents must precede the result. Multiple results can share one parent. A named port may skip sequence numbers because other ports emitted events between them.
 
 These sequences are private to a single evaluation. Released intermediate pages cannot be reopened by sequence, and sequence numbers from another evaluation cannot establish correspondence. Field grants and source inspection do not expose private event links. The private Reshape test exercises typed frames before and after forced spill, independently of batch admission.
 
@@ -293,3 +311,31 @@ The mapper uses fixed stack space for at most 100 immediate input identities and
 For a single authorized driving record, use `MultiCapture::inspect_group_history` on each direct Reshape or Cull terminal. Authorize source, lookup and immediate event associations and supply a grant for `$meta.synthetic` on every output. Discard the mapping if any input or output page is incomplete or belongs to a different plan, snapshot, driver or invocation. Keep the original event order. Each nonzero byte names the one-based position within the incoming events for this driver at the current operation. It never identifies a production record or a reusable replay boundary.
 
 The admitted Reshape emits each original and any children. Cull orders complete groups and emits each input once across the kept and removed streams. Thus the sorted distinct immediate parent sequences recover the driver’s arrival order, including ties in the business sort keys. An original and its children share that parent. The fixed stack index covers at most eight emissions across the combined terminals and returns no links on overflow or missing parents. It runs inside the existing authenticated projection pass and retains no records or variable-size state. Other operator kinds have no such guarantee. This projection adds no operator execution, changes to routing, lineage metadata or telemetry lifecycle.
+
+### Why a driving record stopped at a join
+
+Check for `BatchCapability::JoinStops`. Authorize the source association, lookup multiplicity and filter outcomes for both inputs before calling `InputSet::capture_following_join` with the source address and its one-based ordinal. The selected target must be a supported Combine. The result includes the ordinary output capture and three counts for this execution.
+
+| Counter | What the operator observed |
+| --- | --- |
+| `unmatched` | A probe found no qualifying match and the miss policy skipped it. |
+| `filtered_matches` | The join body filtered a qualifying pair. Each filtered match counts separately. |
+| `filtered_misses` | A probe missed, the operator filled the lookup fields with nulls and the body filtered that result. |
+
+A driver may reach the join more than once. Some pairs may emit even when other pairs were filtered. Zeroes on an empty page leave the cause unknown. The driver might never have reached the join. The counters carry no lookup values or event links. They are available only after a successful capture and cannot be recovered from a retained output or reused for a revised draft.
+
+### Which pairs did the join body filter out?
+
+Check for `BatchCapability::FilteredJoinPairs` and authorize both input relationships and the filter decisions. Keep the original direct Combine with `capture_with_ingress`. Call `retained_filtered_matches` with the owner's current access. Enumerate the one-based driver and lookup positions in that order, regardless of alias order. Use the positions only with complete input pages in capture order from the same pause. Sorting a table must preserve that original index.
+
+For example, a lookup row can appear three times after an earlier join. Filtering the first two events and emitting the third gives two filtered pairs with distinct lookup positions, even when all three share the same source and ordinal. Only qualifying matches that reach the body and fail its filter produce pairs. A failed key or residual predicate, skipped miss and filtered null-filled miss have no matched lookup event.
+
+An empty iterator means no matched pair was filtered. An absent map means the stage is ineligible or an input exceeded 100 events. Access without retained inputs is denied. Expiry, revocation, cancellation, release or a different revision invalidate the query. It contains no field values, source identifiers or private sequence numbers. Never infer permissions from the presence of a capability or apply an original map to an edited run.
+
+The inline map uses 100 words of 128 bits, independent of input volume and match count. No collection grows with the number of filtered pairs. The two retained input streams use the existing spillable transcript budget. This is private inspection evidence. The engine neither emits filtered rows nor includes these decisions in a portable recording.
+
+### What happened to an unmatched driver
+
+When the host advertises `BatchCapability::RetainedJoinMisses`, query `MultiCapture::retained_join_misses` under the same retained-input permissions and limits as filtered pairs. Each result identifies the one-based driver event from the original pause. Preserve its position when sorting or swapping the displayed inputs. A repeated source ordinal can identify several different events.
+
+`Skipped` means the body did not run. With null-filled lookup fields the body can reject the row (`Filtered`) or emit it (`Emitted`). A miss has no lookup parent. It does not distinguish a missing key from a failed residual condition. A failed execution supplies no such decision. An empty iterator records no misses, while an absent map leaves the result unknown.

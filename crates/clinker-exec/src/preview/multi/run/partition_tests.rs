@@ -233,8 +233,8 @@ fn exercise(
             // resident in the same pool, as during baseline verification.
             let mut buffer = [0; 4096];
             let interrupted = Batch {
-                nodes: &selected.nodes,
-                arms: &selected.arms,
+                strategy: clinker_plan::config::ErrorStrategy::FailFast,
+                steps: &selected.steps,
                 inputs: &bound.inputs,
                 vars: Default::default(),
                 budget: &arb,
@@ -253,7 +253,7 @@ fn exercise(
                     bound.poll(&owner, capture.until)
                 },
             }
-            .run(&mut buffer);
+            .run(&mut buffer, false, None);
             assert!(matches!(interrupted, Err(Error::Denied)));
         } else {
             revoke.request();

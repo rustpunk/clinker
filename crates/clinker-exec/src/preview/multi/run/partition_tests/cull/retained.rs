@@ -194,6 +194,13 @@ fn retained_probe() {
     assert_eq!(paused.until, replay.until);
     // Advance only the test pause to its deadline without sleeping.
     paused.until = Instant::now();
+    assert!(matches!(paused.summary(&owner), Err(Error::Expired)));
+    let mut seen = [true; 2];
+    assert!(matches!(
+        paused.observed_terminals(&owner, &source, NonZeroU64::MIN, &mut seen),
+        Err(Error::Expired)
+    ));
+    assert_eq!(seen, [false; 2]);
     scratch.fill(1);
     assert!(matches!(
         paused.capture_downstream(&owner, &set, &mut scratch),

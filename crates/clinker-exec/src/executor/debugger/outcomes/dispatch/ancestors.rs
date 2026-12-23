@@ -92,12 +92,12 @@ impl Ancestors {
             View::Row(id, data) if id == origin => {
                 restore_input(data, schema, atoms).map_err(Error::Encoding)?
             }
-            View::Rejected(id, message) if id == origin => {
+            View::Rejected(id, cause, message) if id == origin => {
                 recorder.record_event(
                     index,
                     parent,
                     port,
-                    Event::Rejected(id, message),
+                    Event::Rejected(id, cause, message),
                     scratch,
                 )?;
                 return Ok(());

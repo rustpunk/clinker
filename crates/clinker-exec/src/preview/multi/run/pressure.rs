@@ -134,7 +134,20 @@ fn hash_probe_spills_driver_pages_and_refuses_an_oversized_build_probe() {
             let _walk = capture.pool.enter();
             let mut i = 0u64;
             capture.check(&owner)?.visit(|frame| {
-                let (position, _) = transcript::decode(frame).unwrap();
+                let (position, transcript::View::Row(_, row)) = transcript::decode(frame).unwrap()
+                else {
+                    panic!()
+                };
+                let key = (i + build as u64) % 256;
+                let offset = if set.revisions().next().unwrap().0 == &orders {
+                    0
+                } else {
+                    2048 - build as u64
+                };
+                assert_eq!(
+                    row.lookup_parent,
+                    (key < build as u64).then_some(offset + key)
+                );
                 assert_eq!(position.sequence, 4096 + i);
                 assert_eq!(position.parent, Some(2048 + i));
                 i += 1;
@@ -319,4 +332,336 @@ fn routed_fan_out_keeps_input_sequences_distinct_from_lookup_ordinals_probe() {
             .unwrap();
         assert_eq!(seen, parents.len());
     }
+}
+
+#[test]
+fn repeated_lookup_origin_keeps_each_build_event() {
+    crate::test_support::run_isolated(
+        "preview::multi::run::pressure::repeated_lookup_origin_keeps_each_build_event",
+        repeated_lookup_origin_probe,
+    );
+}
+
+fn repeated_lookup_origin_probe() {
+    let root = tempfile::tempdir().unwrap();
+    let cancel = Cancel::default();
+    let owner = Access {
+        scope: Scope {
+            user: [1; 32],
+            workspace: [2; 32],
+            session: [3; 32],
+        },
+        revision: [9; 32],
+        cancel: &cancel,
+    };
+    let host = Preview::negotiate(
+        VERSIONS,
+        Budget {
+            limits: Limits {
+                sources: n(2),
+                scan: n(5),
+                rows: n(20),
+                bytes: n(1 << 20),
+            },
+            memory: n(128 << 20),
+            spill: n(1 << 20),
+            atoms: NonZeroUsize::new(128).unwrap(),
+            lifetime: Duration::from_secs(30),
+        },
+        root.path(),
+        Cancel::default(),
+    )
+    .unwrap();
+    let yaml = PLAN
+        .replace("facts.n + (lookup.n ?? 0)", "facts.n")
+        .replace("match: first", "match: all")
+        .replace(
+            "  - type: sink",
+            r#"  - type: combine
+    name: paired
+    input: {driver: returns, detail: joined}
+    config:
+      where: "driver.n == detail.total"
+      propagate_ck: driver
+      match: all
+      on_miss: skip
+      cxl: emit result = detail.total
+  - type: sink"#,
+        )
+        .replace(
+            "name: out\n    input: joined",
+            "name: out\n    input: paired",
+        );
+    let plan = host
+        .compile(
+            &parse_config(&yaml).unwrap(),
+            &CompileContext::new(root.path()),
+            Default::default(),
+        )
+        .unwrap();
+    let addr = |name: &str| AuthoredNodeAddress::new(&[], name);
+    let sel = host.multi_inputs(&plan, &addr("paired")).unwrap();
+    let orders = addr("orders");
+    let returns = addr("returns");
+    let input = |source| {
+        let mut row = sel.empty_row(source).unwrap();
+        row.set("n", Value::Integer(1));
+        row
+    };
+    let files = [
+        Snapshot {
+            source: &orders,
+            revision: [1; 32],
+            rows: &[input(&orders), input(&orders)],
+            completion: Ok(()),
+        },
+        Snapshot {
+            source: &returns,
+            revision: [2; 32],
+            rows: &[input(&returns)],
+            completion: Ok(()),
+        },
+    ];
+    let mut scratch = [0; 8192];
+    let set = sel
+        .bind(
+            &[(&orders, [1; 32]), (&returns, [2; 32])],
+            &files,
+            &cancel,
+            &mut scratch,
+        )
+        .unwrap();
+    let capture = set.capture_with_ingress(&owner, &mut scratch).unwrap();
+    capture.verify(&owner, &mut scratch).unwrap();
+    let links = capture.retained_join_links(&owner).unwrap().unwrap();
+    assert_eq!(links.driver, 0);
+    assert_eq!(
+        links.rows(),
+        &[[1, 1], [1, 2], [1, 3], [1, 4], [1, 5], [1, 6]]
+    );
+    let cancelled = Cancel::default();
+    cancelled.request();
+    assert!(matches!(
+        capture.retained_join_links(&Access {
+            cancel: &cancelled,
+            ..owner
+        }),
+        Err(Error::Cancelled)
+    ));
+    assert!(matches!(
+        set.capture(&owner, &mut scratch)
+            .unwrap()
+            .retained_join_links(&owner),
+        Err(Error::Denied)
+    ));
+    let _walk = capture.pool.enter();
+    let output = capture.check(&owner).unwrap();
+    let mut arms = [vec![], vec![]];
+    for (i, arm) in arms.iter_mut().enumerate() {
+        output
+            .visit_input(i, |frame| {
+                let (pos, transcript::View::Row(origin, _)) = transcript::decode(frame).unwrap()
+                else {
+                    panic!()
+                };
+                arm.push((pos.sequence, origin));
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(arms[0].len(), 1);
+    assert_eq!(arms[1].len(), 6);
+    let mut seen = 0;
+    output
+        .visit(|frame| {
+            let (pos, transcript::View::Row(driver, row)) = transcript::decode(frame).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(pos.parent, Some(arms[0][0].0));
+            assert!(driver == arms[0][0].1);
+            let (seq, origin) = arms[1][seen];
+            assert!(row.lookup == Some(origin));
+            assert_eq!(row.lookup_parent, Some(seq));
+            if seen % 2 == 1 {
+                assert!(arms[1][seen - 1].1 == origin);
+                assert_ne!(arms[1][seen - 1].0, seq);
+            }
+            seen += 1;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(seen, 6);
+}
+
+#[test]
+fn filtered_pairs_at_page_limit() {
+    crate::test_support::run_isolated(
+        "preview::multi::run::pressure::filtered_pairs_at_page_limit",
+        filtered_pairs_at_page_limit_probe,
+    );
+}
+
+fn filtered_pairs_at_page_limit_probe() {
+    for miss in [false, true] {
+        verify_join_decisions(miss);
+    }
+}
+
+fn verify_join_decisions(miss: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let cancel = Cancel::default();
+    let owner = Access {
+        scope: Scope {
+            user: [1; 32],
+            workspace: [2; 32],
+            session: [3; 32],
+        },
+        revision: [9; 32],
+        cancel: &cancel,
+    };
+    let host = Preview::negotiate(
+        VERSIONS,
+        Budget {
+            limits: Limits {
+                sources: n(2),
+                scan: n(204),
+                rows: n(405),
+                bytes: n(1 << 20),
+            },
+            memory: n(128 << 20),
+            spill: n(1 << 20),
+            atoms: NonZeroUsize::new(128).unwrap(),
+            lifetime: Duration::from_secs(60),
+        },
+        root.path(),
+        Cancel::default(),
+    )
+    .unwrap();
+    let yaml = PLAN
+        .replace("facts: merged", "facts: returns")
+        .replace("match: first", "match: all")
+        .replace(
+            "cxl: emit total = facts.n + (lookup.n ?? 0)",
+            "cxl: |\n        filter facts.n != lookup.n\n        emit total = facts.n",
+        );
+    let yaml = if miss {
+        yaml.replace("on_miss: null_fields", "on_miss: skip")
+    } else {
+        yaml
+    };
+    let plan = host
+        .compile(
+            &parse_config(&yaml).unwrap(),
+            &CompileContext::new(root.path()),
+            Default::default(),
+        )
+        .unwrap();
+    let addr = |name: &str| AuthoredNodeAddress::new(&[], name);
+    let sel = host.multi_inputs(&plan, &addr("joined")).unwrap();
+    let orders = addr("orders");
+    let returns = addr("returns");
+    let inputs = |source| {
+        let mut row = sel.empty_row(source).unwrap();
+        row.set("n", Value::Integer(1));
+        vec![row; 101]
+    };
+    let lookup = inputs(&orders);
+    let mut driver = inputs(&returns);
+    if miss {
+        driver[99].set("n", Value::Integer(2));
+    }
+    let mut scratch = [0; 8192];
+    for (a, b) in [(100, 100), (100, 101), (101, 100)] {
+        let files = [
+            Snapshot {
+                source: &orders,
+                revision: [1; 32],
+                rows: &lookup[..b],
+                completion: Ok(()),
+            },
+            Snapshot {
+                source: &returns,
+                revision: [2; 32],
+                rows: &driver[..a],
+                completion: Ok(()),
+            },
+        ];
+        let set = sel
+            .bind(
+                &[(&orders, [1; 32]), (&returns, [2; 32])],
+                &files,
+                &cancel,
+                &mut scratch,
+            )
+            .unwrap();
+        let budget = host.resources(&owner).unwrap().budget;
+        let capture = set
+            .capture_retained(
+                &owner,
+                &mut scratch,
+                Instant::now(),
+                budget.clone(),
+                Retention::WithInputs,
+            )
+            .unwrap();
+        assert_eq!(capture.summary(&owner).unwrap().emitted, 0);
+        assert_eq!(budget.cumulative_spill_bytes(), 0);
+        if a == 100 && b == 100 {
+            let matched = if miss { 99 } else { 100 };
+            let check_misses = || {
+                assert!(
+                    capture
+                        .retained_join_misses(&owner)
+                        .unwrap()
+                        .unwrap()
+                        .eq(miss.then_some((100, JoinMiss::Skipped)))
+                );
+            };
+            check_misses();
+            let expected = || (1..=matched).flat_map(|i| (1..=100).map(move |j| (i, j)));
+            assert!(
+                capture
+                    .retained_filtered_matches(&owner)
+                    .unwrap()
+                    .unwrap()
+                    .eq(expected())
+            );
+            // A separate reservation forces the retained input pages to
+            // spill. Verify the exact pairs against both reloaded streams.
+            let _walk = capture.pool.enter();
+            use crate::pipeline::memory::ledger::Requester;
+            let held = budget
+                .reserve(
+                    budget.limit() - budget.charged_bytes() + 1,
+                    Requester::governed(),
+                )
+                .unwrap();
+            assert!(budget.cumulative_spill_bytes() > 0);
+            drop(held);
+            assert!(
+                capture
+                    .retained_join_links(&owner)
+                    .unwrap()
+                    .unwrap()
+                    .rows()
+                    .is_empty()
+            );
+            assert!(
+                capture
+                    .retained_filtered_matches(&owner)
+                    .unwrap()
+                    .unwrap()
+                    .eq(expected())
+            );
+            check_misses();
+            capture.verify(&owner, &mut scratch).unwrap();
+        } else {
+            assert!(capture.retained_filtered_matches(&owner).unwrap().is_none());
+            assert!(capture.retained_join_misses(&owner).unwrap().is_none());
+        }
+        drop(capture);
+        assert_eq!(budget.charged_bytes(), 0);
+    }
+    assert!(root.path().read_dir().unwrap().next().is_none());
 }

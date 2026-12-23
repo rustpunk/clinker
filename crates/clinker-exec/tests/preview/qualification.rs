@@ -305,6 +305,25 @@ fn negotiated_capabilities_are_closed_and_never_include_publication() {
         }
     }
     assert_eq!(CAPABILITIES.len(), 8);
+    use BatchCapability::*;
+    let supported = [
+        VirtualInputs,
+        ConcatMerge,
+        BinaryHashCombine,
+        ScopedCalls,
+        CompletePartition,
+        Outcomes,
+        RetainedIngress,
+        Replay,
+        Downstream,
+        CompletionSummary,
+        DriverDestinations,
+        JoinStops,
+        FilteredJoinPairs,
+        RetainedJoinMisses,
+    ];
+    assert_eq!(BATCH_CAPABILITIES.len(), supported.len());
+    assert!(supported.iter().all(|op| BATCH_CAPABILITIES.contains(op)));
     let unknown = YAML.replace("type: transform", "type: unknown_effect");
     assert!(parse_config(&unknown).is_err());
 }
@@ -531,4 +550,384 @@ fn input_scope_precedes_display_limits_and_preserves_all_descendants() {
             assert_eq!(page.end, end);
         }
     }
+}
+
+fn ingress_rows(
+    selection: &Selection<'_>,
+    capsule: &mut Capsule,
+    owner: &Access<'_>,
+) -> Vec<(String, String)> {
+    let mut output = [0; 4096];
+    let page = selection
+        .inspect_ingress(
+            capsule,
+            owner,
+            Display {
+                terminal: 0,
+                grants: &[Grant {
+                    terminal: 0,
+                    field: "n",
+                }],
+                limit: n(20),
+            },
+            &mut [0; 4096],
+            &mut output,
+        )
+        .unwrap();
+    assert_eq!(page.end, End::Complete);
+    let text = std::str::from_utf8(page.json).unwrap();
+    assert!(!text.contains("private-"));
+    text.lines()
+        .map(|line| {
+            let e: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(e["outcome"], "row");
+            assert_eq!(e["cells"][0]["name"], "n");
+            (
+                e["input"].as_str().unwrap().to_owned(),
+                e["cells"][0]["value"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn retained_ingress_reads_the_selected_handoff_only() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let host = Preview::negotiate(VERSIONS, budget(), root, Cancel::default()).unwrap();
+    let cancel = Cancel::default();
+    let owner = access(&cancel);
+    let upstream = r#"  - type: transform
+    name: expand
+    input: orders
+    config:
+      max_expansion: 2
+      cxl: |
+        emit each item in [n, n + 10] {
+          emit n = item
+        }
+  - type: route
+    name: choose
+    input: expand
+    config:
+      mode: inclusive
+      conditions:
+        other: 'n > 0'
+        chosen: 'n > 1'
+      default: remaining
+  - type: transform
+    name: total
+    input: choose.chosen"#;
+    let yaml = YAML.replace(
+        "  - type: transform\n    name: total\n    input: orders",
+        upstream,
+    );
+    let base = program(&host, root, &yaml).unwrap();
+    let selection = select(&host, &base, Phase::After).unwrap();
+    let mut captured = dispatch(&selection, &owner);
+    let expected = [("1", "2"), ("1", "12"), ("2", "11"), ("3", "10")]
+        .map(|(id, v)| (id.to_string(), v.to_string()));
+    assert_eq!(ingress_rows(&selection, &mut captured, &owner), expected);
+    let edit = program(&host, root, &yaml.replace("n + 1'", "n + 3'")).unwrap();
+    let edited = select(&host, &edit, Phase::After).unwrap();
+    let mut replay = selection
+        .replay(
+            &mut captured,
+            &owner,
+            &edited,
+            &mut [0; 4096],
+            &mut [0; 4096],
+        )
+        .unwrap();
+    assert_eq!(ingress_rows(&selection, &mut captured, &owner), expected);
+    let mut output = [1; 4096];
+    assert!(matches!(
+        edited.inspect_ingress(
+            &mut replay,
+            &owner,
+            Display {
+                terminal: 0,
+                grants: &[],
+                limit: n(1)
+            },
+            &mut [0; 4096],
+            &mut output
+        ),
+        Err(Error::Denied)
+    ));
+    assert_eq!(output, [0; 4096]);
+}
+
+#[test]
+fn retained_ingress_honors_projection_limits_binding_and_release() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let host = Preview::negotiate(VERSIONS, budget(), root, Cancel::default()).unwrap();
+    let cancel = Cancel::default();
+    let owner = access(&cancel);
+    let base = program(&host, root, &route("inclusive", "n > 1")).unwrap();
+    let selection = select(&host, &base, Phase::After).unwrap();
+    let mut captured = dispatch(&selection, &owner);
+    assert_eq!(
+        ingress_rows(&selection, &mut captured, &owner),
+        [("1", "2"), ("2", "1"), ("3", "0")].map(|(i, v)| (i.into(), v.into()))
+    );
+    let masked = || Display {
+        terminal: 0,
+        grants: &[],
+        limit: n(1),
+    };
+    let mut output = [1; 4096];
+    let mut read = [1; 4096];
+    let page = selection
+        .inspect_ingress(&mut captured, &owner, masked(), &mut read, &mut output)
+        .unwrap();
+    assert_eq!(page.end, End::RowLimit);
+    assert!(page.restricted);
+    assert_eq!(page.events, 1);
+    assert!(!std::str::from_utf8(page.json).unwrap().contains("value"));
+    let page = selection
+        .inspect_ingress(
+            &mut captured,
+            &owner,
+            masked(),
+            &mut read,
+            &mut output[..16],
+        )
+        .unwrap();
+    assert_eq!(page.end, End::ByteLimit);
+    assert!(page.json.is_empty());
+    let foreign = Access {
+        scope: Scope {
+            user: [8; 32],
+            ..owner.scope
+        },
+        ..owner
+    };
+    assert!(matches!(
+        selection.inspect_ingress(&mut captured, &foreign, masked(), &mut read, &mut output),
+        Err(Error::Denied)
+    ));
+    assert_eq!(output, [0; 4096]);
+    let stale = Access {
+        revision: owner.revision.map(|byte| !byte),
+        ..owner
+    };
+    assert!(matches!(
+        selection.inspect_ingress(&mut captured, &stale, masked(), &mut read, &mut output),
+        Err(Error::Incompatible)
+    ));
+    assert!(matches!(
+        selection.inspect_ingress(
+            &mut captured,
+            &owner,
+            Display {
+                terminal: 1,
+                ..masked()
+            },
+            &mut read,
+            &mut output
+        ),
+        Err(Error::Denied)
+    ));
+    let before = select(&host, &base, Phase::Before).unwrap();
+    let mut prior = dispatch(&before, &owner);
+    assert!(matches!(
+        before.inspect_ingress(&mut prior, &owner, masked(), &mut read, &mut output),
+        Err(Error::Denied)
+    ));
+    let branch = host
+        .select(
+            &base,
+            addr("orders"),
+            Selector {
+                address: addr("total"),
+                port: Some(Port::Output("zeta".into())),
+            },
+            Phase::After,
+        )
+        .unwrap();
+    let mut scoped = dispatch(&branch, &owner);
+    assert!(matches!(
+        branch.inspect_ingress(&mut scoped, &owner, masked(), &mut read, &mut output),
+        Err(Error::Denied)
+    ));
+    captured.release();
+    assert!(matches!(
+        selection.inspect_ingress(&mut captured, &owner, masked(), &mut read, &mut output),
+        Err(Error::Released)
+    ));
+}
+
+#[test]
+fn retained_ingress_excludes_ancestor_rejects_and_drops() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let host = Preview::negotiate(VERSIONS, budget(), root, Cancel::default()).unwrap();
+    let cancel = Cancel::default();
+    let owner = access(&cancel);
+    let yaml = transform("filter 1 / (n - 1) > 0\nemit n = n + 40")
+        .replace("name: total", "name: prepare")
+        .replace(
+            "  - type: sink",
+            r#"  - type: transform
+    name: total
+    input: prepare
+    config: {cxl: 'emit doubled = n * 2'}
+  - type: sink"#,
+        );
+    let base = program(&host, root, &yaml).unwrap();
+    let selection = select(&host, &base, Phase::After).unwrap();
+    let mut captured = dispatch(&selection, &owner);
+    assert_eq!(
+        ingress_rows(&selection, &mut captured, &owner),
+        [("1".into(), "42".into())]
+    );
+}
+
+#[test]
+fn outcome_codes_require_explicit_inspection_and_never_include_diagnostics() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let host = Preview::negotiate(VERSIONS, budget(), root, Cancel::default()).unwrap();
+    let cancel = Cancel::default();
+    let owner = access(&cancel);
+    let base = program(
+        &host,
+        root,
+        &transform("filter 1 / (n - 1) > 0\nemit n = n"),
+    )
+    .unwrap();
+    let selection = select(&host, &base, Phase::After).unwrap();
+    let mut captured = dispatch(&selection, &owner);
+    let masked = || Display {
+        terminal: 0,
+        grants: &[],
+        limit: n(20),
+    };
+    let mut read = [0; 4096];
+    let mut output = [0; 4096];
+    let page = selection
+        .inspect_outcomes(
+            &mut captured,
+            &owner,
+            masked(),
+            None,
+            &mut read,
+            &mut output,
+        )
+        .unwrap();
+    assert_eq!(page.end, End::Complete);
+    assert!(page.restricted);
+    let text = std::str::from_utf8(page.json).unwrap();
+    let lines: Vec<_> = text.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].contains("redacted") && !lines[0].contains("reason"));
+    assert_eq!(
+        lines[1],
+        r#"{"version":1,"terminal":0,"outcome":"rejected","reason":"division_by_zero","input":"2"}"#
+    );
+    assert_eq!(
+        lines[2],
+        r#"{"version":1,"terminal":0,"outcome":"dropped","reason":"filtered","input":"3"}"#
+    );
+    let expected = format!("{}\n", lines[1]);
+    let page = selection
+        .inspect_outcomes(
+            &mut captured,
+            &owner,
+            masked(),
+            Some(n(2)),
+            &mut read,
+            &mut output,
+        )
+        .unwrap();
+    assert_eq!(page.json, expected.as_bytes());
+    assert!(page.restricted);
+    let page = selection
+        .inspect_outcomes(
+            &mut captured,
+            &owner,
+            masked(),
+            Some(n(2)),
+            &mut read,
+            &mut output[..expected.len() - 1],
+        )
+        .unwrap();
+    assert_eq!(page.end, End::ByteLimit);
+    assert!(page.json.is_empty());
+    let page = selection
+        .inspect_with_origins(&mut captured, &owner, masked(), &mut read, &mut output)
+        .unwrap();
+    assert!(!std::str::from_utf8(page.json).unwrap().contains("reason"));
+    let mut stale = access(&cancel);
+    stale.revision[0] ^= 1;
+    assert!(
+        selection
+            .inspect_outcomes(
+                &mut captured,
+                &stale,
+                masked(),
+                None,
+                &mut read,
+                &mut output
+            )
+            .is_err()
+    );
+    assert_eq!(output, [0; 4096]);
+    let before = select(&host, &base, Phase::Before).unwrap();
+    let mut input = dispatch(&before, &owner);
+    assert!(matches!(
+        before.inspect_outcomes(&mut input, &owner, masked(), None, &mut read, &mut output),
+        Err(Error::Denied)
+    ));
+}
+
+#[test]
+fn route_failures_have_no_destination() {
+    let root = tempfile::tempdir().unwrap();
+    let host = Preview::negotiate(VERSIONS, budget(), root.path(), Cancel::default()).unwrap();
+    let cancel = Cancel::default();
+    let owner = access(&cancel);
+    let yaml = route("inclusive", "6 / (n - 1) > 0")
+        .replace("nodes:", "error_handling: {strategy: continue}\nnodes:");
+    let plan = program(&host, root.path(), &yaml).unwrap();
+    let sel = select(&host, &plan, Phase::After).unwrap();
+    let mut capsule = dispatch(&sel, &owner);
+    let mut read = [0; 8192];
+    let mut output = [0; 8192];
+    sel.verify(&mut capsule, &owner, &mut read, &mut output)
+        .unwrap();
+    assert_eq!(
+        observe(&sel, &mut capsule, &owner, 3),
+        [rows(0, &[2]), rows(1, &[2]), rows(2, &[0])]
+    );
+    let failures = sel
+        .inspect_route_failures(&mut capsule, &owner, n(3), None, &mut read, &mut output)
+        .unwrap();
+    assert!(failures.restricted);
+    assert_eq!(failures.end, End::Complete);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(failures.json).unwrap(),
+        serde_json::json!({"version":1,"outcome":"rejected","input":"2","reason":"division_by_zero"})
+    );
+    let other = sel
+        .inspect_route_failures(
+            &mut capsule,
+            &owner,
+            n(3),
+            Some(n(1)),
+            &mut read,
+            &mut output,
+        )
+        .unwrap();
+    assert_eq!(other.events, 0);
+    let mut tiny = [1; 9];
+    assert_eq!(
+        sel.inspect_route_failures(&mut capsule, &owner, n(3), None, &mut read, &mut tiny)
+            .unwrap()
+            .end,
+        End::ByteLimit
+    );
+    assert_eq!(tiny, [0; 9]);
 }

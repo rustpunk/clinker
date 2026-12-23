@@ -298,7 +298,7 @@ fn compiled_route_matches_production_for_every_branch_and_default() {
                             observed[pos.port as usize].push(value)
                         }
                         View::Row(_, _) => {}
-                        View::Rejected(origin, _) => {
+                        View::Rejected(origin, ..) => {
                             assert_eq!(origin.ordinal, 2);
                             failures += 1
                         }
@@ -390,7 +390,7 @@ fn unconnected_matches_survive_without_opening_any_sinks() {
         b"clinker.observations.eof.v3\0",
         None,
         seal,
-        "b7483dc3e83c19ac1fe1841b89c42bffe4a514638a1e198f78a0bb5f87590106",
+        "c5235600a79cc63d1c7d1cb6a6faba2d11916723c23b18008c6e40aa1ea4fc8c",
     );
     decoded.version -= 1;
     assert!(!decoded.verify(manifest.frames, seal));
@@ -575,7 +575,7 @@ fn captured_transform(plan: &CompiledPlan) -> TransformTrace {
                     assert_eq!(origin.ordinal, ordinal);
                     filtered.push(origin.ordinal)
                 }
-                View::Rejected(origin, message) => {
+                View::Rejected(origin, _, message) => {
                     assert_eq!(origin.ordinal, ordinal);
                     assert!(!message.is_empty());
                     rejected.push(origin.ordinal)

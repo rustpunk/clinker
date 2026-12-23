@@ -10,11 +10,52 @@ use cxl::eval::EvalContext;
 
 type Row = (Record, SourceRowId);
 
-type Emission = (Row, u64, Option<SourceRowId>);
+type Emission = (Row, u64, Option<(SourceRowId, u64)>);
 
 pub(crate) struct Build {
     pub items: Vec<Row>,
+    pub sequences: Vec<u64>,
+    pub sequence_charge: crate::pipeline::memory::ledger::Grant,
     pub charge: crate::pipeline::memory::ledger::Grant,
+}
+
+pub(crate) struct Watch {
+    pub driver: SourceRowId,
+    pub stops: crate::preview::JoinStops,
+}
+
+/// Independent of input volume. Each cell identifies a pair of immediate
+/// events, even when earlier joins repeated one or both source ordinals.
+pub(crate) type Decisions = [ProbeDecision; 100];
+
+/// A miss excludes all matched pairs. Keep the three outcomes outside
+/// the low 100 lookup positions without growing the retained map.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct ProbeDecision(u128);
+
+impl ProbeDecision {
+    const SKIPPED: u128 = 1 << 100;
+    const FILTERED: u128 = 1 << 101;
+    const EMITTED: u128 = 1 << 102;
+
+    pub(crate) fn filtered_pairs(self) -> u128 {
+        self.0 & (Self::SKIPPED - 1)
+    }
+
+    pub(crate) fn miss(self) -> Option<crate::preview::JoinMiss> {
+        use crate::preview::JoinMiss;
+        match self.0 {
+            Self::SKIPPED => Some(JoinMiss::Skipped),
+            Self::FILTERED => Some(JoinMiss::Filtered),
+            Self::EMITTED => Some(JoinMiss::Emitted),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) enum Observation<'a> {
+    Driver(&'a mut Watch),
+    Retained(&'a mut Decisions),
 }
 
 pub(crate) fn probe(
@@ -25,6 +66,7 @@ pub(crate) fn probe(
     build: Build,
     ctx: &EvalContext<'_>,
     budget: &MemoryArbitrator,
+    observation: Option<Observation<'_>>,
     mut emit: impl FnMut(Option<Emission>) -> Result<(), Error>,
 ) -> Result<(), Error> {
     use crate::executor::combine::CombineResolverMapping;
@@ -55,12 +97,14 @@ pub(crate) fn probe(
     emit(None)?;
     let Build {
         items: build,
+        sequences,
+        sequence_charge: mut held,
         mut charge,
     } = build;
-    let ids_bytes = std::mem::size_of::<SourceRowId>().saturating_mul(build.len());
-    let mut held = budget
-        .reserve(ids_bytes as u64, Requester::governed())
-        .map_err(|_| Error::Budget)?;
+    let ids_bytes = std::mem::size_of::<SourceRowId>()
+        .checked_mul(build.len())
+        .ok_or(Error::Budget)?;
+    held.try_grow(ids_bytes as u64).map_err(|_| Error::Budget)?;
     // The live probe can retain a complete key group while evaluating
     // residuals. Cover its cloned rows and vector growth, even if a
     // subsequent body filter suppresses every output.
@@ -111,15 +155,27 @@ pub(crate) fn probe(
     };
     let mut keys = Vec::new();
     let mut count = 0;
+    let (mut watch, mut decisions) = match observation {
+        Some(Observation::Driver(w)) => (Some(w), None),
+        Some(Observation::Retained(rows)) => (None, Some(rows.iter_mut())),
+        None => (None, None),
+    };
     driver(&mut |record, id, parent| {
         emit(None)?;
         let mut rows = Charged {
             send: &mut emit,
+            sequences: &sequences,
             count,
+            missed: false,
+            decision: match &mut decisions {
+                Some(rows) => Some(rows.next().ok_or(Error::Incompatible)?),
+                None => None,
+            },
             parent,
             stop: None,
         };
         let mut failures = Vec::new();
+        let mut counters = ProbeCounters::default();
         let status = kernel.probe_row(
             ctx,
             &record,
@@ -128,7 +184,7 @@ pub(crate) fn probe(
             ProbeSink {
                 rows: &mut rows,
                 failures: &mut failures,
-                counters: &mut ProbeCounters::default(),
+                counters: &mut counters,
             },
         );
         count = rows.count;
@@ -138,6 +194,29 @@ pub(crate) fn probe(
         status.map_err(|_| Error::Execution)?;
         if !failures.is_empty() {
             return Err(Error::Execution);
+        }
+        use clinker_plan::config::pipeline_node::OnMiss;
+        if rows.missed
+            && let Some(decision) = rows.decision
+        {
+            // Only a successful miss path reaches here. Do not infer a
+            // skip simply because no output or matched pair was observed.
+            decision.0 = match (*on_miss, counters.filtered) {
+                (OnMiss::Skip, 0) => ProbeDecision::SKIPPED,
+                (OnMiss::NullFields, 1) => ProbeDecision::FILTERED,
+                (OnMiss::NullFields, 0) => ProbeDecision::EMITTED,
+                _ => return Err(Error::Incompatible),
+            };
+        }
+        if let Some(w) = watch.as_deref_mut().filter(|w| w.driver == id) {
+            let (total, add) = if !rows.missed {
+                (&mut w.stops.filtered_matches, counters.filtered)
+            } else if *on_miss == OnMiss::Skip {
+                (&mut w.stops.unmatched, 1)
+            } else {
+                (&mut w.stops.filtered_misses, counters.filtered)
+            };
+            *total = total.checked_add(add).ok_or(Error::Budget)?;
         }
         Ok(())
     })
@@ -170,30 +249,64 @@ fn probe_bytes(
         _ => return Err(Error::Unsupported),
     };
     slots
-        .checked_mul(std::mem::size_of::<MatchedBuildFailure>())
+        .checked_mul(std::mem::size_of::<(MatchedBuildFailure, usize)>())
         .and_then(|n| n.checked_add(heap))
         .ok_or(Error::Budget)
 }
 
 struct Charged<'a, F> {
     send: &'a mut F,
+    sequences: &'a [u64],
     count: usize,
+    missed: bool,
+    decision: Option<&'a mut ProbeDecision>,
     parent: u64,
     stop: Option<Error>,
 }
 impl<F: FnMut(Option<Emission>) -> Result<(), Error>> ProbeRows for Charged<'_, F> {
+    type BuildIndex = usize;
+    fn missed(&mut self) {
+        self.missed = true;
+    }
+    fn filtered_match(&mut self, index: usize) {
+        if let Some(decision) = &mut self.decision {
+            // Retained pair observations require both inputs to fit a
+            // complete page. The index is the original hash build slot.
+            if index >= self.sequences.len() || index >= 100 {
+                self.stop = Some(Error::Incompatible);
+            } else {
+                decision.0 |= 1u128 << index;
+            }
+        }
+    }
+    fn build_index(&self, index: usize) -> usize {
+        index
+    }
     fn len(&self) -> usize {
         self.count
     }
     fn emit(&mut self, row: Row) -> Result<(), PipelineError> {
         self.deliver(row, None)
     }
-    fn matched(&mut self, row: Row, lookup: SourceRowId) -> Result<(), PipelineError> {
-        self.deliver(row, Some(lookup))
+    fn matched(
+        &mut self,
+        row: Row,
+        lookup: SourceRowId,
+        index: usize,
+    ) -> Result<(), PipelineError> {
+        let Some(&sequence) = self.sequences.get(index) else {
+            self.stop = Some(Error::Incompatible);
+            return Err(PipelineError::Interrupted);
+        };
+        self.deliver(row, Some((lookup, sequence)))
     }
 }
 impl<F: FnMut(Option<Emission>) -> Result<(), Error>> Charged<'_, F> {
-    fn deliver(&mut self, row: Row, lookup: Option<SourceRowId>) -> Result<(), PipelineError> {
+    fn deliver(
+        &mut self,
+        row: Row,
+        lookup: Option<(SourceRowId, u64)>,
+    ) -> Result<(), PipelineError> {
         (self.send)(Some((row, self.parent, lookup))).map_err(|e| {
             self.stop = Some(e);
             PipelineError::Interrupted

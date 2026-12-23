@@ -83,8 +83,10 @@ independently. A bare input can follow the first declared output when
 the ordered schema and terminal maps agree and that terminal is distinct.
 The query checks the original references because lowering can discard a
 port qualifier. A named or mixed reference without a compiled producer
-port remains incomplete. Nested call inputs without their original
-per-port bindings also retain that gap.
+port remains incomplete. For a nested composition consumer,
+`BoundBody.node_input_refs` retains the references from its input bindings.
+All bindings from that producer must be bare to use the default. Missing
+references leave the choice unresolved.
 
 `BoundBody.output_port_refs` preserves the original internal selector for
 each bound output. For Cull, the same column values can occur on both

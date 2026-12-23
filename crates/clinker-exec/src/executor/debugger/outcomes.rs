@@ -721,7 +721,7 @@ impl<'plan, 'data> Recorder<'plan, 'data> {
                     &mut store,
                     parent,
                     0,
-                    Event::Rejected(origin, message),
+                    Event::Rejected(origin, transcript::RejectCause::Evaluation, message),
                     scratch,
                 )?;
                 self.manifest.rejected += 1;

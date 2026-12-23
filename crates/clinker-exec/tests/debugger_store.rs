@@ -417,7 +417,7 @@ mod ingress {
                 b"clinker.ingress.before.eof.v2\0",
                 None,
                 seal,
-                "c2fd25ffd5928f60f2552bcb8700898a4f3023c3366ac95cba4846da52992e5e",
+                "1cc184a349a22b66deea415efcee13e5d865df3d2f95923d462c9e1c3991129c",
             );
             let mut legacy = serde_json::to_value(&decoded).unwrap();
             legacy["version"] = 1.into();

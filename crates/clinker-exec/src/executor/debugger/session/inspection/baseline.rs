@@ -278,6 +278,17 @@ impl RetainedExecution {
         read: &mut [u8],
         encode: &mut [u8],
     ) -> Result<Self, Error> {
+        self.replay_target(original, edit, read, encode, false)
+    }
+
+    pub(crate) fn replay_target(
+        &mut self,
+        original: RetainedBaseline<'_>,
+        edit: Edit<'_>,
+        read: &mut [u8],
+        encode: &mut [u8],
+        allow_unchanged: bool,
+    ) -> Result<Self, Error> {
         let read = Scratch(read);
         let encode = Scratch(encode);
         let RetainedBaseline {
@@ -288,10 +299,12 @@ impl RetainedExecution {
             ..
         } = original;
         self.authorize(scope, &original.cut, revision)?;
-        let fragment = edit
-            .cut
-            .replay_fragment(&original.cut)
-            .map_err(Error::Fragment)?;
+        let fragment = if allow_unchanged {
+            edit.cut.comparison_fragment(&original.cut)
+        } else {
+            edit.cut.replay_fragment(&original.cut)
+        }
+        .map_err(Error::Fragment)?;
         if std::sync::Arc::ptr_eq(&original.resources.budget, &edit.resources.budget) {
             return Err(Error::SharedBudget);
         }

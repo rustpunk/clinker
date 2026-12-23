@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 pub use value::Atom;
 
 /// Frame schema. All discriminants and field orders below belong to this version.
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 3;
 const MAGIC: &[u8; 4] = b"CLDF";
 pub(super) const HEADER: usize = 4 + 2 + 8;
 const CHECKSUM: usize = 32;
@@ -52,13 +52,49 @@ pub struct Origin {
     pub ordinal: u64,
 }
 
+/// Closed categories without values, field names, expressions or source locations.
+/// Discriminants are part of the private frame version.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RejectCause {
+    /// No more specific category is available.
+    Evaluation,
+    /// An operand has the wrong type.
+    TypeMismatch,
+    /// A divisor evaluated to zero.
+    DivisionByZero,
+    /// A conversion failed.
+    ConversionFailed,
+    /// An integer operation exceeded its range.
+    IntegerOverflow,
+    /// An element was outside the collection.
+    IndexOutOfBounds,
+    /// Expansion exceeded the configured limit.
+    ExpansionLimit,
+}
+
+impl RejectCause {
+    pub(super) fn classify(error: &cxl::eval::EvalError) -> Self {
+        use cxl::eval::EvalErrorKind as Kind;
+        match &error.kind {
+            Kind::DivisionByZero => Self::DivisionByZero,
+            Kind::ConversionFailed { .. } => Self::ConversionFailed,
+            Kind::IntegerOverflow { .. } => Self::IntegerOverflow,
+            Kind::IndexOutOfBounds { .. } => Self::IndexOutOfBounds,
+            Kind::TypeMismatch { .. } => Self::TypeMismatch,
+            Kind::ExpansionLimitExceeded { .. } => Self::ExpansionLimit,
+            _ => Self::Evaluation,
+        }
+    }
+}
+
 /// One borrowed event to project. Document closing context can differ from
 /// the representative row's context on a structural rejection.
 pub enum Event<'a> {
     /// An input or emitted row.
     Row(Origin, &'a Record),
-    /// Direct join emission with driver and matched build source origins.
-    Joined(Origin, Origin, &'a Record),
+    /// Direct join emission with both source origins and the matched build event sequence.
+    Joined(Origin, Origin, u64, &'a Record),
     /// Document start.
     Open(&'a DocumentContext),
     /// Normal end.
@@ -79,7 +115,7 @@ pub enum Event<'a> {
     /// A filtered input without an output row.
     Dropped(Origin),
     /// A rejected input with a diagnostic.
-    Rejected(Origin, &'a str),
+    Rejected(Origin, RejectCause, &'a str),
 }
 
 /// Decoder view over the original private event payload.
@@ -95,7 +131,7 @@ pub enum View<'a> {
     /// Filtered input.
     Dropped(Origin),
     /// Rejected input.
-    Rejected(Origin, &'a str),
+    Rejected(Origin, RejectCause, &'a str),
 }
 
 /// Original structural failure metadata.
@@ -129,6 +165,8 @@ pub struct Context<'a> {
 pub struct Row<'a> {
     /// Source of the matched build row on a direct join emission only.
     pub lookup: Option<Origin>,
+    /// Exact matched build event in this capture. The driver is Position::parent.
+    pub lookup_parent: Option<u64>,
     /// Inline document state.
     pub context: Context<'a>,
     /// Typed values in schema order, including engine fields.
@@ -143,7 +181,7 @@ pub struct Row<'a> {
 pub(super) fn restore_input(
     mut row: Row<'_>,
     schema: &clinker_record::owned_storage::SharedStorage<clinker_record::Schema>,
-    mut remaining: usize,
+    limit: usize,
 ) -> Result<Record, Error> {
     if row.context.id != DocumentId::SYNTHETIC
         || row.context.grain != DocumentId::SYNTHETIC
@@ -152,12 +190,17 @@ pub(super) fn restore_input(
     {
         return Err(Error::Invalid);
     }
-    for entry in row.fields.clone().chain(row.variables.clone()) {
-        remaining = remaining
-            .checked_sub(entry.atoms.count())
-            .ok_or(Error::Capacity)?;
+    // Decode already visited every token. Check the combined field and
+    // variable budget before allocating the first value.
+    if row
+        .fields
+        .atoms
+        .checked_add(row.variables.atoms)
+        .is_none_or(|n| n > limit)
+    {
+        return Err(Error::Capacity);
     }
-    if row.fields.clone().count() != schema.column_count() {
+    if row.fields.remaining != schema.column_count() {
         return Err(Error::Invalid);
     }
     let mut values = Vec::with_capacity(schema.column_count());
@@ -269,8 +312,13 @@ impl<'a> Encoder<'a> {
                 self.write(&(Tag::Row, origin))?;
                 self.row(row)
             }
-            Event::Joined(driver, lookup, row) => {
-                self.write(&(Tag::Joined, driver, lookup))?;
+            Event::Joined(driver, lookup, parent, row) => {
+                if position.parent.is_none_or(|p| p >= position.sequence)
+                    || parent >= position.sequence
+                {
+                    return Err(Error::Invalid);
+                }
+                self.write(&(Tag::Joined, driver, lookup, parent))?;
                 self.row(row)
             }
             Event::Open(ctx) => {
@@ -300,7 +348,9 @@ impl<'a> Encoder<'a> {
                 })
             }
             Event::Dropped(origin) => self.write(&(Tag::Dropped, origin)),
-            Event::Rejected(origin, message) => self.write(&(Tag::Rejected, origin, message)),
+            Event::Rejected(origin, cause, message) => {
+                self.write(&(Tag::Rejected, origin, cause, message))
+            }
         }
     }
 }
@@ -324,7 +374,11 @@ fn take<'a, T: Deserialize<'a>>(bytes: &mut &'a [u8]) -> Result<T, Error> {
 
 /// Iterator over validated, ordered names and typed values.
 #[derive(Clone)]
-pub struct Entries<'a>(&'a [u8]);
+pub struct Entries<'a> {
+    data: &'a [u8],
+    remaining: usize,
+    atoms: usize,
+}
 
 /// One named value in a validated frame.
 pub struct Entry<'a> {
@@ -349,37 +403,48 @@ impl<'a> Iterator for Atoms<'a> {
     }
 }
 
-fn entry<'a>(data: &mut &'a [u8]) -> Result<Entry<'a>, Error> {
+fn entry<'a>(data: &mut &'a [u8]) -> Result<(Entry<'a>, usize), Error> {
     let (name, role) = take(data)?;
     let start = *data;
-    value::validate(data)?;
-    Ok(Entry {
-        name,
-        role,
-        atoms: Atoms(&start[..start.len() - data.len()]),
-    })
+    let count = value::validate(data)?;
+    Ok((
+        Entry {
+            name,
+            role,
+            atoms: Atoms(&start[..start.len() - data.len()]),
+        },
+        count,
+    ))
 }
 impl<'a> Iterator for Entries<'a> {
     type Item = Entry<'a>;
     fn next(&mut self) -> Option<Self::Item> {
-        if self.0.is_empty() {
-            None
-        } else {
-            entry(&mut self.0).ok()
+        if self.remaining == 0 {
+            return None;
         }
+        let (item, atoms) = entry(&mut self.data).ok()?;
+        self.remaining -= 1;
+        self.atoms -= atoms;
+        Some(item)
     }
 }
 
 fn entries<'a>(data: &mut &'a [u8], fields: bool) -> Result<Entries<'a>, Error> {
     let count: usize = take(data)?;
     let start = *data;
+    let mut atoms = 0;
     for _ in 0..count {
-        let item = entry(data)?;
+        let (item, n) = entry(data)?;
+        atoms += n;
         if !fields && item.role != Role::Plain {
             return Err(Error::Invalid);
         }
     }
-    Ok(Entries(&start[..start.len() - data.len()]))
+    Ok(Entries {
+        data: &start[..start.len() - data.len()],
+        remaining: count,
+        atoms,
+    })
 }
 
 fn context<'a>(data: &mut &'a [u8]) -> Result<Context<'a>, Error> {
@@ -394,6 +459,7 @@ fn context<'a>(data: &mut &'a [u8]) -> Result<Context<'a>, Error> {
 fn row<'a>(data: &mut &'a [u8]) -> Result<Row<'a>, Error> {
     Ok(Row {
         lookup: None,
+        lookup_parent: None,
         context: context(data)?,
         fields: entries(data, true)?,
         variables: entries(data, false)?,
@@ -476,8 +542,13 @@ pub fn decode(frame: &[u8]) -> Result<(Position, View<'_>), Error> {
         Tag::Joined => {
             let driver = origin(&mut data)?;
             let lookup = origin(&mut data)?;
+            let parent: u64 = take(&mut data)?;
+            if position.parent.is_none() || parent >= position.sequence {
+                return Err(Error::Invalid);
+            }
             let mut record = row(&mut data)?;
             record.lookup = Some(lookup);
+            record.lookup_parent = Some(parent);
             View::Row(driver, record)
         }
         Tag::Open => View::Open(context(&mut data)?),
@@ -493,7 +564,7 @@ pub fn decode(frame: &[u8]) -> Result<(Position, View<'_>), Error> {
             View::StructuralReject(close, origin, row, rejection)
         }
         Tag::Dropped => View::Dropped(origin(&mut data)?),
-        Tag::Rejected => View::Rejected(origin(&mut data)?, take(&mut data)?),
+        Tag::Rejected => View::Rejected(origin(&mut data)?, take(&mut data)?, take(&mut data)?),
     };
     if !data.is_empty() {
         return Err(Error::Invalid);
@@ -506,6 +577,51 @@ mod tests {
     use super::*;
     use clinker_record::{EnvelopeRecord, SchemaBuilder, Value, owned_storage::SharedStorage};
     use std::sync::Arc;
+
+    #[test]
+    fn restoration_counts_map_keys_and_private_variables_before_allocation() -> Result<(), Error> {
+        let schema = SchemaBuilder::new().with_field("n").with_field("m").build();
+        let mut record = Record::new(
+            schema.clone(),
+            vec![Value::Integer(4), Value::map([("key", Value::Null)])],
+        );
+        record
+            .set_record_var("v", Value::map([("key", Value::Bool(true))]))
+            .unwrap();
+        let mut frame = [0; 512];
+        let n = encode(
+            &mut frame,
+            Position {
+                sequence: 0,
+                port: 0,
+                parent: None,
+            },
+            Event::Row(
+                Origin {
+                    source: 0,
+                    ordinal: 1,
+                },
+                &record,
+            ),
+        )?;
+        let read = || {
+            let (_, View::Row(_, row)) = decode(&frame[..n]).unwrap() else {
+                panic!()
+            };
+            row
+        };
+        let mut entries = read().fields;
+        assert_eq!((entries.remaining, entries.atoms), (2, 4));
+        entries.next().unwrap();
+        assert_eq!((entries.remaining, entries.atoms), (1, 3));
+        assert_eq!(entries.clone().count(), 1);
+        assert!(matches!(
+            restore_input(read(), &schema, 6),
+            Err(Error::Capacity)
+        ));
+        restore_input(read(), &schema, 7)?;
+        Ok(())
+    }
 
     #[test]
     fn reconstruction_requires_exact_layout_and_synthetic_context() -> Result<(), Error> {

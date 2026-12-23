@@ -829,7 +829,7 @@ impl<'a> Store<'a> {
         let origin = match event {
             View::Row(origin, _)
             | View::StructuralReject(_, origin, _, _)
-            | View::Rejected(origin, _)
+            | View::Rejected(origin, ..)
             | View::Dropped(origin) => Some(origin),
             View::Open(_) | View::Close(_) => None,
         };

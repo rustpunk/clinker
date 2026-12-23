@@ -135,7 +135,7 @@ fn structural_close_retains_both_documents_and_original_failure() -> Result<(), 
 fn framing_is_versioned_exact_and_fails_closed() -> Result<(), Error> {
     let mut frame = [0; 128];
     let size = encode(&mut frame, POS, Event::Dropped(SOURCE))?;
-    assert_eq!(&frame[..14], b"CLDF\x01\x00\x07\0\0\0\0\0\0\0");
+    assert_eq!(&frame[..14], b"CLDF\x03\x00\x07\0\0\0\0\0\0\0");
     assert_eq!(&frame[14..21], &[8, 2, 1, 3, 4, 4, 89]);
     assert_eq!(&frame[21..size], blake3::hash(&frame[..21]).as_bytes());
     assert!(matches!(decode(&frame[..size])?,(pos,View::Dropped(src)) if pos==POS && src==SOURCE));
@@ -145,14 +145,24 @@ fn framing_is_versioned_exact_and_fails_closed() -> Result<(), Error> {
     assert!(matches!(decode(&frame[..size + 1]), Err(Error::Invalid)));
     frame[4] = 2;
     assert!(matches!(decode(&frame[..size]), Err(Error::Version)));
-    frame[4] = 1;
+    frame[4] = VERSION as u8;
     frame[18] ^= 1;
     assert!(matches!(decode(&frame[..size]), Err(Error::Checksum)));
-    let n = encode(&mut frame, POS, Event::Rejected(SOURCE, "bad value"))?;
-    assert!(matches!(decode(&frame[..n])?,(_,View::Rejected(src,"bad value")) if src==SOURCE));
+    let n = encode(
+        &mut frame,
+        POS,
+        Event::Rejected(SOURCE, RejectCause::ConversionFailed, "bad value"),
+    )?;
+    assert!(
+        matches!(decode(&frame[..n])?,(_,View::Rejected(src,RejectCause::ConversionFailed,"bad value")) if src==SOURCE)
+    );
     let mut tiny = vec![255; n - 1];
     assert_eq!(
-        encode(&mut tiny, POS, Event::Rejected(SOURCE, "bad value")),
+        encode(
+            &mut tiny,
+            POS,
+            Event::Rejected(SOURCE, RejectCause::ConversionFailed, "bad value")
+        ),
         Err(Error::Capacity)
     );
     assert!(tiny.iter().all(|b| *b == 0));
@@ -179,5 +189,51 @@ fn framing_is_versioned_exact_and_fails_closed() -> Result<(), Error> {
         Err(Error::Invalid)
     );
     assert_eq!(frame, [0; 128]);
+    Ok(())
+}
+
+#[test]
+fn joined_rows_need_two_earlier_events() -> Result<(), Error> {
+    let record = Record::new(
+        SchemaBuilder::new().with_field("a").build(),
+        vec![Value::Integer(1)],
+    );
+    let mut frame = [0; 256];
+    // The same source row can occur on both sides, with distinct immediate events.
+    let size = encode(&mut frame, POS, Event::Joined(SOURCE, SOURCE, 5, &record))?;
+    let (position, View::Row(driver, row)) = decode(&frame[..size])? else {
+        panic!()
+    };
+    assert!(driver == SOURCE && row.lookup == Some(SOURCE));
+    assert_eq!(position.parent, Some(3));
+    assert_eq!(row.lookup_parent, Some(5));
+    // Preserve framing and checksum while changing just the lookup sequence.
+    // Position, Joined tag and two two-byte origins precede the sequence.
+    assert_eq!(frame[23], 5);
+    frame[23] = 8;
+    let hash = blake3::hash(&frame[..size - 32]);
+    frame[size - 32..size].copy_from_slice(hash.as_bytes());
+    assert!(matches!(decode(&frame[..size]), Err(Error::Invalid)));
+    for (position, parent) in [
+        (POS, 8),
+        (POS, 9),
+        (
+            Position {
+                parent: None,
+                ..POS
+            },
+            1,
+        ),
+    ] {
+        assert_eq!(
+            encode(
+                &mut frame,
+                position,
+                Event::Joined(SOURCE, SOURCE, parent, &record)
+            ),
+            Err(Error::Invalid)
+        );
+        assert!(frame.iter().all(|b| *b == 0));
+    }
     Ok(())
 }
