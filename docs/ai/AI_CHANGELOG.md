@@ -580,3 +580,21 @@ The gated debugger resolves ordered input arms and checks a complete virtual sou
 - Kept downstream debugger recapture and draft replay in the paused result’s resource pool with one absolute deadline. Tested refusal at each step and continued access to prior authorized results.
 
 - Added `Boundary::field_membership` under the plan debugger feature. Hosts supply an authorized field and the exact output of a unary boundary. Open, unbound, hidden and ambiguous names remain inconclusive. This query inspects compiled rows only and leaves retained event disclosure unchanged.
+
+With the debugger feature enabled, bound compositions retain signature and per-operator digests for nested record replay. An eligible target-only edit may reuse its input. Changes to enclosing contracts and upstream semantics require recapture. Full plan identity continues to include the bound bodies.
+
+Debugger builds expose an optional bounded Reshape trigger map beside the live authorized display. The mapping checks incoming frame identity and typed audit evidence. Existing display serialization and production operators are unchanged.
+
+The optional debugger projects stage-local input ranks for authorized direct Reshape and Cull histories with up to eight driver events across the outputs. The existing spool scan supplies the evidence. See the preview replay guide for grant and completeness rules.
+
+## Grouped debugger memory checks
+
+Reshape and Cull in the finite preview now call the shared hard-limit check during grouping and evaluation. The retained replay fixture measures distinct input shapes with real process sampling enabled and checks that replay preserves the original output. See the performance notes for invocation and measurement scope.
+
+- Added isolated debugger library probes under bench-alloc for nested frame restoration, retained evaluator caches, mutation and synthesis, sorting and Cull. See the performance notes for the serial invocation and measurement limits.
+
+- Source columns accept optional typed profiling roles. Channel patches preserve role provenance and stage headers accept field_roles. Debugger builds retain sparse role declarations for nested calls and resolve them by full authored address. The host must authorize projected names. No record or runtime telemetry fields were added.
+
+- Grouped debugger partitions now start with a compact page for short frames and can use one intermediate page for small overflows. Reclaim releases each page by its actual allocation size. Ordinary capture pages retain the same allocation size on 64-bit hosts.
+
+- Sealed debugger batches now check spill capacity before moving a read cursor. When quota prevents a replay, the previous join and downstream output remain available. Spill accounting distinguishes reserved capacity from bytes written.

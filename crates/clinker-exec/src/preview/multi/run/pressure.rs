@@ -5,7 +5,7 @@ fn n(value: u64) -> NonZeroU64 {
     NonZeroU64::new(value).unwrap()
 }
 
-const PLAN: &str = r#"
+pub(super) const PLAN: &str = r#"
 pipeline: {name: pressure}
 nodes:
   - type: source

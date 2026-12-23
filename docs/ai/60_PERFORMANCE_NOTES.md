@@ -304,6 +304,18 @@ Criterion benchmark targets currently found:
 
 Benchmark pipeline configs live under `benches/pipelines/` and cover scale, realistic ETL, formats, CXL operations, combine, execution modes, and feature behavior.
 
+### Measuring retained debugger replay
+
+Check the distribution of first-frame sizes when measuring high cardinality. A short first frame can use a 256-byte allocation on 64-bit hosts. If a frame crosses the 232-byte boundary, a remainder up to 744 bytes can use one intermediate 768-byte allocation. Further growth uses 4 KiB pages. Compare singleton keys with groups that cross both boundaries. Keep process sampling enabled because the directory, plan and caller-owned records can dominate the resident peak.
+
+Build the test binary with `cargo test --release --offline --locked -p clinker-exec --features debugger --lib --no-run`. Run the printed binary directly under a process memory meter. Use `--exact preview::multi::run::partition_tests::profile::retained_replay_profile --ignored --nocapture --test-threads=1` and one fresh process per sample. Set `CLINKER_PROFILE_SHAPE` to `single`, `balanced`, `skewed`, `unique`, `pairs`, `wide_pairs`, `wide_balanced` or `combine`. Set `CLINKER_PROFILE_MIB` between 1 and 512. Set `CLINKER_PROFILE_EXPECT_BUDGET=1` only when testing refusal.
+
+The fixture uses 16,384 logical input rows. Capture, downstream verification and edited replay have separate timers. Setup, validation and cleanup are outside these intervals. Process high water includes those steps. The grouped fixture checks each output against first-seen partition order, the two sort orders, parent sequence, source ordinal, state, key, total and port. It generates expected events lazily to avoid retaining a second set of groups. Compare both output digests across builds and limits. Verify the original again after replay. Report charged peak, resident high water and spill separately. The fixture retains two caller-owned inputs, and process memory varies across hosts.
+
+The pairs fixture interleaves 8,192 groups of two. Wide fixtures add a distinct 512-byte string to each input and check the full value on every output, including synthesized children. Their transcript allowance is 64 MiB for four encoded events per input. Other fixtures keep 16 MiB. The reported minimum and maximum widths describe edited Cull output frames.
+
+To test spill independently of the process backstop, use `CLINKER_PROFILE_MIB=512` and `CLINKER_PROFILE_HELD_MIB=448`. The ignored test reserves 448 MiB on the shared ledger without allocating a competing payload. This leaves 64 MiB of managed headroom while the process cap remains 512 MiB. Check positive spill writes and compare both digests against a run with no held reservation. Peak charged bytes include the held amount. For process refusals, omit the reservation and use a smaller process limit. Check the reported failure and sampled process peak separately.
+
 ## Unsafe Code Notes
 
 Unsafe code found during this inspection:
@@ -326,3 +338,17 @@ Do not edit unsafe performance code without reading the local safety comments, s
   (direct in-process execution under D-01, D-02, D-05, and D-06 has landed).
 - Existing docs under `docs/user` and `docs/engine` contain useful context, but source comments, manifests, benches, and tests were treated as primary evidence.
 - Future agents should profile before changing algorithms or memory models, especially in transform/CXL eval, record/value storage, combine joins, memory arbitration, spill, and format IO.
+
+### Private grouped debugger allocation probes
+
+Run the following in isolation. The test allocator is global to the library test process when both features are enabled. Ordinary runtime builds retain their allocator.
+
+```sh
+cargo test --offline --locked -p clinker-exec --lib --features debugger,bench-alloc -- \
+  --ignored retained_and_temporary_allocations_fit_the_group_grant \
+  measured_restoration_fits_the_frame_reservation --test-threads=1 --nocapture
+```
+
+The frame probe measures allocations during decode, grant estimation and restoration with nested maps, arrays and up to 64 record variables. The evaluator probe measures cold and reused Reshape on unsorted data, including row copies, mutations and synthetic children, followed by a descending Cull over the same rows. It checks the post-drop cache and the additional Cull allocation while the earlier grants are held. This deliberately stresses overlapping reservations. The production operators also exchange sealed pages between stages.
+
+The allocator sums allocation sizes and positive growth deltas during an interval. It ignores frees in that sum and records net outstanding bytes separately. It cannot measure allocator overhead or overlap inside realloc. Keep process sampling, spill, pressure and throughput checks separate.

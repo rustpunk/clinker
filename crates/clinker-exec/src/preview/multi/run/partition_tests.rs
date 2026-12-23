@@ -159,6 +159,49 @@ fn exercise(
             assert!(initial.written_bytes > initial.spill_bytes + bound.input_bytes());
         }
         capture.verify(&owner, &mut scratch)?;
+        if count == 256 && partitions.len() == 64 && yaml == PLAN {
+            let grants = [Grant {
+                terminal: 0,
+                field: "$meta.synthetic",
+            }];
+            let request = |limit, allowed| Display {
+                terminal: 0,
+                grants: if allowed { &grants } else { &[] },
+                limit: n(limit),
+            };
+            let (page, links) =
+                capture.inspect_with_triggers(&owner, None, request(11, true), &mut scratch)?;
+            assert_eq!(page.end, End::RowLimit);
+            assert_eq!(&links[..12], &[0, 0, 0, 0, 3, 4, 0, 0, 0, 0, 9, 0]);
+            let (_, links) = capture.inspect_with_triggers(
+                &owner,
+                Some((&source, n(1))),
+                request(100, true),
+                &mut scratch,
+            )?;
+            assert_eq!(&links[..3], &[0, 1, 0]);
+            for (limit, allowed, expected) in [
+                (8, true, Some([1, 1, 0, 0, 0, 0, 0, 0])),
+                (1, true, None),
+                (8, false, None),
+            ] {
+                let (_, links) = capture.inspect_group_history(
+                    &owner,
+                    (&source, n(1)),
+                    request(limit, allowed),
+                    &mut scratch,
+                )?;
+                assert_eq!(links, expected);
+            }
+            let (_, hidden) =
+                capture.inspect_with_triggers(&owner, None, request(11, false), &mut scratch)?;
+            assert_eq!(hidden, [0; 100]);
+            assert!(matches!(
+                capture.inspect_with_triggers(&owner, None, request(101, true), &mut scratch),
+                Err(Error::Budget)
+            ));
+            assert!(scratch.iter().all(|b| *b == 0));
+        }
         let used = capture.storage_report(&owner)?;
         let _walk = capture.pool.enter();
         let mut ids = vec![];
@@ -225,8 +268,17 @@ fn exercise(
     result
 }
 
+// The resident cases sample the entire process. Keep other tests outside
+// that measurement while preserving the real memory backstop.
 #[test]
 fn interleaved_groups_keep_ties_and_trigger_identity_under_spill() {
+    crate::test_support::run_isolated(
+        "preview::multi::run::partition_tests::interleaved_groups_keep_ties_and_trigger_identity_under_spill",
+        interleaved_probe,
+    );
+}
+
+fn interleaved_probe() {
     let (resident, written) = run(512 << 20, 64, 1 << 20, PLAN).unwrap();
     let expected = (1..=64)
         .flat_map(|i| [i + 128, i + 192, i, i + 64, i, i + 64])
@@ -350,7 +402,13 @@ mod cull;
 
 #[test]
 fn many_spilled_groups_share_one_file_across_consumer_boundaries() {
-    let (ids, written) = exercise(2304 << 10, 8 << 20, PLAN, 1024, |i| i % 512).unwrap();
-    assert_eq!(ids.len(), 1536);
+    // Eight interleaved rows per key force growth past both compact pages.
+    let (ids, written) = exercise(2304 << 10, 8 << 20, PLAN, 4096, |i| i % 512).unwrap();
+    assert_eq!(ids.len(), 6144);
     assert!(written > 0);
 }
+
+mod profile;
+
+#[cfg(feature = "bench-alloc")]
+mod allocations;

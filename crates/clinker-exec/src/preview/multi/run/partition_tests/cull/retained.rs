@@ -53,6 +53,13 @@ fn cell<'a>(event: &'a Json, name: &str) -> Option<&'a Json> {
 
 #[test]
 fn retained_edit_moves_the_group_without_changing_the_original_or_leaking_grants() {
+    crate::test_support::run_isolated(
+        "preview::multi::run::partition_tests::cull::retained::retained_edit_moves_the_group_without_changing_the_original_or_leaking_grants",
+        retained_probe,
+    );
+}
+
+fn retained_probe() {
     let root = tempfile::tempdir().unwrap();
     let cancel = Cancel::default();
     let revoke = Cancel::default();
@@ -218,6 +225,39 @@ fn retained_edit_moves_the_group_without_changing_the_original_or_leaking_grants
         Err(Error::Released)
     ));
     replay.verify(&owner, &mut scratch).unwrap();
+    // A refusal during verification must abandon only the attempted run.
+    let pool = &replay.pool.budget;
+    let charged = pool.charged_bytes();
+    let disk = pool.cumulative_spill_bytes();
+    pool.set_peak_rss_for_test(pool.limit() + 1);
+    scratch.fill(1);
+    assert!(matches!(
+        replay.verify(&owner, &mut scratch),
+        Err(Error::Budget)
+    ));
+    assert_eq!(scratch, [0; 4096]);
+    // Try reverting the edit through the public replay path. The same
+    // owner can still read the earlier result after both attempts fail.
+    scratch.fill(1);
+    assert!(matches!(
+        replay.replay(&owner, &set, &mut scratch),
+        Err(Error::Budget)
+    ));
+    assert_eq!(scratch, [0; 4096]);
+    assert_eq!(pool.charged_bytes(), charged);
+    assert_eq!(pool.cumulative_spill_bytes(), disk);
+    assert_eq!(
+        page(
+            &replay,
+            &owner,
+            0,
+            &[Grant {
+                terminal: 0,
+                field: "state"
+            }]
+        ),
+        after
+    );
     revoke.request();
     scratch.fill(1);
     assert!(matches!(

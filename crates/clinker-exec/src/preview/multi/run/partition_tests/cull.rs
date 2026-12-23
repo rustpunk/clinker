@@ -2,7 +2,7 @@
 //! observes all resulting originals and children before ordering either port.
 use super::*;
 
-const CULL: &str = r#"  - type: cull
+pub(super) const CULL: &str = r#"  - type: cull
     name: route_groups
     input: review
     config:
@@ -124,6 +124,39 @@ fn run_target(
         let capture =
             bound.capture_with_budget(&owner, &mut scratch, Instant::now(), arb.clone())?;
         capture.verify(&owner, &mut scratch)?;
+        if downstream.is_none() {
+            let grants = [0, 1].map(|terminal| Grant {
+                terminal,
+                field: "$meta.synthetic",
+            });
+            let mut total = 0;
+            let mut display_bytes = [0; 4096];
+            for terminal in 0..2 {
+                let display = |nfields| Display {
+                    terminal,
+                    grants: &grants[..nfields],
+                    limit: n(8),
+                };
+                let (_, denied) = capture.inspect_group_history(
+                    &owner,
+                    (&source, n(1)),
+                    display(1),
+                    &mut display_bytes,
+                )?;
+                assert_eq!(denied, None);
+                let (page, links) = capture.inspect_group_history(
+                    &owner,
+                    (&source, n(1)),
+                    display(2),
+                    &mut display_bytes,
+                )?;
+                total += page.events;
+                if page.events > 0 {
+                    assert_eq!(links, Some([1, 2, 0, 0, 0, 0, 0, 0]));
+                }
+            }
+            assert_eq!(total, 2);
+        }
         let written = capture.storage_report(&owner)?.written_bytes;
         let _walk = capture.pool.enter();
         let mut events = vec![];
@@ -159,6 +192,13 @@ fn run_target(
 
 #[test]
 fn complete_groups_keep_trigger_and_original_parents_on_both_ports() {
+    crate::test_support::run_isolated(
+        "preview::multi::run::partition_tests::cull::complete_groups_keep_trigger_and_original_parents_on_both_ports",
+        parents_probe,
+    );
+}
+
+fn parents_probe() {
     let (events, written) = capture(512 << 20, "count(*) > 5").unwrap();
     assert_eq!(written, 0);
     let mut expected = vec![];
@@ -188,6 +228,13 @@ fn complete_groups_keep_trigger_and_original_parents_on_both_ports() {
 
 #[test]
 fn edited_threshold_moves_entire_groups_and_unqualified_accumulators_fail_closed() {
+    crate::test_support::run_isolated(
+        "preview::multi::run::partition_tests::cull::edited_threshold_moves_entire_groups_and_unqualified_accumulators_fail_closed",
+        threshold_probe,
+    );
+}
+
+fn threshold_probe() {
     let (kept, _) = capture(512 << 20, "count(*) > 6").unwrap();
     let (removed, _) = capture(512 << 20, "count(*) >= 5").unwrap();
     assert_eq!(kept.len(), 352);
@@ -204,6 +251,13 @@ fn edited_threshold_moves_entire_groups_and_unqualified_accumulators_fail_closed
 
 #[test]
 fn downstream_projection_reads_only_its_port_and_keeps_gaps() {
+    crate::test_support::run_isolated(
+        "preview::multi::run::partition_tests::cull::downstream_projection_reads_only_its_port_and_keeps_gaps",
+        projection_probe,
+    );
+}
+
+fn projection_probe() {
     let (all, _) = capture(512 << 20, "count(*) > 5").unwrap();
     for (port, name) in [(0, "main"), (1, "manual_review")] {
         let (projected, _) = run_target(288 << 10, "count(*) > 5", Some(name)).unwrap();

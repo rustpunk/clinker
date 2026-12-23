@@ -1,6 +1,11 @@
 //! Finite, non-publishing dispatch of an admitted multi-input graph.
 //! All work is bounded by the same ledger, row and frame limits. No
 //! projection crosses the worker boundary until the whole run succeeds.
+#[cfg(all(test, feature = "bench-alloc"))]
+#[global_allocator]
+pub(crate) static TEST_HEAP: clinker_bench_support::alloc::AccountingAlloc =
+    clinker_bench_support::alloc::AccountingAlloc::new();
+
 mod partition;
 use super::store::BatchPages;
 use super::transcript::{self, Event, Origin, Position};
