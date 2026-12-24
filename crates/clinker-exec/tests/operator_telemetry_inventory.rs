@@ -665,38 +665,49 @@ nodes:
         .compile(&CompileContext::default())
         .expect("fused merge fixture compiles");
     let policy = telemetry_policy();
-    let (producer, receiver) = TelemetryArena::reserve(&policy).expect("arena reserves");
-    let readers = HashMap::from([
-        (
-            "left".to_string(),
-            single_file_reader(
-                "left.csv",
-                Box::new(Cursor::new(b"id,val\na,1\nb,2\n".to_vec())),
+    // The sources and the writer emit from threads of their own. A producer
+    // never waits for the arena, so a collision drops a span and counts it.
+    // Repeat a run that lost this one that way. No other loss is excused.
+    for _ in 0..200 {
+        let (producer, receiver) = TelemetryArena::reserve(&policy).expect("arena reserves");
+        let arena = producer.clone();
+        let readers = HashMap::from([
+            (
+                "left".to_string(),
+                single_file_reader(
+                    "left.csv",
+                    Box::new(Cursor::new(b"id,val\na,1\nb,2\n".to_vec())),
+                ),
             ),
-        ),
-        (
-            "right".to_string(),
-            single_file_reader(
-                "right.csv",
-                Box::new(Cursor::new(b"id,val\nc,3\nd,4\ne,5\n".to_vec())),
+            (
+                "right".to_string(),
+                single_file_reader(
+                    "right.csv",
+                    Box::new(Cursor::new(b"id,val\nc,3\nd,4\ne,5\n".to_vec())),
+                ),
             ),
-        ),
-    ]);
-    let writers: HashMap<String, Box<dyn Write + Send>> = HashMap::from([(
-        "out".to_string(),
-        Box::new(SharedBuffer::default()) as Box<dyn Write + Send>,
-    )]);
-    let params = PipelineRunParams {
-        execution_id: "fused-merge-telemetry".to_string(),
-        batch_id: "batch-003".to_string(),
-        telemetry_producer: Some(producer),
-        ..Default::default()
-    };
-    PipelineExecutor::run_plan_with_readers_writers(&plan, readers, writers, &params)
-        .expect("fused merge pipeline runs");
+        ]);
+        let writers: HashMap<String, Box<dyn Write + Send>> = HashMap::from([(
+            "out".to_string(),
+            Box::new(SharedBuffer::default()) as Box<dyn Write + Send>,
+        )]);
+        let params = PipelineRunParams {
+            execution_id: "fused-merge-telemetry".to_string(),
+            batch_id: "batch-003".to_string(),
+            telemetry_producer: Some(producer),
+            ..Default::default()
+        };
+        PipelineExecutor::run_plan_with_readers_writers(&plan, readers, writers, &params)
+            .expect("fused merge pipeline runs");
 
-    let (metrics, spans) = collect_telemetry(&receiver);
-    assert_operator_ok(&metrics, &spans, OperatorKind::Merge, "interleaved", 5);
+        let (metrics, spans) = collect_telemetry(&receiver);
+        let closed = spans.iter().any(|(name, ..)| *name == SpanName::Merge);
+        if closed || arena.snapshot().contention_drops == 0 {
+            assert_operator_ok(&metrics, &spans, OperatorKind::Merge, "interleaved", 5);
+            return;
+        }
+    }
+    panic!("no run closed the merge span");
 }
 
 #[test]
