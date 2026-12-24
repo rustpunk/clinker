@@ -83,6 +83,12 @@ path = "data/orders.csv"
 access = "read"
 ```
 
+A catalog holds up to 65,536 entries over all kinds, and every channel is one.
+A run reads the channel files of its own channel and of the groups, not those of
+other channels. A pipeline that uses a composition also looks for `.comp.yaml`
+files in the whole workspace, including the folders of other channels, and fails
+if one of them cannot be read. Keep compositions out of channel folders.
+
 Logical identities are kind-scoped. The rule and schema named `shared.dates`
 above are distinct typed resources; asking for one kind never substitutes an
 entry from another kind. A missing identity or a reference through the wrong
@@ -511,8 +517,9 @@ once, verifies its post-open identity, and reads it into one bounded byte
 buffer. UTF-8 validation, parsing, and content identity all use that exact
 buffer; the bytes cannot be swapped between validation and hashing.
 
-Planning validates the whole admitted catalog before selecting a requested
-pipeline or target:
+Planning validates the selected channel as a whole, and every group, before it
+selects the requested pipeline (`clinker channels lint` does so for all
+channels):
 
 - every manifest target must have exactly one target overlay;
 - every declared target is parsed and validated, including targets not

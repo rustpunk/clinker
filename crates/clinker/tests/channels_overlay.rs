@@ -542,3 +542,74 @@ fn channels_lint_surfaces_broken_overlays() {
         "lint must surface the out-of-closure splice anchor.\nstderr: {stderr}"
     );
 }
+
+/// One pipeline serves thousands of tenants. A run of one of them must neither
+/// be refused for the number of the others nor open their files: the manifest and
+/// the overlay of every other channel here do not parse, so opening one fails.
+/// A pipeline with a composition is not covered: it looks for `.comp.yaml`
+/// files in every folder of the workspace.
+#[test]
+fn a_run_does_not_depend_on_the_number_of_other_channels() {
+    const OTHERS: usize = 5_000;
+    let ws = tempfile::tempdir().expect("workspace");
+    let dir = ws.path();
+    std::fs::write(
+        dir.join("pipe.yaml"),
+        "\
+pipeline:
+  name: many_tenants
+  vars:
+    cut: { type: int, default: 1 }
+nodes:
+  - type: source
+    name: src
+    config: { name: src, type: csv, path: in.csv, schema: [{ name: n, type: int }] }
+  - type: transform
+    name: over
+    input: src
+    config:
+      cxl: |
+        filter n > $vars.cut
+  - type: sink
+    name: out
+    input: over
+    config: { name: out, type: csv, path: out.csv }
+",
+    )
+    .expect("pipeline");
+    std::fs::write(dir.join("in.csv"), "n\n1\n2\n3\n").expect("input");
+    let mine = dir.join("channel/mine");
+    std::fs::create_dir_all(&mine).expect("channel folder");
+    std::fs::write(
+        mine.join("channel.cfg.yaml"),
+        "channel:\n  name: mine\n  targets: [pipe]\n",
+    )
+    .expect("manifest");
+    std::fs::write(
+        mine.join("pipe.channel.yaml"),
+        "channel:\n  target: pipe\nvars:\n  static:\n    cut: { type: int, default: 2 }\n",
+    )
+    .expect("overlay");
+    let mut catalog = "[catalog.pipelines]\npipe = \"pipe.yaml\"\n\n[catalog.channels]\nmine = \"channel/mine\"\n".to_string();
+    for i in 0..OTHERS {
+        let other = dir.join(format!("channel/t{i}"));
+        std::fs::create_dir(&other).expect("other channel");
+        std::fs::write(other.join("channel.cfg.yaml"), "[").expect("other manifest");
+        std::fs::write(other.join("pipe.channel.yaml"), "[").expect("other overlay");
+        catalog.push_str(&format!("t{i} = \"channel/t{i}\"\n"));
+    }
+    std::fs::write(dir.join("clinker.toml"), catalog).expect("catalog");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_clinker"))
+        .args(["run", "pipe.yaml", "--channel", "mine"])
+        .current_dir(dir)
+        .output()
+        .expect("spawn clinker");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let written = std::fs::read_to_string(dir.join("out.csv")).expect("output");
+    assert_eq!(written, "n\n3\n");
+}

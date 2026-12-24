@@ -24,7 +24,11 @@ pub const DEFAULT_MAX_MODULES: usize = 64;
 pub const DEFAULT_MAX_IMPORT_DEPTH: usize = 32;
 pub const DEFAULT_MAX_CLOSURE_BYTES: usize = 16 * 1_048_576;
 /// Maximum number of logical entries admitted by one workspace catalog.
-pub const DEFAULT_MAX_CATALOG_ENTRIES: usize = 1_024;
+///
+/// Every channel is an entry and one pipeline can serve thousands of them, so
+/// this only stops a runaway file. Each load of the catalog looks up the path
+/// of every entry.
+pub const DEFAULT_MAX_CATALOG_ENTRIES: usize = 65_536;
 /// Maximum encoded size of all typed runtime-resource descriptors.
 pub const DEFAULT_MAX_RESOURCE_DESCRIPTOR_BYTES: usize = 1_048_576;
 
@@ -337,7 +341,7 @@ impl WorkspaceCatalog {
         .ok_or_else(|| ResourceError::new("catalog entry count overflow"))?;
         if entry_count > limits.max_entries {
             return Err(ResourceError::new(format!(
-                "catalog has {entry_count} entries, exceeding the fixed limit of {}; remove entries or split the workspace",
+                "catalog has {entry_count} entries, exceeding the fixed limit of {}; remove entries that no pipeline uses",
                 limits.max_entries
             )));
         }

@@ -4,6 +4,13 @@ All notable changes to Clinker are tracked here.
 
 ## Unreleased
 
+### Fixed — a workspace can hold thousands of channels
+
+A catalog now holds up to 65,536 entries. The limit was 1,024 over all kinds,
+and every channel is an entry, so a workspace with more tenants than that could
+not run any pipeline. A run opens the channel files of its own channel and of the
+groups, whatever the number of the others.
+
 ### Fixed — a composition call writes what its nodes written in the pipeline would write
 
 **Breaking:** a composition node that uses a column its input port does not
