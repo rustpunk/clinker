@@ -277,6 +277,7 @@ pub(crate) fn run(args: &RunArgs, machine: Option<&MachineEmitter>) -> Result<u8
         .map_err(PipelineError::Config)?
     {
         pipeline_config.pipeline.memory.limit = Some(limit);
+        pipeline_config.memory_limit_source = clinker_plan::config::MemoryLimitSource::CliFlag;
     }
 
     // Every run mode needs a primary source identity. Reject an empty

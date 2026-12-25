@@ -25,6 +25,19 @@ use crate::yaml::Spanned;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
+/// Origin of [`MemoryConfig::limit`] after CLI overrides are applied.
+///
+/// Deserialized configs default to [`MemoryLimitSource::Config`], so `--explain`
+/// attributes an explicit `pipeline.memory.limit` to the pipeline YAML and an
+/// omitted or empty value to the default unless the CLI sets
+/// [`MemoryLimitSource::CliFlag`] when applying `--memory-limit`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MemoryLimitSource {
+    #[default]
+    Config,
+    CliFlag,
+}
+
 /// Top-level pipeline configuration, deserialized from YAML.
 ///
 /// Only the unified `nodes:` YAML shape parses. Legacy top-level
@@ -59,6 +72,9 @@ pub struct PipelineConfig {
     /// top-level sources.
     #[serde(skip)]
     pub body_source_patches: crate::config::patch::BodySourcePatchMap,
+    /// Origin of `pipeline.memory.limit` after CLI `--memory-limit` injection.
+    #[serde(skip)]
+    pub memory_limit_source: MemoryLimitSource,
 }
 
 /// Pipeline-level metadata and global settings.
