@@ -11,6 +11,8 @@
 #[cfg(test)]
 use clinker_record::owned_storage::OwnedKey;
 use clinker_record::owned_storage::SharedStorage;
+use std::path::Path;
+#[cfg(test)]
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -412,14 +414,14 @@ pub struct HashAggregator {
     memory_budget: usize,
     spill_files: Vec<AggSpillFile>,
     spill_schema: SharedStorage<Schema>,
-    spill_dir: Option<PathBuf>,
+    spill_dir: Option<Arc<Path>>,
     /// Whether spill files are LZ4-compressed. Resolved by the dispatcher
     /// from the workspace `[storage.spill] compress` knob against this
     /// aggregate's output-schema width and the run's batch size, so the
     /// on-disk format matches what `--explain` reports for the operator.
     spill_compress: bool,
     output_schema: SharedStorage<Schema>,
-    transform_name: String,
+    transform_name: Arc<str>,
     /// Source-row counter — incremented after the pre-agg filter accepts
     /// a record. Used by the global-fold empty-input special case in
     /// `finalize` (D12, D44).
@@ -519,7 +521,7 @@ pub struct AggregatorConfig {
     pub memory_budget: usize,
     /// Directory for spill files; `None` keeps the aggregator
     /// in-memory-only.
-    pub spill_dir: Option<PathBuf>,
+    pub spill_dir: Option<Arc<Path>>,
     /// Whether spill files are LZ4-compressed, resolved from the workspace
     /// `[storage.spill] compress` knob (see
     /// [`clinker_plan::config::CompressMode`]) against this aggregate's
@@ -529,7 +531,7 @@ pub struct AggregatorConfig {
     pub spill_compress: bool,
     /// Node name, used for diagnostics and the synthetic
     /// `$ck.aggregate.<name>` lineage column.
-    pub transform_name: String,
+    pub transform_name: Arc<str>,
     /// Shared handle mirroring `value_heap_bytes` into the
     /// pipeline-scoped arbitrator's pull-mode accounting.
     pub consumer_handle: Arc<crate::pipeline::memory::ConsumerHandle>,
@@ -817,6 +819,16 @@ impl HashAggregator {
     #[cfg(test)]
     fn arbitrator_for_test(&self) -> &std::sync::Arc<crate::pipeline::memory::MemoryArbitrator> {
         &self.arbitrator
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spill_dir_arc_for_test(&self) -> Option<&Arc<Path>> {
+        self.spill_dir.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn transform_name_arc_for_test(&self) -> &Arc<str> {
+        &self.transform_name
     }
 
     /// True when the aggregator's output schema carries a synthetic
@@ -1552,7 +1564,7 @@ impl HashAggregator {
             .record_spill_bytes(&self.transform_name, spilled_bytes)
         {
             return Err(HashAggError::SpillCapExceeded {
-                node: self.transform_name.clone(),
+                node: self.transform_name.to_string(),
                 cap: self.arbitrator.max_spill_bytes(),
                 attempted: spilled_bytes,
                 current: self.arbitrator.cumulative_spill_bytes(),
@@ -2162,9 +2174,9 @@ mod spill_trigger_tests {
             output_schema,
             spill_schema,
             memory_budget,
-            spill_dir,
+            spill_dir: spill_dir.map(Arc::<Path>::from),
             spill_compress: true,
-            transform_name: "test_agg".to_string(),
+            transform_name: Arc::from("test_agg"),
             consumer_handle: crate::pipeline::memory::ConsumerHandle::new(),
             arbitrator: unlimited_test_arbitrator(),
         })
@@ -4322,9 +4334,9 @@ mod spill_trigger_tests {
             output_schema,
             spill_schema,
             memory_budget,
-            spill_dir,
+            spill_dir: spill_dir.map(Arc::<Path>::from),
             spill_compress: true,
-            transform_name: transform_name.to_string(),
+            transform_name: Arc::from(transform_name),
             consumer_handle: crate::pipeline::memory::ConsumerHandle::new(),
             arbitrator: unlimited_test_arbitrator(),
         })

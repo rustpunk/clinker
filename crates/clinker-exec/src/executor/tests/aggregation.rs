@@ -98,9 +98,9 @@ mod dispatch {
             output_schema,
             spill_schema,
             memory_budget,
-            spill_dir,
+            spill_dir: spill_dir.map(Arc::<std::path::Path>::from),
             spill_compress: true,
-            transform_name: transform_name.to_string(),
+            transform_name: Arc::from(transform_name),
             consumer_handle: crate::pipeline::memory::ConsumerHandle::new(),
             // Unlimited disk-spill cap (`max_spill_bytes` defaults to
             // `u64::MAX`), so these builders spill without tripping E320; the
@@ -394,7 +394,7 @@ nodes:
             memory_budget: 0,
             spill_dir: None,
             spill_compress: false,
-            transform_name: transform_name.to_string(),
+            transform_name: Arc::from(transform_name),
             consumer_handle: crate::pipeline::memory::ConsumerHandle::new(),
             arbitrator: std::sync::Arc::new(
                 crate::pipeline::memory::MemoryArbitrator::with_policy(
@@ -530,7 +530,7 @@ nodes:
             Arc::new(compiled),
             evaluator,
             output_schema,
-            transform_name.to_string(),
+            transform_name,
         )
     }
 
@@ -1931,7 +1931,7 @@ mod two_phase_bytes_spill {
             memory_budget,
             spill_dir: None,
             spill_compress: true,
-            transform_name: transform_name.to_string(),
+            transform_name: Arc::from(transform_name),
             consumer_handle: crate::pipeline::memory::ConsumerHandle::new(),
             // Unlimited disk-spill cap (`max_spill_bytes` defaults to
             // `u64::MAX`), so these builders spill without tripping E320; the
@@ -2313,7 +2313,7 @@ mod walk_owned_tables {
                 has_distinct: false,
             },
             Arc::clone(arbitrator),
-            spill_dir.to_path_buf(),
+            Arc::from(spill_dir),
             false,
         )
     }
@@ -2663,7 +2663,7 @@ mod walk_owned_tables {
             memory_budget: 0,
             spill_dir: None,
             spill_compress: false,
-            transform_name: NODE.to_string(),
+            transform_name: Arc::from(NODE),
             consumer_handle: Arc::clone(&handle),
             arbitrator: Arc::clone(&arbitrator),
         });

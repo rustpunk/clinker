@@ -264,6 +264,7 @@ where
             let mem_limit = operator_memory_limit(&ctx.memory_budget);
             let win_ctx = WindowedAggContext {
                 name,
+                transform_name: Arc::from(name.as_str()),
                 compiled,
                 strategy: agg_strategy,
                 output_schema: output_schema.clone(),
@@ -601,9 +602,9 @@ pub(crate) struct DocAggregatorFactory {
     output_schema: SharedStorage<Schema>,
     spill_schema: SharedStorage<Schema>,
     mem_limit: usize,
-    spill_dir: std::path::PathBuf,
+    spill_dir: Arc<std::path::Path>,
     spill_compress: bool,
-    transform_name: String,
+    transform_name: Arc<str>,
     arbitrator: Arc<crate::pipeline::memory::MemoryArbitrator>,
     /// A no-group-by fold owes one defaulted row per closing document even
     /// when that document contributed zero records; a grouped fold owes
@@ -632,7 +633,7 @@ impl DocAggregatorFactory {
         Ok(Self::new(
             spec,
             Arc::clone(&ctx.memory_budget),
-            ctx.spill_root_path.to_path_buf(),
+            Arc::clone(&ctx.spill_root_path),
             spill_compress,
         ))
     }
@@ -644,7 +645,7 @@ impl DocAggregatorFactory {
     pub(crate) fn new(
         spec: &AggregateSpec<'_>,
         arbitrator: Arc<crate::pipeline::memory::MemoryArbitrator>,
-        spill_dir: std::path::PathBuf,
+        spill_dir: Arc<std::path::Path>,
         spill_compress: bool,
     ) -> Self {
         Self {
@@ -658,7 +659,7 @@ impl DocAggregatorFactory {
             mem_limit: operator_memory_limit(&arbitrator),
             spill_dir,
             spill_compress,
-            transform_name: spec.name.to_string(),
+            transform_name: Arc::from(spec.name),
             arbitrator,
             is_global_fold: spec.compiled.group_by_fields.is_empty(),
         }
@@ -698,14 +699,12 @@ impl DocAggregatorFactory {
                 output_schema: self.output_schema.clone(),
                 spill_schema: self.spill_schema.clone(),
                 memory_budget: self.mem_limit,
-                // `AggregatorConfig` owns its `spill_dir: Option<PathBuf>`
-                // and `transform_name: String`, so each table takes an owned
-                // copy — an `Arc<Path>` / `Arc<str>` here would still have to
-                // materialize an owned value at this boundary, not bump a
-                // refcount.
-                spill_dir: Some(self.spill_dir.clone()),
+                // Share the factory's `Arc<Path>` / `Arc<str>` across every
+                // per-document table so `make()` only bumps refcounts instead
+                // of allocating per document.
+                spill_dir: Some(Arc::clone(&self.spill_dir)),
                 spill_compress: self.spill_compress,
-                transform_name: self.transform_name.clone(),
+                transform_name: Arc::clone(&self.transform_name),
                 consumer_handle: Arc::clone(&handle),
                 arbitrator: Arc::clone(&self.arbitrator),
             },
@@ -716,7 +715,7 @@ impl DocAggregatorFactory {
             ))),
             handle,
             ConsumerLabel {
-                node: self.transform_name.clone(),
+                node: self.transform_name.to_string(),
                 surface: MemorySurface::GroupState,
             },
         )?;
@@ -1969,6 +1968,7 @@ fn run_streaming_aggregate_ingest(
 /// previously threaded by reference.
 struct WindowedAggContext<'a> {
     name: &'a str,
+    transform_name: Arc<str>,
     compiled: &'a Arc<cxl::plan::CompiledAggregate>,
     strategy: AggregateStrategy,
     output_schema: SharedStorage<Schema>,
@@ -2032,9 +2032,9 @@ impl WindowedAggContext<'_> {
                 output_schema: self.output_schema.clone(),
                 spill_schema: self.spill_schema.clone(),
                 memory_budget: self.mem_limit,
-                spill_dir: Some(ctx.spill_root_path.to_path_buf()),
+                spill_dir: Some(Arc::clone(&ctx.spill_root_path)),
                 spill_compress,
-                transform_name: self.name.to_string(),
+                transform_name: Arc::clone(&self.transform_name),
                 consumer_handle: agg_consumer_handle,
                 arbitrator: Arc::clone(&ctx.memory_budget),
             },
@@ -2739,9 +2739,9 @@ mod tests {
             output_schema,
             spill_schema,
             mem_limit: 512 * 1024 * 1024,
-            spill_dir: std::env::temp_dir(),
+            spill_dir: Arc::from(std::env::temp_dir()),
             spill_compress: false,
-            transform_name: "test_agg".to_string(),
+            transform_name: Arc::from("test_agg"),
             arbitrator,
             is_global_fold,
         }
@@ -2991,5 +2991,68 @@ mod tests {
             0,
             "a grouped zero-record close force-opens no table, so nothing is registered",
         );
+    }
+
+    #[test]
+    fn factory_make_shares_spill_dir_and_transform_name_arcs() {
+        let arbitrator = test_arbitrator();
+        let mut factory = build_factory(
+            Arc::clone(&arbitrator),
+            &[("k", Type::String)],
+            &["k"],
+            "emit k = k\nemit n = count(*)",
+        );
+
+        let (first_hash, first_id) = factory.make().expect("build first hash stream");
+        let (second_hash, second_id) = factory.make().expect("build second hash stream");
+        match (&first_hash, &second_hash) {
+            (
+                crate::aggregation::AggregateStream::Hash(a),
+                crate::aggregation::AggregateStream::Hash(b),
+            ) => {
+                let a_dir = a.spill_dir_arc_for_test().expect("hash spill_dir");
+                let b_dir = b.spill_dir_arc_for_test().expect("hash spill_dir");
+                assert!(
+                    Arc::ptr_eq(a_dir, b_dir),
+                    "per-document hash tables must share the factory's spill_dir Arc",
+                );
+                assert!(
+                    Arc::ptr_eq(
+                        a.transform_name_arc_for_test(),
+                        b.transform_name_arc_for_test()
+                    ),
+                    "per-document hash tables must share the factory's transform_name Arc",
+                );
+            }
+            _ => panic!("expected hash aggregate streams"),
+        }
+        drop(first_hash);
+        drop(second_hash);
+        arbitrator.unregister_consumer(first_id);
+        arbitrator.unregister_consumer(second_id);
+
+        factory.strategy = AggregateStrategy::Streaming;
+        let (first_stream, first_stream_id) = factory.make().expect("build first streaming stream");
+        let (second_stream, second_stream_id) =
+            factory.make().expect("build second streaming stream");
+        match (&first_stream, &second_stream) {
+            (
+                crate::aggregation::AggregateStream::Streaming(a),
+                crate::aggregation::AggregateStream::Streaming(b),
+            ) => {
+                assert!(
+                    Arc::ptr_eq(
+                        a.transform_name_arc_for_test(),
+                        b.transform_name_arc_for_test()
+                    ),
+                    "per-document streaming tables must share the factory's transform_name Arc",
+                );
+            }
+            _ => panic!("expected streaming aggregate streams"),
+        }
+        drop(first_stream);
+        drop(second_stream);
+        arbitrator.unregister_consumer(first_stream_id);
+        arbitrator.unregister_consumer(second_stream_id);
     }
 }

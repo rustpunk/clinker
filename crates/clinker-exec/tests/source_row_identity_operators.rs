@@ -88,9 +88,9 @@ fn hash_aggregator(
         output_schema: fixture.output_schema.clone(),
         spill_schema: fixture.spill_schema.clone(),
         memory_budget,
-        spill_dir,
+        spill_dir: spill_dir.map(Arc::<std::path::Path>::from),
         spill_compress: true,
-        transform_name: "identity_aggregate".to_string(),
+        transform_name: Arc::from("identity_aggregate"),
         consumer_handle: ConsumerHandle::new(),
         arbitrator: Arc::new(MemoryArbitrator::with_policy(
             0,

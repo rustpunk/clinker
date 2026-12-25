@@ -535,7 +535,7 @@ fn decision_aggregate(
         memory_budget: 0,
         spill_dir: None,
         spill_compress: false,
-        transform_name: format!("cull:{name}"),
+        transform_name: Arc::from(format!("cull:{name}")),
         consumer_handle: Arc::clone(&handle),
         // The predicate aggregate runs in-memory (`budget: 0`,
         // `spill_dir: None`) so it never spills, but `AggregatorConfig`
