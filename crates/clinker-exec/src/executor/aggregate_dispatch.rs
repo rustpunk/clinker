@@ -1619,37 +1619,78 @@ struct StreamedFinalizeError {
 /// is still open, so a finalize failure names a row of the document that
 /// failed. Holds one row per open table, and only where a failed group does
 /// not end the run.
+///
+/// A held row keeps the charge its producer took for it on the hop, so holding
+/// it asks for no memory. The charge is released when the row's document
+/// closes, or with this value.
 struct FirstRows {
     keep: bool,
-    input: Option<(Record, crate::executor::stream_event::SourceRowId)>,
-    documents: HashMap<DocumentId, (Record, crate::executor::stream_event::SourceRowId)>,
+    charge: Arc<crate::pipeline::memory::ConsumerHandle>,
+    input: Option<HeldFirstRow>,
+    documents: HashMap<DocumentId, HeldFirstRow>,
     /// The document of the last row seen, whose first row is already held.
     current: Option<DocumentId>,
 }
 
+/// One held row, shared when it is the first of both the input and a document.
+#[derive(Clone)]
+struct HeldFirstRow {
+    row: Arc<(Record, crate::executor::stream_event::SourceRowId)>,
+    /// What the producer charged for the row.
+    bytes: u64,
+}
+
 impl FirstRows {
-    fn new(strategy: ErrorStrategy) -> Self {
+    fn new(strategy: ErrorStrategy, charge: Arc<crate::pipeline::memory::ConsumerHandle>) -> Self {
         Self {
             keep: matches!(strategy, ErrorStrategy::Continue),
+            charge,
             input: None,
             documents: HashMap::new(),
             current: None,
         }
     }
 
-    fn note(&mut self, record: &Record, rn: crate::executor::stream_event::SourceRowId) {
+    /// Take in one row the producer charged `bytes` for, holding it with that
+    /// charge if it is a first row and releasing the charge otherwise.
+    fn note(
+        &mut self,
+        record: &Record,
+        rn: crate::executor::stream_event::SourceRowId,
+        bytes: u64,
+    ) {
         let document = record.doc_ctx().id();
-        if !self.keep || self.current == Some(document) {
+        let continues = !self.keep || self.current == Some(document);
+        self.current = Some(document);
+        let first_of_document = !continues
+            && document != DocumentId::SYNTHETIC
+            && !self.documents.contains_key(&document);
+        let first_of_input = !continues && self.input.is_none();
+        if !first_of_document && !first_of_input {
+            self.charge.sub_bytes(bytes);
             return;
         }
-        self.current = Some(document);
-        if self.input.is_none() {
-            self.input = Some((record.clone(), rn));
+        let held = HeldFirstRow {
+            row: Arc::new((record.clone(), rn)),
+            bytes,
+        };
+        if first_of_document {
+            self.documents.insert(document, held.clone());
         }
-        if document != DocumentId::SYNTHETIC {
-            self.documents
-                .entry(document)
-                .or_insert_with(|| (record.clone(), rn));
+        if first_of_input {
+            self.input = Some(held);
+        }
+    }
+
+    /// A copy of the input's first row.
+    fn first_of_input(&self) -> Option<(Record, crate::executor::stream_event::SourceRowId)> {
+        self.input.as_ref().map(|held| (*held.row).clone())
+    }
+
+    /// Release `held`'s charge unless the row is still held elsewhere.
+    fn release(charge: &crate::pipeline::memory::ConsumerHandle, held: HeldFirstRow) {
+        if Arc::strong_count(&held.row) == 1 {
+            charge.sub_bytes(held.bytes);
         }
     }
 
@@ -1661,9 +1702,23 @@ impl FirstRows {
         if self.current == Some(document) {
             self.current = None;
         }
-        self.documents
-            .remove(&document)
-            .or_else(|| self.input.clone())
+        let Some(held) = self.documents.remove(&document) else {
+            return self.first_of_input();
+        };
+        let row = (*held.row).clone();
+        Self::release(&self.charge, held);
+        Some(row)
+    }
+}
+
+impl Drop for FirstRows {
+    fn drop(&mut self) {
+        for held in self.documents.drain().map(|(_, held)| held) {
+            Self::release(&self.charge, held);
+        }
+        if let Some(held) = self.input.take() {
+            Self::release(&self.charge, held);
+        }
     }
 }
 
@@ -1812,7 +1867,7 @@ fn run_streaming_aggregate_ingest(
         add_errors: Vec::new(),
         finalize_errors: Vec::new(),
     };
-    let mut first_rows = FirstRows::new(strategy);
+    let mut first_rows = FirstRows::new(strategy, Arc::clone(&charge_handle));
     let mut out_rows: Vec<AggSortRow> = Vec::with_capacity(64);
     let mut puncts: Vec<crate::executor::stream_event::Punctuation> = Vec::new();
     let mut input_count: u64 = 0;
@@ -1891,17 +1946,18 @@ fn run_streaming_aggregate_ingest(
                         }
                     };
                     // Discharge this record's per-row cost — the consume half
-                    // of the producer's per-batch admit. The formula matches
-                    // the producer's charge so a fully-drained stream nets to
-                    // zero.
-                    charge_handle.sub_bytes(
+                    // of the producer's per-batch admit — unless the row is
+                    // held. The formula matches the producer's charge so a
+                    // fully-drained stream nets to zero.
+                    first_rows.note(
+                        &record,
+                        rn,
                         crate::executor::node_buffer::unaccounted_record_byte_cost(
                             &record,
                             &allocation_resources,
                         ),
                     );
                     input_count += 1;
-                    first_rows.note(&record, rn);
                     if let Some(exp) = expected_input.as_ref() {
                         check_input_schema(
                             exp,
@@ -1982,7 +2038,7 @@ fn run_streaming_aggregate_ingest(
                         hold_streamed_finalize_error(
                             strategy,
                             result,
-                            first_rows.input.clone(),
+                            first_rows.first_of_input(),
                             &mut effects.finalize_errors,
                         )
                     },
@@ -2046,13 +2102,15 @@ fn run_streaming_aggregate_ingest(
     });
 
     // Charge bookkeeping is complete: the producer charged each batch and
-    // the ingest thread discharged each processed or discarded record. Remove
+    // the ingest thread discharged each processed or discarded record, the
+    // held first rows last. Remove
     // the per-edge charge consumer without masking an accounting mismatch. The per-document aggregate consumers are
     // released separately: a flushed bucket unregisters its own via
     // `finalize_bucket`, and `RegisteredTables`' `Drop` releases any bucket
     // still open when `tables` falls out of scope below — including on the
     // error path, where `ingest_result?` returns before the success-path
     // replay. So no aggregate consumer survives this arm on any exit.
+    drop(first_rows);
     ctx.streaming_charge_consumers.remove(&producer_idx);
     ctx.memory_budget.unregister_consumer(charge_consumer_id);
 

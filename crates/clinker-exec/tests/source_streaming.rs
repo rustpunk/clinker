@@ -89,6 +89,22 @@ const SECOND_READER: &str = r#"
     config: { name: copy, type: csv, path: ./copy.csv }
 "#;
 
+/// A Source of its own, written by a Sink that rebuilds document envelopes.
+const ENVELOPE_SINK: &str = r#"
+  - type: source
+    name: docs
+    config:
+      name: docs
+      type: csv
+      path: ./docs.csv
+      schema:
+        - { name: id, type: int }
+  - type: sink
+    name: rebuilt
+    input: docs
+    config: { name: rebuilt, type: json, path: ./rebuilt.json, reconstruct_envelope: true }
+"#;
+
 fn buffer_class(yaml: &str) -> String {
     let config = parse_config(yaml).expect("parse");
     let plan = config.compile(&CompileContext::default()).expect("compile");
@@ -332,4 +348,84 @@ fn a_csv_sink_still_gets_the_columns_that_only_later_records_carry() {
     );
     assert_eq!(buffer_class(&stripped), "streaming");
     assert_eq!(written(&stripped), "id,dept\n1,d0\n2,d1\n");
+}
+
+#[test]
+fn a_sink_that_rebuilds_envelopes_keeps_the_source_it_reads() {
+    let json = format!("{ORDERS}{TO_SINK}")
+        .replace("type: csv, path: ./out.csv", "type: json, path: ./out.json");
+    assert_eq!(buffer_class(&json), "streaming");
+    let rebuilt = json.replace(
+        "path: ./out.json",
+        "path: ./out.json, reconstruct_envelope: true",
+    );
+    assert_eq!(buffer_class(&rebuilt), "materialized");
+
+    // Only streaming into Sinks is off, so an Aggregate still reads its
+    // Source directly.
+    let through_aggregate = format!("{ORDERS}{TO_AGGREGATE}{ENVELOPE_SINK}");
+    assert_eq!(buffer_class(&through_aggregate), "streaming");
+}
+
+/// Rows collected for a buffer can be spilled only once they are in it, so
+/// the undeclared fields they carry must not count against the reader until
+/// then.
+#[cfg(feature = "test-utils")]
+#[test]
+fn a_kept_source_with_undeclared_fields_spills_instead_of_running_out_of_memory() {
+    use clinker_exec::executor::MemoryTestOverrides;
+
+    const CAPACITY: u64 = 6 * 1024 * 1024;
+    let yaml = format!("{ORDERS}{TO_SINK}{SECOND_READER}");
+    assert_eq!(buffer_class(&yaml), "materialized");
+    let mut orders = String::from("id,dept,note\n");
+    for id in 0..20_000 {
+        orders.push_str(&format!("{id},d{},{}{id}\n", id % 3, "x".repeat(60)));
+    }
+    let config = parse_config(&yaml).expect("parse");
+    let plan = config.compile(&CompileContext::default()).expect("compile");
+    let report = |memory_test: MemoryTestOverrides| {
+        let out = SharedBuffer::new();
+        let readers: SourceReaders = HashMap::from([(
+            "orders".to_string(),
+            clinker_exec::executor::single_file_reader(
+                "orders.csv",
+                Box::new(io::Cursor::new(orders.clone())),
+            ),
+        )]);
+        let writers: HashMap<String, Box<dyn Write + Send>> = HashMap::from([
+            (
+                "out".to_string(),
+                Box::new(out.clone()) as Box<dyn Write + Send>,
+            ),
+            ("copy".to_string(), Box::new(SharedBuffer::new())),
+        ]);
+        let params = PipelineRunParams {
+            execution_id: "e".to_string(),
+            batch_id: "b".to_string(),
+            memory_test,
+            ..Default::default()
+        };
+        let report =
+            PipelineExecutor::run_plan_with_readers_writers(&plan, readers, writers, &params)
+                .expect("a buffered Source spills when its rows do not fit");
+        (report, out.as_string())
+    };
+
+    let (ample, expected) = report(MemoryTestOverrides::default());
+    assert_eq!(expected, orders);
+    assert!(
+        ample
+            .per_stage_spill_bytes_written
+            .values()
+            .all(|bytes| *bytes == 0)
+    );
+    let (tight, written) = report(MemoryTestOverrides::default().with_ledger_capacity(CAPACITY));
+    assert_eq!(written, expected);
+    assert!(
+        tight
+            .per_stage_spill_bytes_written
+            .values()
+            .any(|bytes| *bytes > 0)
+    );
 }

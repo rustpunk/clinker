@@ -186,7 +186,7 @@ impl SourceCanonicalizer {
             .iter()
             .map(|origin| match *origin {
                 ColumnOrigin::Copied(index) => record.values()[index].clone(),
-                ColumnOrigin::Moved(index) => record.take_value_at(index).unwrap_or(Value::Null),
+                ColumnOrigin::Moved(index) => held_value(record.take_value_at(index)),
                 ColumnOrigin::Absent => Value::Null,
             })
             .collect();
@@ -195,6 +195,20 @@ impl SourceCanonicalizer {
         // forward so `$doc.<section>.<field>` still resolves.
         out.set_doc_ctx(record.doc_ctx().clone());
         out
+    }
+}
+
+/// `value` for a row this thread may hold until its Source has ended.
+///
+/// A list or map the reader built stays charged to the reader, and nothing can
+/// spill it while the rows are still being collected, so a long input would be
+/// refused memory that the buffer could have spilled. A copy is charged with
+/// the buffer the rows go into, which can.
+fn held_value(value: Option<Value>) -> Value {
+    match value {
+        Some(nested @ (Value::Array(_) | Value::Map(_))) => nested.clone(),
+        Some(value) => value,
+        None => Value::Null,
     }
 }
 

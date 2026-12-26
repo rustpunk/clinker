@@ -254,8 +254,10 @@ pub enum StreamClass {
 /// the runtime installs no streaming Output, Aggregate ingest or Combine
 /// probe under either. Fused Sources keep their class, because the
 /// runtime still hands their receivers to the downstream consumer.
-/// `reconstruct_envelope: true` on a Sink also turns streaming Output off
-/// at runtime; this classifier does not mirror that gate yet.
+/// `reconstruct_envelope: true` on any Sink turns off streaming into every
+/// Sink, so no producer is reported `Streaming` for feeding one. Aggregate
+/// ingest and Combine probes keep streaming. The Sinks themselves are still
+/// reported `Streaming`.
 ///
 /// `--explain` (plan-only, no live consumers) calls this. The runtime
 /// reaches the same verdicts through the same pieces —
@@ -282,6 +284,8 @@ pub fn classify_stream_nodes(
     let document_dlq_active = config.any_source_has_document_dlq();
     let streaming_off = config.any_source_has_correlation_key() || document_dlq_active;
 
+    let envelopes_rebuilt = config.any_sink_reconstructs_envelope();
+
     // A producer streams iff some streaming-eligible consumer (Output,
     // Aggregate ingest, or Combine probe) certifies it as its producer.
     // `certify_streaming_edge` returns the producer index for every
@@ -292,8 +296,11 @@ pub fn classify_stream_nodes(
     } else {
         plan.graph
             .node_indices()
-            .filter_map(|output_idx| {
-                certify_streaming_edge(plan, output_idx, &fused_transforms, &init_phase)
+            .filter(|consumer_idx| {
+                !(envelopes_rebuilt && matches!(&plan.graph[*consumer_idx], PlanNode::Sink { .. }))
+            })
+            .filter_map(|consumer_idx| {
+                certify_streaming_edge(plan, consumer_idx, &fused_transforms, &init_phase)
             })
             .collect()
     };

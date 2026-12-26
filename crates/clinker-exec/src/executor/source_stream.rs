@@ -665,10 +665,12 @@ impl SourceIngestChannel {
         if self.consumer_handle.is_paused() {
             // A paused Source keeps nothing back: the walk may need these
             // records to free the memory it was paused for.
+            // A pause that arrives after this check waits for the next record,
+            // so the reader never parks holding a run.
             let sent = self.send_run();
             self.note_closed(sent)?;
+            self.consumer_handle.wait_while_paused();
         }
-        self.consumer_handle.wait_while_paused();
         let row_id = self
             .next_row_id
             .ok_or(SourceStreamError::OrdinalExhausted {

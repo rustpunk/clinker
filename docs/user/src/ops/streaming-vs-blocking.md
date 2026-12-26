@@ -58,7 +58,7 @@ aggregation.dept_totals:
 
 `buffer: streaming` marks a stage that holds only a small in-flight slice; `buffer: materialized` marks one that holds a whole stage's output and may spill it. The annotation follows the rules the executor applies at runtime, with two known gaps:
 
-- A Sink with `reconstruct_envelope: true` turns streaming output off at runtime, but `--explain` still reports `buffer: streaming` for that Sink and for a Transform feeding it.
+- A Sink with `reconstruct_envelope: true` turns streaming into every Sink off, and the stages feeding Sinks report `buffer: materialized`, but `--explain` still reports the Sinks themselves as `buffer: streaming`.
 - Under a [correlation key](../pipelines/error-handling.md#correlation-key), `--explain` reports each Sink as `buffer: streaming`, though the correlation commit writes its rows.
 
 See [Explain Plans](explain.md) and [Memory Tuning](memory.md).

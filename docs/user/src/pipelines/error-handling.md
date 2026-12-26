@@ -39,6 +39,13 @@ over part of a file, and the run publishes nothing. When a Source reads several
 files, a failure in a later file leaves nothing finished on the earlier files
 either. Fix or remove the input the error names, then run again.
 
+When a run has two such problems, for example a value a Source cannot read and
+a division by zero in a later step, it reports the one it reaches first. A step
+that [reads its Source directly](../ops/streaming-vs-blocking.md#which-stages-stream)
+works on rows while the rest are still being read, so its own error can come
+first, with that error's exit code. Fix the reported problem and run again to see
+whether another remains.
+
 CSV, JSON and XML resource failures are also fatal under either strategy. Memory or disk
 admission refusal, allocation failure, descriptor exhaustion and temporary-storage
 failure are not bad-record errors, so `continue` cannot turn them into successful
