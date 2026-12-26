@@ -666,3 +666,7 @@ Variable lineage follows a unique first declared output between nested compositi
 ### Inspect unmatched driver events
 
 RetainedJoinMisses reports the original driver position and whether Combine skipped the input, filtered the null-filled row or emitted it. It uses existing private inspection storage and leaves ordinary execution and lineage unchanged.
+
+### Streaming Sources and delivered-row counts
+
+A Source with one reader now streams into a Sink, a strict Aggregate or a hash Combine's driver side instead of filling a node buffer. It stays materialized when several nodes read it, when a window is rooted on it, when its reader reads `$source.count`, or when it is an `auto_widen` Source other than CSV or fixed-width feeding a CSV Sink with `include_unmapped`, whose header is the union of every record's columns. A Source that fails partway therefore leaves the rows it had read in the failed run's retained attempt; the run still publishes nothing. Writers gather small records into writes of up to 8 KiB, and a record counts as written once its bytes reach the destination. A streamed Aggregate dead-letters a group that fails to finalize under `continue`, as the materialized one does. Measurements are in the performance notes.

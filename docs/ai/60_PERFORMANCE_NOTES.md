@@ -219,11 +219,26 @@ Median time ratios, stored-hash table to previous map, from one interleaved sess
 
 1. **Area/module:** `clinker-exec::executor::{ingest,streaming,dispatch,output_dispatch}`.
 2. **Why performance-sensitive:** Every source feeds the same crossbeam ingest channel; streaming fusion bypasses full `node_buffers` for eligible producer-to-output paths and preserves back-pressure.
-3. **Existing optimization choices:** Executor is synchronous: one `std::thread` per declared source, bounded crossbeam channels, and Rayon for CPU kernels. Streaming output drains a bounded channel on a writer thread and charges/discharges per batch/record. Output writer construction is lazy on first projected schema.
-4. **Avoid:** Do not add an async runtime to the executor path, unbound channels, materialize full streaming outputs, or remove drain-on-fatal behavior that prevents bounded send deadlock.
+3. **Existing optimization choices:** Executor is synchronous: one `std::thread` per declared source, bounded crossbeam channels, and Rayon for CPU kernels. Streaming output drains a bounded channel on a writer thread and charges/discharges per batch/record. Output writer construction is lazy on first projected schema. A Source with one eligible reader streams into it (`certify_streaming_edge`) instead of filling a node buffer. Threads hand each other runs of 64 events, not single events, because a channel wakeup costs more than moving a row; the queues hold as many events as before. Column positions are resolved once per schema handle (`SourceCanonicalizer`, `EmittedLayout`, `ProjectionCache`, the CSV reader's `CsvInputLayout`), not per row. Delivered rows are held as compressed bitmaps (`source_rows.rs`), about one bit a row.
+4. **Avoid:** Do not let rows a stage may hold up to the budget keep a backing that another thread allocated. glibc returns freed memory to the allocating thread's arena, so the holding thread's later stages cannot reuse it: handing the reader's row vectors straight to a Sort raised a 1,000,000-row sort from 610 MiB to 1,114 MiB resident with the same charged peak. Do not keep per-row lists or hash sets for a whole run, and do not compare per-record name handles by pointer: each record carries its own copy. Do not add an async runtime to the executor path, unbound channels, materialize full streaming outputs, or remove drain-on-fatal behavior that prevents bounded send deadlock.
 5. **Benchmarks/tests available:** `cargo bench -p clinker-exec --bench parallel`, `pipeline`; tests `streaming_output.rs`, `streaming_ingest_fixes.rs`, `transform_stream_fusion.rs`, `merge_interleave.rs`.
 6. **Confidence:** High for resource sensitivity and back-pressure; medium for CPU hotness.
 7. **Evidence:** `crates/clinker-exec/src/executor/mod.rs:283`, `:779`, `:1284`, `:1300`; `crates/clinker-exec/src/executor/streaming.rs:28`, `:239`, `:307`; `crates/clinker-exec/src/executor/dispatch/`.
+
+Measured on 2026-12-25 against `1f8f14b99`, both built with the release profile, pinned with `taskset -c 8-15`, best of two interleaved runs, 1,000,000 rows of eight columns (300,000 driver rows and 200,000 build rows for the join, whose base refuses the larger input under the default limit with E310). Resident is the peak `VmHWM`. Output was byte-identical, or identical once sorted for the hash Aggregates.
+
+| Pipeline | Wall, before | Wall, after | Resident, before | Resident, after |
+|---|---|---|---|---|
+| CSV Source → Sink | 7.82 s | 2.54 s | 648 MiB | 22 MiB |
+| CSV Source → Transform → Sink | 6.99 s | 3.17 s | 193 MiB | 23 MiB |
+| NDJSON Source → Transform → Sink | 10.35 s | 4.64 s | 192 MiB | 23 MiB |
+| Aggregate, few groups | 4.60 s | 1.80 s | 551 MiB | 21 MiB |
+| Aggregate, many groups | 6.51 s | 2.19 s | 606 MiB | 233 MiB |
+| Transform → Route → two Sinks | 11.11 s | 6.00 s | 2,527 MiB | 636 MiB |
+| Hash Combine | 3.32 s | 1.75 s | 293 MiB | 208 MiB |
+| Sink `sort_order` | 8.37 s | 4.83 s | 648 MiB | 684 MiB |
+
+A Sort fills its budget by design, so its resident size follows `memory.limit`. A multi-branch Route still holds its input and each branch's rows. To compare resident sizes, read `VmHWM` from `/proc/<pid>/status`: `ru_maxrss` also counts the pages of the process that forked the run.
 
 ### Format Readers, Writers, And Resource Loading
 

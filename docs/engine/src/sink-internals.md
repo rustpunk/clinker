@@ -372,7 +372,7 @@ The streaming path is selected **automatically** — there is no opt-in setting.
 Every condition must hold for the producer-to-Sink streaming handoff to engage. Source exclusivity is a separate condition for the Source-to-Merge boundary: if it fails, the Merge inputs materialize even though an eligible Merge-to-Sink handoff may still stream.
 
 - The Sink has exactly **one incoming edge**.
-- Its producer is a supported linear producer: a Merge, fused Source-to-Transform, single-branch Route, streaming Aggregate, or an eligible streaming-output Combine strategy.
+- Its producer is a supported linear producer: a Source, a Merge, fused Source-to-Transform, single-branch Route, streaming Aggregate, or an eligible streaming-output Combine strategy.
 - The producer has **no other downstream consumer** besides this Sink, roots no node-anchored window arena, and satisfies its producer-specific streaming requirements.
 - The Sink is **not in the init-phase ancestor closure**.
 - The `SinkConfig` has **no `split:` block** — splitting writers manage their own file rotation lifecycle.
@@ -398,8 +398,8 @@ The bounded handoff channel between the producer and Sink (**256 events**) limit
 
 Counter behavior under the streaming path matches the buffered Sink arm **exactly**:
 
-- `records_written` increments once per successful `Writer::write_record` call.
-- `ok_count` counts distinct source `row_num`s reaching the Sink.
+- `records_written` increments once per record whose bytes the destination took. A writer gathers small records into one write of up to 8 KiB, so a record it accepted is counted when that write succeeds. A failed or cancelled delivery leaves its records uncounted.
+- `ok_count` counts distinct source rows delivered to at least one Sink.
 - `dlq_count` counts the Sink's own dead letters, its CSV `join_values`
   `on_conflict: error` collisions under `strategy: continue`, the same way in
   both arms; the arms

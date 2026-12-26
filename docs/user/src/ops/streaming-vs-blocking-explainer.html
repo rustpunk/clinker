@@ -159,11 +159,11 @@ footer{padding:36px 6vw;color:var(--dim);font-size:12px}
 <section id="classes">
   <div class="sechead"><div class="num">02</div><h2>The three classes<small>And the one question that decides them</small></h2></div>
   <div class="cards">
-    <div class="card"><h4 class="c-fused">Streams, one batch</h4><p>Only two shapes: a <b>Source → Transform → Sink</b> chain, and an <code>interleave</code> Merge without an <code>interleave_seed</code> whose inputs are all Sources. They pull records off the reader and pass each batch on, so their memory stays at one batch (<code>pipeline.batch_size</code>, default 2048) however big the input is.</p></div>
+    <div class="card"><h4 class="c-fused">Streams, one batch</h4><p>Three shapes: a <b>Source</b> read by one Sink, Aggregate or hash Combine driver, a <b>Source → Transform → Sink</b> chain, and an <code>interleave</code> Merge without an <code>interleave_seed</code> whose inputs are all Sources. They pull records off the reader and pass each batch on, so their memory stays at one batch (<code>pipeline.batch_size</code>, default 2048) however big the input is.</p></div>
     <div class="card"><h4 class="c-stream">Streams, result built first</h4><p>A Route with one wired branch, any Merge, a <code>streaming</code> Aggregate, a hash Combine, or a range Combine's output. Each hands its output straight to <b>one</b> consumer instead of copying it into a buffer, but still builds its own result first.</p></div>
     <div class="card"><h4 class="c-mat">Materialized</h4><p>The output goes into a buffer between stages. The buffer counts against <code>memory.limit</code> and spills to disk under pressure, so materialized is not unbounded: it is held, not lost.</p></div>
   </div>
-  <div class="callout v" style="margin-top:20px"><b>Two questions:</b> is this a stage that can hand off a stream (a Transform reading straight from one Source, a Merge, a Route, a <code>streaming</code> Aggregate, or a hash or range Combine)? And does its output go to exactly one consumer that can take one (a Sink, the input side of an Aggregate that isn't time-windowed, or the driver side of a hash Combine)? A no to either, two consumers, or a window all mean a buffer. In Source → Transform → Transform → Sink, only the first Transform streams.</div>
+  <div class="callout v" style="margin-top:20px"><b>Two questions:</b> is this a stage that can hand off a stream (a Source, a Transform reading straight from one Source, a Merge, a Route, a <code>streaming</code> Aggregate, or a hash or range Combine)? And does its output go to exactly one consumer that can take one (a Sink, the input side of an Aggregate that isn't time-windowed, or the driver side of a hash Combine)? A no to either, two consumers, or a window all mean a buffer. In Source → Transform → Transform → Sink, only the first Transform streams.</div>
   <p class="aside">Separately, some stages <b>block</b> by nature: a hash Aggregate needs every group member before it can emit, a sort needs all its input, and a Combine builds its whole lookup side first. They hold that state within the memory budget and spill when it gets tight. A blocking stage can still have a streamed input, as the Aggregate in “Source → Transform → Aggregate” shows.</p>
 </section>
 
@@ -185,6 +185,10 @@ footer{padding:36px 6vw;color:var(--dim);font-size:12px}
 "use strict";
 /* Each preset: nodes {id,kind,name,label,...props} and edges [from,to]. */
 const PRESETS={
+  direct:{label:"Source → Sink",
+    nodes:[{id:"s",kind:"Source",name:"orders"},{id:"k",kind:"Sink",name:"out"}],
+    edges:[["s","k"]],
+    local:[{key:"s.varies",label:"Source is JSON with undeclared fields, Sink is CSV"},{key:"k.sort",label:"Sink sets sort_order"},{key:"extraSink",label:"Source also feeds a second Sink"}]},
   linear:{label:"Source → Transform → Sink",
     nodes:[{id:"s",kind:"Source",name:"orders"},{id:"t",kind:"Transform",name:"clean",window:false},{id:"k",kind:"Sink",name:"out"}],
     edges:[["s","t"],["t","k"]],
@@ -212,6 +216,8 @@ function build(){
   const P=PRESETS[S.preset];
   const nodes=P.nodes.map(n=>({...n})), edges=P.edges.map(e=>[...e]); const o=S.opt;
   const N=id=>nodes.find(n=>n.id===id);
+  if(S.preset==="direct"){ N("s").varies=!!o["s.varies"]; N("k").sort=!!o["k.sort"];
+    if(o.extraSink){ nodes.push({id:"k2",kind:"Sink",name:"audit"}); edges.push(["s","k2"]); } }
   if(S.preset==="linear"){ N("t").window=!!o["t.window"]; N("k").sort=!!o["k.sort"];
     if(o.extraSink){ nodes.push({id:"k2",kind:"Sink",name:"audit"}); edges.push(["t","k2"]); } }
   if(S.preset==="agg"){ N("a").strategy=o["a.strategy"]?"streaming":"hash"; N("a").timewin=!!o["a.timewin"]; }
@@ -249,7 +255,8 @@ function classify(g){
     if(p.kind==="Merge"||p.kind==="Route") return true;
     if(p.kind==="Aggregate"){ if(p.strategy!=="streaming"){ why[pid]="a hash Aggregate emits only after its whole input, into a buffer"; return false; } return true; }
     if(p.kind==="Combine"){ if(!["hash","iejoin"].includes(p.strategy)){ why[pid]=`a ${p.strategy==="grace"?"grace hash":"sort-merge"} join keeps its output in a buffer`; return false; } return true; }
-    return false; // a Source is never a certified producer on its own
+    if(p.kind==="Source"){ if(p.varies&&N(cid).kind==="Sink"){ why[pid]="any record can add a column, so the CSV header is known only at the end"; return false; } return true; }
+    return false;
   };
   if(!off){
     for(const c of g.nodes){
@@ -263,7 +270,7 @@ function classify(g){
   const cls={};
   for(const n of g.nodes){
     if(n.kind==="Sink"){ cls[n.id]=S.doc?"mat":"sink"; continue; }
-    if(n.kind==="Source"){ cls[n.id]=fusedSources.has(n.id)?"fusedsrc":"mat"; continue; }
+    if(n.kind==="Source"){ cls[n.id]=fusedSources.has(n.id)?"fusedsrc":producers.has(n.id)?"fused":"mat"; continue; }
     if(producers.has(n.id)){ cls[n.id]=(n.kind==="Transform"||(n.kind==="Merge"&&n.mode==="interleave"&&inn(n.id).every(p=>mergeFused.has(p))))?"fused":"stream"; continue; }
     cls[n.id]="mat";
   }
@@ -288,7 +295,8 @@ function render(){
     const c=r.cls[n.id];
     if(n.kind==="Sink") return S.doc?"keeps each open file's records until the file's verdict":"writes each record to its file as it arrives";
     if(c==="fusedsrc") return r.out(n.id).length===1&&r.N(r.out(n.id)[0]).kind==="Merge"?"the interleave Merge reads it live":"its Transform reads it live, without a buffer";
-    if(n.kind==="Source") return r.out(n.id).length>1?"read by two consumers, so its records go into a buffer":"no fused reader, so its records go into a buffer for the next stage";
+    if(n.kind==="Source"&&c==="fused") return `hands each batch straight to ${r.N(r.out(n.id)[0]).name} as it reads`;
+    if(n.kind==="Source") return r.out(n.id).length>1?"read by two consumers, so its records go into a buffer":r.off?"streaming is off pipeline-wide":r.why[n.id]||"its reader can't take a stream, so its records go into a buffer";
     if(c==="fused") return n.kind==="Transform"?"reads its Source live and hands each batch on":"reads every Source live and passes records on as they arrive";
     if(c==="stream") return `hands its output straight to ${r.N(r.out(n.id)[0]).name}`;
     if(r.off) return "streaming is off pipeline-wide";

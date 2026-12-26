@@ -18,8 +18,8 @@ long-running stream processor.** A pipeline run is a job: Sources read until
 EOF, the DAG drains, the process exits. Within a run, stateless operators
 (Transform, Route, most Combine probe-side work, Sink) evaluate records one
 at a time without accumulating per-record state. Every stage counts the
-memory it holds against the configured `memory.limit`. Fused Source →
-Transform → Sink paths run streaming with no per-stage materialization;
+memory it holds against the configured `memory.limit`. Source → Sink and
+fused Source → Transform → Sink paths run streaming with no per-stage materialization;
 non-fused boundaries (Route fan-out, Merge fan-in, Composition bodies,
 diamond DAGs) materialize records into per-stage buffers that count against
 the same limit. The engine starts spilling buffers to disk at 80% of the
