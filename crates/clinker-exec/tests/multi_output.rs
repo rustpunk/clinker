@@ -359,6 +359,7 @@ nodes:
     )
 }
 
+#[cfg(feature = "test-utils")]
 fn shared_port_combine_yaml(memory_limit: &str) -> String {
     format!(
         r#"
