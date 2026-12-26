@@ -109,6 +109,8 @@ The order has to survive every stage between the Source and the Aggregate. A Mer
 
 Hash aggregation works on unsorted input and is the safe default. It uses more memory but handles any data ordering. Memory-aware disk spill kicks in when RSS approaches the pipeline's `memory.limit`.
 
+Groups are written in ascending `group_by` order, comparing the fields in the order you list them, with nulls first. The order is the same on every run and does not depend on `memory.limit` or on whether the groups spilled. With `time_window:`, this is the order within each window. When a file or other document boundary closes groups, it is the order within each document. A later stage, such as an interleaving Merge, can still mix the rows; set `sort_order` on the Sink when you need a different order or one across documents.
+
 ## Correlation-key interaction
 
 When a pipeline's sources declare `correlation_key:` fields, an aggregate behaves one of two ways depending on its `group_by`:

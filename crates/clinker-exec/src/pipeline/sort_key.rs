@@ -300,6 +300,21 @@ impl ResolvedSortKeys {
         );
     }
 
+    /// Write into `key`, cleared first, what [`Self::encode_into`] writes for a
+    /// record holding `columns`, the leading columns of the resolved schema;
+    /// the columns after them read as absent.
+    pub(crate) fn encode_columns(&self, columns: &[Value], key: &mut Vec<u8>) {
+        #[cfg(test)]
+        if let Some(probe) = &self.probe {
+            self.fields.iter().for_each(|_| probe.record(true));
+        }
+        encode_fields_into(
+            &self.fields,
+            |field| field.index.and_then(|index| columns.get(index)),
+            key,
+        );
+    }
+
     /// Compare two rows whose values the caller reads by column index from
     /// storage holding the resolved schema's columns, such as a window's arena.
     pub(crate) fn compare_columns<'a, 'b>(

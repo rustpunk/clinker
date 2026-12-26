@@ -1403,50 +1403,38 @@ impl HashAggregator {
                 "finalize_in_place called on aggregator with spilled groups".to_string(),
             ));
         }
+        // Both arms skip a group whose lineage was fully retracted: under the
+        // relaxed-CK protocol every contributing source row can be removed
+        // via `retract_row`, leaving the group at its identity element.
+        // Emitting that identity row leaks a "phantom" group into the output
+        // (e.g. `total=0, n=0`) that the user never produced; skipping aligns
+        // with a strict-path baseline that never saw the failing source rows.
         if self.buffer_mode {
-            for (key, buffered) in self.buffered_groups.iter() {
-                // Skip fully-retracted groups for the same reason the
-                // fold-mode arm below does: the relaxed-CK retract path
-                // can drain a group's contributions to empty, and
-                // emitting the identity-folded record would leak a
-                // phantom group the user never produced.
-                if buffered.input_rows.is_empty() {
-                    continue;
-                }
-                let folded = fold_buffered_state(&self.factory, buffered.clone())?;
-                let record = finalize_group_inner(
-                    &self.factory,
-                    &self.output_schema,
-                    &self.transform_name,
-                    key,
-                    &folded,
-                )?;
-                let row_num = folded
-                    .representative_row
-                    .unwrap_or_else(crate::executor::stream_event::SourceRowId::synthetic);
-                out.push((record, row_num));
-            }
+            self.emit_in_key_order(
+                self.buffered_groups.len(),
+                self.buffered_groups.iter(),
+                |key, buffered| {
+                    if buffered.input_rows.is_empty() {
+                        return Ok(None);
+                    }
+                    let folded = fold_buffered_state(&self.factory, buffered.clone())?;
+                    self.finalized_row(key, &folded, ctx).map(Some)
+                },
+                out,
+            )
         } else {
-            for (key, state) in self.groups.iter() {
-                // Skip groups whose lineage was fully retracted: under
-                // the relaxed-CK protocol every contributing source row
-                // can be removed via `retract_row`, leaving the group's
-                // accumulator at its identity element. Emitting that
-                // identity row leaks a "phantom" group into the output
-                // (e.g. `total=0, n=0`) that the user never produced;
-                // skipping aligns with a strict-path baseline that
-                // never saw the failing source rows.
-                if state.input_rows.is_empty() {
-                    continue;
-                }
-                let record = self.finalize_group(key, state, ctx)?;
-                let row_num = state
-                    .representative_row
-                    .unwrap_or_else(crate::executor::stream_event::SourceRowId::synthetic);
-                out.push((record, row_num));
-            }
+            self.emit_in_key_order(
+                self.groups.len(),
+                self.groups.iter(),
+                |key, state| {
+                    if state.input_rows.is_empty() {
+                        return Ok(None);
+                    }
+                    self.finalized_row(key, state, ctx).map(Some)
+                },
+                out,
+            )
         }
-        Ok(())
     }
 
     /// Spill the groups resident now to one new run, as the table's own
@@ -1499,41 +1487,21 @@ impl HashAggregator {
                 .collect()
         };
 
-        // 2. Encode sort keys via SortKeyEncoder (same encoding the
-        //    streaming merge path uses).
-        let sort_fields = group_by_sort_fields(&self.group_by_fields, &self.spill_schema);
-        let mut encoder = crate::pipeline::sort_key::SortKeyEncoder::new(sort_fields);
-
-        let gb_count = self.group_by_indices.len();
-        let schema_cols = self.spill_schema.column_count();
-        let mut prepared: Vec<(Vec<u8>, usize)> = Vec::with_capacity(entries.len());
-        for (idx, (key, _state)) in entries.iter().enumerate() {
-            let mut values: Vec<Value> = Vec::with_capacity(schema_cols);
-            for gk in key.iter() {
-                values.push(gk.to_value());
-            }
-            // Pad the non-group-by tail (`__acc_state`, `__meta_tracker`) with
-            // Null so the synth record matches the spill schema's column count.
-            // `SortKeyEncoder` only reads the group-by prefix; everything past
-            // it is encoder-irrelevant but must be present to satisfy
-            // `Record::new`'s schema/values length invariant.
-            for _ in gb_count..schema_cols {
-                values.push(Value::Null);
-            }
-            let synth = Record::new(self.spill_schema.clone(), values);
-            let mut buf = Vec::new();
-            encoder.encode_into(&synth, &mut buf);
-            prepared.push((buf, idx));
+        // 2. Encode and sort the keys (same encoding the streaming merge path
+        //    uses).
+        let mut keys = GroupKeys::new(self, entries.len());
+        for (key, _) in &entries {
+            keys.push(key);
         }
-        prepared.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let (key_bytes, prepared) = keys.sorted();
 
         // 3. Write sorted entries as postcard, raw or LZ4-framed per the
         //    resolved `[storage.spill] compress` decision.
         let mut writer = AggSpillWriter::new(self.spill_dir.as_deref(), self.spill_compress)?;
-        for (sort_key, idx) in prepared {
-            let (key, state) = &entries[idx];
+        for sorted in prepared {
+            let (key, state) = &entries[sorted.entry];
             let entry = AggSpillEntryRef {
-                sort_key: &sort_key,
+                sort_key: &key_bytes[sorted.start..sorted.end],
                 group_key: key,
                 state,
             };
@@ -1581,7 +1549,73 @@ impl HashAggregator {
         Ok(())
     }
 
-    /// Drive the aggregator to completion.
+    /// Finish `count` groups in the order given and append their rows to `out`
+    /// in ascending key order, as a spilled table's merge does. `finish`
+    /// returns no row for a group that owes none.
+    ///
+    /// The groups are finished where they lie and only their rows are moved:
+    /// visiting the groups themselves in key order costs several cache misses
+    /// each. When groups fail, `out` gets the rows whose keys come before the
+    /// first failing key and that group's error is returned, again as the
+    /// merge does.
+    fn emit_in_key_order<K: AsRef<[GroupByKey]>, S>(
+        &self,
+        count: usize,
+        groups: impl Iterator<Item = (K, S)>,
+        finish: impl Fn(&K, S) -> Result<Option<SortRow>, HashAggError>,
+        out: &mut Vec<SortRow>,
+    ) -> Result<(), HashAggError> {
+        let first = out.len();
+        out.reserve(count);
+        let mut keys = GroupKeys::new(self, count);
+        let mut failure: Option<(Vec<u8>, HashAggError)> = None;
+        for (key, state) in groups {
+            match finish(&key, state) {
+                Ok(None) => {}
+                Ok(Some(row)) => {
+                    keys.push(key.as_ref());
+                    out.push(row);
+                }
+                Err(error) => {
+                    let failing = keys.encode(key.as_ref());
+                    if failure.as_ref().is_none_or(|(held, _)| *failing < **held) {
+                        failure = Some((failing.to_vec(), error));
+                    }
+                }
+            }
+        }
+        let held = keys.held_bytes();
+        self.consumer_handle.add_bytes(held);
+        let (key_bytes, sorted) = keys.sorted();
+        // Where each row goes, then follow each cycle of moves once.
+        let mut target = vec![0usize; sorted.len()];
+        for (position, key) in sorted.iter().enumerate() {
+            target[key.entry] = position;
+        }
+        let rows = &mut out[first..];
+        for index in 0..target.len() {
+            while target[index] != index {
+                let to = target[index];
+                rows.swap(index, to);
+                target.swap(index, to);
+            }
+        }
+        let result = match failure {
+            None => Ok(()),
+            Some((failing, error)) => {
+                let before =
+                    sorted.partition_point(|key| key_bytes[key.start..key.end] < failing[..]);
+                out.truncate(first + before);
+                Err(error)
+            }
+        };
+        drop((key_bytes, sorted, target));
+        self.consumer_handle.sub_bytes(held);
+        result
+    }
+
+    /// Drive the aggregator to completion. Groups come out in ascending
+    /// group-key order, nulls first, on every path.
     ///
     /// Dispatches across three paths (D2, D11 revised, D12, D13):
     ///
@@ -1623,33 +1657,42 @@ impl HashAggregator {
                 // then emit through the shared `finalize_group_inner`
                 // so the byte-identical guarantee with the fold path
                 // holds for the no-retraction baseline.
-                let entries: Vec<(Vec<GroupByKey>, BufferedGroupState)> =
-                    self.buffered_groups.drain().collect();
-                out.reserve(entries.len());
-                for (key, buffered) in entries {
-                    let state = fold_buffered_state(&self.factory, buffered)?;
-                    let record = self.finalize_group(&key, &state, ctx)?;
-                    let row_num = state
-                        .representative_row
-                        .unwrap_or_else(crate::executor::stream_event::SourceRowId::synthetic);
-                    out.push((record, row_num));
-                }
+                let mut groups = std::mem::replace(&mut self.buffered_groups, GroupTable::new());
+                self.emit_in_key_order(
+                    groups.len(),
+                    groups.drain(),
+                    |key, buffered| {
+                        let state = fold_buffered_state(&self.factory, buffered)?;
+                        self.finalized_row(key, &state, ctx).map(Some)
+                    },
+                    out,
+                )
             } else {
-                let entries: Vec<(Vec<GroupByKey>, AggregatorGroupState)> =
-                    self.groups.drain().collect();
-                out.reserve(entries.len());
-                for (key, state) in entries {
-                    let record = self.finalize_group(&key, &state, ctx)?;
-                    let row_num = state
-                        .representative_row
-                        .unwrap_or_else(crate::executor::stream_event::SourceRowId::synthetic);
-                    out.push((record, row_num));
-                }
+                let mut groups = std::mem::replace(&mut self.groups, GroupTable::new());
+                self.emit_in_key_order(
+                    groups.len(),
+                    groups.drain(),
+                    |key, state| self.finalized_row(key, &state, ctx).map(Some),
+                    out,
+                )
             }
-            Ok(())
         } else {
             self.finalize_with_spill(ctx, out)
         }
+    }
+
+    /// One finished group's row and the row identity it is emitted under.
+    fn finalized_row(
+        &self,
+        key: &[GroupByKey],
+        state: &AggregatorGroupState,
+        ctx: &EvalContext,
+    ) -> Result<SortRow, HashAggError> {
+        let record = self.finalize_group(key, state, ctx)?;
+        let row_num = state
+            .representative_row
+            .unwrap_or_else(crate::executor::stream_event::SourceRowId::synthetic);
+        Ok((record, row_num))
     }
 
     /// Finalize one group into an output [`Record`]. Thin wrapper that
@@ -1792,6 +1835,93 @@ impl HashAggregator {
         let _ = ctx; // reserved for future per-group eval scope
         Ok(())
     }
+}
+
+/// Group keys encoded one after another into one buffer, in the encoding the
+/// spill merge orders by.
+struct GroupKeys {
+    resolved: crate::pipeline::sort_key::ResolvedSortKeys,
+    bytes: Vec<u8>,
+    keys: Vec<SortedKey>,
+    values: Vec<Value>,
+    scratch: Vec<u8>,
+}
+
+impl GroupKeys {
+    fn new(table: &HashAggregator, count: usize) -> Self {
+        Self {
+            resolved: crate::pipeline::sort_key::ResolvedSortKeys::for_sort_fields(
+                &group_by_sort_fields(&table.group_by_fields, &table.spill_schema),
+                Some(&table.spill_schema),
+            ),
+            bytes: Vec::new(),
+            keys: Vec::with_capacity(count),
+            values: Vec::with_capacity(table.group_by_indices.len()),
+            scratch: Vec::new(),
+        }
+    }
+
+    /// `key`'s encoding, valid until the next call.
+    fn encode(&mut self, key: &[GroupByKey]) -> &[u8] {
+        // The spill schema opens with the group-by columns, in key order.
+        self.values.clear();
+        self.values.extend(key.iter().map(GroupByKey::to_value));
+        self.resolved
+            .encode_columns(&self.values, &mut self.scratch);
+        &self.scratch
+    }
+
+    fn push(&mut self, key: &[GroupByKey]) {
+        self.encode(key);
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(&self.scratch);
+        self.keys.push(SortedKey {
+            prefix: key_prefix(&self.scratch),
+            start,
+            end: self.bytes.len(),
+            entry: self.keys.len(),
+        });
+    }
+
+    /// What the keys hold, and one index a key for moving their rows.
+    fn held_bytes(&self) -> u64 {
+        let per_key = std::mem::size_of::<SortedKey>() + std::mem::size_of::<usize>();
+        (self.bytes.capacity() + self.keys.capacity() * per_key) as u64
+    }
+
+    /// The buffer, and where each key is in it, in ascending key order,
+    /// nulls first.
+    fn sorted(self) -> (Vec<u8>, Vec<SortedKey>) {
+        let Self {
+            bytes, mut keys, ..
+        } = self;
+        keys.sort_unstable_by(|a, b| {
+            a.prefix
+                .cmp(&b.prefix)
+                .then_with(|| bytes[a.start..a.end].cmp(&bytes[b.start..b.end]))
+        });
+        (bytes, keys)
+    }
+}
+
+/// One group's encoded key in the buffer [`GroupKeys`] fills.
+struct SortedKey {
+    /// The key's [`key_prefix`], which settles most comparisons without
+    /// reading the buffer.
+    prefix: u64,
+    start: usize,
+    end: usize,
+    /// The group's position in the caller's list.
+    entry: usize,
+}
+
+/// The first eight bytes of `key` as a number that orders as they do. A
+/// shorter key is padded with zeros, so equal prefixes decide nothing.
+fn key_prefix(key: &[u8]) -> u64 {
+    let mut head = [0u8; 8];
+    let len = key.len().min(head.len());
+    head[..len].copy_from_slice(&key[..len]);
+    u64::from_be_bytes(head)
 }
 
 /// Mirror a table's `charged` value-heap bytes onto its consumer's handle,
@@ -2830,6 +2960,139 @@ mod spill_trigger_tests {
         let ample = finalized(ample);
         assert_eq!(ample.len(), 150, "150 distinct keys");
         assert_eq!(spilled, ample, "spilling changes no group");
+    }
+
+    /// Groups come out in key order, nulls first, and in the same order
+    /// whether they stayed in memory, spilled, or were finalized in place.
+    #[test]
+    fn groups_come_out_in_key_order_with_or_without_a_spill() {
+        let input = make_schema(&["a", "b", "v"]);
+        let fields = [("a", Type::String), ("b", Type::Int), ("v", Type::Int)];
+        let cxl_src = "emit a = a\nemit b = b\nemit n = count(*)\nemit total = sum(v)";
+        let stable = StableEvalContext::test_default();
+        let file: Arc<str> = Arc::from("t.csv");
+        let feed = |agg: &mut HashAggregator| {
+            for i in 0..900u64 {
+                // Visit the keys in a scattered order.
+                let k = i * 7919 % 300;
+                let a = match k % 10 {
+                    0 => Value::Null,
+                    tens => Value::String(format!("k{tens}").into()),
+                };
+                let b = Value::Integer((k / 10) as i64 - 15);
+                let record = make_record(&input, vec![a, b, Value::Integer(i as i64)]);
+                agg.add_record(&record, i, &ctx_for(&stable, &file, i))
+                    .expect("add_record");
+            }
+        };
+        let rows = |out: Vec<SortRow>| -> Vec<Vec<Value>> {
+            out.iter().map(|(r, _)| r.values().to_vec()).collect()
+        };
+        let ctx = ctx_for(&stable, &file, 0);
+
+        let mut ample = build_test_aggregator(&fields, &["a", "b"], cxl_src, 0, None);
+        feed(&mut ample);
+        let handle = Arc::clone(ample.consumer_handle());
+        let charged = handle.bytes();
+        let mut out = Vec::new();
+        ample.finalize(&ctx, &mut out).expect("finalize in memory");
+        assert_eq!(handle.bytes(), charged, "the order's charge is returned");
+        assert!(handle.peak_bytes() > charged, "the order is charged");
+        let in_memory = rows(out);
+        assert_eq!(in_memory.len(), 300);
+        let key = |row: &Vec<Value>| {
+            let text = match &row[0] {
+                Value::Null => None,
+                Value::String(text) => Some(text.to_string()),
+                other => panic!("unexpected key {other:?}"),
+            };
+            let Value::Integer(number) = row[1] else {
+                panic!("unexpected key {:?}", row[1]);
+            };
+            (text, number)
+        };
+        assert!(
+            in_memory.is_sorted_by_key(key),
+            "ascending by each key in turn, nulls first"
+        );
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut spilled =
+            build_test_aggregator(&fields, &["a", "b"], cxl_src, 4096, Some(tmp.path().into()));
+        feed(&mut spilled);
+        assert!(spilled.spill_files().len() >= 2, "the tiny budget spills");
+        let mut out = Vec::new();
+        spilled.finalize(&ctx, &mut out).expect("finalize spilled");
+        assert_eq!(rows(out), in_memory);
+
+        // A relaxed `min` keeps each group's rows; a relaxed `sum` folds them.
+        let keys = |rows: &[Vec<Value>]| -> Vec<Vec<Value>> {
+            rows.iter().map(|row| row[..2].to_vec()).collect()
+        };
+        for (fold, buffers) in [("sum(v)", false), ("min(v)", true)] {
+            let program = format!("emit a = a\nemit b = b\nemit out = {fold}");
+            let relaxed =
+                || build_test_aggregator_relaxed(&fields, &["a", "b"], &program, 0, None, true);
+            let mut kept = relaxed();
+            assert_eq!(kept.buffer_mode, buffers, "{fold}");
+            feed(&mut kept);
+            let mut out = Vec::new();
+            kept.finalize_in_place(&ctx, &mut out)
+                .expect("finalize in place");
+            assert_eq!(keys(&rows(out)), keys(&in_memory), "{fold} in place");
+
+            let mut consumed = relaxed();
+            feed(&mut consumed);
+            let mut out = Vec::new();
+            consumed.finalize(&ctx, &mut out).expect("finalize");
+            assert_eq!(keys(&rows(out)), keys(&in_memory), "{fold}");
+        }
+    }
+
+    /// When groups fail to finish, the rows kept are the ones whose keys come
+    /// before the first failing key, whether or not the table spilled.
+    #[test]
+    fn a_failing_group_keeps_the_same_rows_with_or_without_a_spill() {
+        let input = make_schema(&["k", "v"]);
+        let fields = [("k", Type::String), ("v", Type::Int)];
+        let stable = StableEvalContext::test_default();
+        let file: Arc<str> = Arc::from("t.csv");
+        let kept = |budget: usize, spill_dir: Option<PathBuf>| {
+            let spills = spill_dir.is_some();
+            let mut agg = build_test_aggregator(
+                &fields,
+                &["k"],
+                "emit k = k\nemit total = sum(v)",
+                budget,
+                spill_dir,
+            );
+            for i in 0..400u64 {
+                let k = i * 77 % 200;
+                // Groups 130 and 60 add up past the largest integer.
+                let v = if k == 130 || k == 60 { i64::MAX } else { 1 };
+                let record = make_record(
+                    &input,
+                    vec![Value::String(format!("k{k:03}").into()), Value::Integer(v)],
+                );
+                agg.add_record(&record, i, &ctx_for(&stable, &file, i))
+                    .expect("add_record");
+            }
+            assert_eq!(!agg.spill_files().is_empty(), spills);
+            let mut out = Vec::new();
+            let failed = agg.finalize(&ctx_for(&stable, &file, 0), &mut out);
+            assert!(
+                matches!(failed, Err(HashAggError::Accumulator { .. })),
+                "the overflow is reported, got {failed:?}"
+            );
+            out.iter()
+                .map(|(record, _)| format!("{:?}", record.values()))
+                .collect::<Vec<_>>()
+        };
+        let in_memory = kept(0, None);
+        assert_eq!(in_memory.len(), 60, "k000 to k059");
+        assert!(in_memory[59].contains("k059"));
+        let tmp = tempfile::tempdir().expect("tempdir");
+        assert_eq!(kept(4096, Some(tmp.path().into())), in_memory);
     }
 
     // ------------------------------------------------------------------

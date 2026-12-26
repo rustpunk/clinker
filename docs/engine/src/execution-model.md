@@ -201,6 +201,7 @@ exact runtime path.
 | Order-preserving unary paths and `Merge` `concat` | Retain predecessor arrival; concat drains inputs in declaration order. | Exact sequence is valid for the same upstream paths. Matching per-input sorts are not promoted to global order. |
 | Seeded `Merge` interleave | Establishes a reproducible stable-arrival schedule for the seed. | Exact sequence is valid for the same seed and paths. |
 | Unseeded interleave and every current `Combine` strategy | Cross-input or matched-row arrival is incidental and the plan marks it unordered. | Compare decoded multisets, aggregate values, counters, and identities; never exact incidental row order. |
+| Hash `Aggregate` | Emits each closing table's groups in ascending encoded group-key order, nulls first, from memory and from a spill merge alike. The plan still claims no order for its output. | Exact sequence is valid per closing document or window; never global across them. |
 | Terminal Sink `sort_order` | Uses the shared stable resident/spill kernel and orders all records reaching that terminal by exactly the authored fields. | Exact authored-key order. Equal-key order is stable within a path, but cross-strategy exact bytes require a total authored business key. |
 
 Neither source repair nor terminal sorting adds `SourceRowId`, physical-file,
