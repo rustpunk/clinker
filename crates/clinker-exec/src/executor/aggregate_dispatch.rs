@@ -1587,17 +1587,14 @@ struct StreamingIngestEffects {
     /// replayed via [`advance_cursor`] so rollback cursors and watermark
     /// liveness match the drain-to-`Vec` path.
     cursor_advances: crate::executor::dispatch::CursorAdvances,
-    /// `(record, row_num, error_message, failed_at)` for each `add_record`
-    /// failure under `Continue`, replayed via the dispatcher's DLQ routing
-    /// after join. `failed_at` is stamped on the ingest thread as the failure
-    /// is observed, so the replayed dead letter reports that moment, not the
-    /// join. `FailFast` surfaces the error eagerly instead.
-    add_errors: Vec<(
-        Record,
-        crate::executor::stream_event::SourceRowId,
-        String,
-        DlqFailureStamp,
-    )>,
+    /// Each `add_record` failure under `Continue`, written after join. It is
+    /// stamped on the ingest thread as the failure is observed, so the dead
+    /// letter reports that moment, not the join. `FailFast` surfaces the error
+    /// eagerly instead.
+    ///
+    /// Every row can fail, so the store keeps a bounded part in memory,
+    /// charged to the hop, and the rest on disk.
+    add_errors: crate::executor::held_dead_letters::HeldDeadLetters,
     /// Groups that failed to finalize under `Continue`, replayed after
     /// `add_errors` through [`route_document_flush_result`], the order and
     /// the routing of the drain-to-`Vec` path. `FailFast` surfaces the error
@@ -1864,7 +1861,13 @@ fn run_streaming_aggregate_ingest(
 
     let mut effects = StreamingIngestEffects {
         cursor_advances: Default::default(),
-        add_errors: Vec::new(),
+        add_errors: crate::executor::held_dead_letters::HeldDeadLetters::new(
+            name,
+            clinker_core_types::dlq::DlqErrorCategory::AggregateFinalize,
+            clinker_core_types::dlq::stage_aggregate(name),
+            Arc::clone(&charge_handle),
+            crate::executor::held_dead_letters::HeldRowsRun::from_ctx(ctx),
+        ),
         finalize_errors: Vec::new(),
     };
     let mut first_rows = FirstRows::new(strategy, Arc::clone(&charge_handle));
@@ -2004,12 +2007,20 @@ fn run_streaming_aggregate_ingest(
                                 return Err(e.into_pipeline_error(name, &factory.arbitrator));
                             }
                             ErrorStrategy::Continue => {
-                                effects.add_errors.push((
-                                    record,
-                                    rn,
-                                    format!("aggregate {name}: {e}"),
-                                    DlqFailureStamp::now(),
-                                ));
+                                effects.add_errors.push(DlqEntry {
+                                    source_row: rn,
+                                    category:
+                                        clinker_core_types::dlq::DlqErrorCategory::AggregateFinalize,
+                                    error_message: format!("aggregate {name}: {e}"),
+                                    source_name: source_name_arc,
+                                    original_record: record,
+                                    stage: Some(clinker_core_types::dlq::stage_aggregate(name)),
+                                    route: None,
+                                    trigger: true,
+                                    triggering_field: None,
+                                    triggering_value: None,
+                                    failed_at: DlqFailureStamp::now(),
+                                })?;
                             }
                         },
                     }
@@ -2111,34 +2122,31 @@ fn run_streaming_aggregate_ingest(
     // error path, where `ingest_result?` returns before the success-path
     // replay. So no aggregate consumer survives this arm on any exit.
     drop(first_rows);
+    // Write the per-record side effects the scoped thread accumulated. The
+    // cursor advances keep rollback / watermark state consistent; the failed
+    // rows go to the dead-letter output directly, because no producer streams
+    // under a correlation key, the one thing that holds a failure back. They
+    // are charged to the hop, so they go before its consumer does, written or
+    // not.
+    let StreamingIngestEffects {
+        cursor_advances,
+        add_errors,
+        finalize_errors,
+    } = effects;
+    let written = match ingest_result {
+        Ok(()) => {
+            cursor_advances.replay(ctx);
+            add_errors.write(ctx)
+        }
+        Err(error) => {
+            drop(add_errors);
+            Err(error)
+        }
+    };
     ctx.streaming_charge_consumers.remove(&producer_idx);
     ctx.memory_budget.unregister_consumer(charge_consumer_id);
-
-    ingest_result?;
-
-    // Replay the per-record side effects the scoped thread accumulated. The
-    // cursor advances keep rollback / watermark state consistent; the DLQ
-    // errors route through the same `Continue` path the materialized ingest
-    // loop uses.
-    std::mem::take(&mut effects.cursor_advances).replay(ctx);
-    for (record, rn, message, failed_at) in std::mem::take(&mut effects.add_errors) {
-        let failure = crate::executor::held_failure::HeldFailure::new(
-            rn,
-            record,
-            clinker_core_types::dlq::DlqErrorCategory::AggregateFinalize,
-            message,
-            Some(clinker_core_types::dlq::stage_aggregate(name)),
-            None,
-            None,
-            None,
-            failed_at,
-        );
-        if let Some(failure) = crate::executor::held_failure::hold_failure_if_grouped(ctx, failure)
-        {
-            crate::executor::held_failure::write_failure(ctx, failure)?;
-        }
-    }
-    for failure in std::mem::take(&mut effects.finalize_errors) {
+    written?;
+    for failure in finalize_errors {
         route_document_flush_result(
             ctx,
             name,

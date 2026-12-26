@@ -1860,7 +1860,7 @@ impl PipelineExecutor {
             .pipeline
             .batch_size
             .unwrap_or(crate::executor::batch_handoff::DEFAULT_BATCH_SIZE);
-        let dead_letter_run = held_dead_letters::HeldDeadLetterRun {
+        let dead_letter_run = held_dead_letters::HeldRowsRun {
             arbitrator: Arc::clone(&memory_budget),
             resources: allocation_resources.clone(),
             spill_root_path: Arc::clone(&spill_root_path),

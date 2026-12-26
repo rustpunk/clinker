@@ -24,11 +24,12 @@ use crate::executor::dispatch::{
     require_node_buffer_input, source_file_arc_of, source_name_arc_of, stream_linear_producer_emit,
     tee_emit_to_region_input_buffers,
 };
+use crate::executor::held_dead_letters::{HeldRows, HeldRowsRun};
 use crate::executor::schema_check::check_input_schema;
 use crate::executor::{
     DlqEntry, DlqFailureStamp, NullStorage, stage_metrics, widen_record_to_schema,
 };
-use crate::pipeline::combine::{MatchedBuildFailure, held_record_bytes};
+use crate::pipeline::combine::MatchedBuildFailure;
 use crate::pipeline::combine_verdict::{
     Admit, DriverScan, DriverVerdict, MissToken, PredicateOutcome, eval_predicate,
 };
@@ -1466,40 +1467,111 @@ struct StreamingProbeEffects {
     /// thread reads each source's live cursor as its pre-fold floor, matching
     /// the materialized path's fold-start snapshot timing.
     cursor_advances: crate::executor::dispatch::CursorAdvances,
-    /// Recoverable per-row failures, replayed via [`dispatch_combine_output_error`]
-    /// after join (cursor rewind + DLQ) — matching the inline arm's per-row
-    /// routing in arrival order. `FailFast` surfaces eagerly instead.
-    ///
-    /// Each failure owns a clone of the driver row and of the build row it
-    /// failed on, and under `match: all` a hot key adds one per failing pair,
-    /// so the vector grows with the fan-out rather than with the driver. The
-    /// probe thread charges each one to the combine's consumer as it is
-    /// appended and the replay discharges it as it is written; see
-    /// [`Self::charge_new_failures`].
-    failures: Vec<ProbeFailure>,
-    /// How many leading entries of `failures` are already charged.
-    charged_failures: usize,
+    /// Recoverable per-row failures, written after join (cursor rewind + DLQ)
+    /// in arrival order, matching the inline arm's per-row routing.
+    /// `FailFast` surfaces eagerly instead.
+    failures: HeldProbeFailures,
 }
 
-impl StreamingProbeEffects {
-    /// Charge the failures appended since the last call to `consumer` and
-    /// return how many there were. The replay discharges each failure by the
-    /// same [`ProbeFailure::held_bytes`], so a fully replayed probe nets to
-    /// zero.
-    fn charge_new_failures(
-        &mut self,
-        consumer: &crate::pipeline::memory::ConsumerHandle,
-        resources: &clinker_record::owned_storage::AllocationResources,
-    ) -> usize {
-        let fresh = &self.failures[self.charged_failures..];
-        let bytes = fresh
-            .iter()
-            .fold(0u64, |sum, f| sum.saturating_add(f.held_bytes(resources)));
-        if bytes > 0 {
-            consumer.add_bytes(bytes);
+/// The probe thread's failures, held until the walk writes them.
+///
+/// Each owns a clone of the driver row and of the build row it failed on, and
+/// under `match: all` a hot key adds one per failing pair, so their number
+/// grows with the fan-out rather than with the driver. Both stores keep a
+/// bounded part in memory, charged to the combine's consumer, and the rest on
+/// disk. A spill file holds one schema, so the build rows have a store of
+/// their own instead of ending the driver rows' file at every failure.
+struct HeldProbeFailures {
+    drivers: HeldRows<HeldProbeFailure>,
+    /// One row for each of `drivers` with `has_build`, in the same order.
+    builds: HeldRows<crate::executor::stream_event::SourceRowId>,
+}
+
+/// A held [`ProbeFailure`] without its records.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct HeldProbeFailure {
+    rn: crate::executor::stream_event::SourceRowId,
+    has_build: bool,
+    message: String,
+    field: Option<String>,
+    value: Option<Value>,
+    id: [u8; 16],
+    at: chrono::DateTime<chrono::Utc>,
+}
+
+impl HeldProbeFailures {
+    fn new(
+        name: &str,
+        charge: &Arc<crate::pipeline::memory::ConsumerHandle>,
+        run: HeldRowsRun,
+    ) -> Self {
+        Self {
+            drivers: HeldRows::new(name, Arc::clone(charge), run.clone()),
+            builds: HeldRows::new(name, Arc::clone(charge), run),
         }
-        self.charged_failures = self.failures.len();
-        fresh.len()
+    }
+
+    fn push(&mut self, failure: ProbeFailure) -> Result<(), PipelineError> {
+        let held = HeldProbeFailure {
+            rn: failure.rn,
+            has_build: failure.matched_build.is_some(),
+            message: failure.error.to_string(),
+            field: failure
+                .error
+                .triggering_field
+                .as_ref()
+                .map(|field| field.to_string()),
+            value: failure.error.triggering_value(),
+            id: failure.failed_at.id().into_bytes(),
+            at: failure.failed_at.at(),
+        };
+        let heap = held.message.capacity()
+            + held.field.as_ref().map_or(0, String::capacity)
+            + held.value.as_ref().map_or(0, Value::heap_size);
+        if let Some(build) = failure.matched_build {
+            self.builds.push(build.record, build.row, 0)?;
+        }
+        self.drivers.push(failure.probe_record, held, heap)
+    }
+
+    /// Write every failure as [`dispatch_combine_output_error`] would have.
+    fn write(
+        self,
+        ctx: &mut ExecutorContext<'_>,
+        node_idx: NodeIndex,
+        name: &str,
+    ) -> Result<(), PipelineError> {
+        let mut builds = self.builds.drain();
+        for row in self.drivers.drain() {
+            let (probe_record, held) = row?;
+            let matched_build = if held.has_build {
+                let (record, row) = builds.next().unwrap_or_else(|| {
+                    Err(PipelineError::Internal {
+                        op: "combine",
+                        node: name.to_string(),
+                        detail: "a held failure lost the build row it names".to_string(),
+                    })
+                })?;
+                Some(MatchedBuildFailure { record, row })
+            } else {
+                None
+            };
+            write_combine_output_failure(
+                ctx,
+                node_idx,
+                &probe_record,
+                held.rn,
+                matched_build.as_ref(),
+                name,
+                CombineFailureCause {
+                    message: held.message,
+                    field: held.field.map(Arc::from),
+                    value: held.value,
+                },
+                DlqFailureStamp::from_parts(uuid::Uuid::from_bytes(held.id), held.at),
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -1526,17 +1598,12 @@ impl StreamingProbeEffects {
 /// Source's stream ends), the same defer-emit semantic the streaming
 /// Aggregate ingest uses.
 ///
-/// The failures the thread holds until the join are charged to `held`, the
-/// combine's own consumer, as each is appended, and discharged as the replay
-/// writes it. Under `match: all` a hot key fails once per failing pair, so
-/// the held set grows with the key's fan-out, not with the driver. The thread
-/// polls the arbitrator once 10,000 rows and failures have accrued, the
-/// cadence the materialized loop uses, and only between drivers. The overshoot
-/// past the arbitrator's limit is therefore one cadence window plus the
-/// failures of the driver in flight, not the whole stream's. The materialized
-/// loop writes each driver's failures as it goes
-/// and holds none, which this path cannot: the thread has no way to reach the
-/// dead-letter output until it joins.
+/// The materialized loop writes each driver's failures as it goes. This
+/// thread has no way to reach the dead-letter output until it joins, so it
+/// holds them in [`HeldProbeFailures`], charged to `held`, the combine's own
+/// consumer, and on disk past a bound. The thread polls the arbitrator once
+/// 10,000 output rows have accrued, as that loop does, and only between
+/// drivers.
 #[allow(clippy::too_many_arguments)]
 fn run_streaming_combine_probe(
     ctx: &mut ExecutorContext<'_>,
@@ -1546,7 +1613,7 @@ fn run_streaming_combine_probe(
     name: &str,
     kernel: &CombineProbeKernel<'_>,
     budget: &crate::pipeline::memory::MemoryArbitrator,
-    held: &crate::pipeline::memory::ConsumerHandle,
+    held: &Arc<crate::pipeline::memory::ConsumerHandle>,
 ) -> Result<StreamingProbeOutput, PipelineError> {
     use crate::executor::stream_event::StreamEvent;
     use cxl::eval::EvalContext;
@@ -1585,8 +1652,7 @@ fn run_streaming_combine_probe(
 
     let mut effects = StreamingProbeEffects {
         cursor_advances: Default::default(),
-        failures: Vec::new(),
-        charged_failures: 0,
+        failures: HeldProbeFailures::new(name, held, HeldRowsRun::from_ctx(ctx)),
     };
     let mut output_records: Vec<(Record, crate::executor::stream_event::SourceRowId)> = Vec::new();
     let mut driver_puncts: Vec<crate::executor::stream_event::Punctuation> = Vec::new();
@@ -1613,6 +1679,8 @@ fn run_streaming_combine_probe(
             let mut probe = || -> Result<crate::executor::stream_hop::HopVerdict, PipelineError> {
                 let mut probe_keys_buf: Vec<Value> =
                     Vec::with_capacity(kernel.probe_extractor.len());
+                // One driver's failures, held after each probe.
+                let mut probe_failures: Vec<ProbeFailure> = Vec::new();
                 let mut budget_cadence: usize = 0;
                 let verdict = loop {
                     let event = match crate::executor::stream_hop::next_event(&mut rx) {
@@ -1681,7 +1749,7 @@ fn run_streaming_combine_probe(
                         &mut probe_keys_buf,
                         ProbeSink {
                             rows: &mut output_records,
-                            failures: &mut effects.failures,
+                            failures: &mut probe_failures,
                             counters: &mut counters,
                         },
                     )?;
@@ -1690,14 +1758,14 @@ fn run_streaming_combine_probe(
                     // `kernel.probe_row`; when it trips, `probe_row` returns `Err`, which
                     // funnels through the unified drain-then-return site below.
 
-                    // Charge the failures this driver added before the budget
-                    // check, so the check sees them. They are held until the
-                    // join, not written as the materialized loop writes its own.
-                    let new_failures = effects.charge_new_failures(held, &allocation_resources);
+                    for failure in probe_failures.drain(..) {
+                        effects.failures.push(failure)?;
+                    }
 
-                    // Budget check every 10K emitted or failed records, the same
-                    // cadence and abort the materialized loop uses.
-                    budget_cadence += output_records.len() - before + new_failures;
+                    // Budget check every 10K emitted records, the same cadence
+                    // and abort the materialized loop uses. Failures do not
+                    // count: their store bounds what they keep in memory.
+                    budget_cadence += output_records.len() - before;
                     // The probe thread is off the walk, so the check refuses at
                     // once, with no reclaim round, when the run is past its limit.
                     if budget_cadence >= 10_000
@@ -1808,23 +1876,8 @@ fn run_streaming_combine_probe(
     // Replay the per-record side effects the probe thread accumulated. The
     // cursor advances keep rollback / watermark state consistent; the DLQ
     // failures route through the same recoverable path the inline loop uses.
-    std::mem::take(&mut effects.cursor_advances).replay(ctx);
-    for f in std::mem::take(&mut effects.failures) {
-        let held_bytes = f.held_bytes(&allocation_resources);
-        dispatch_combine_output_error(
-            ctx,
-            node_idx,
-            &f.probe_record,
-            f.rn,
-            f.matched_build.as_ref(),
-            name,
-            f.error,
-            f.failed_at,
-        )?;
-        // Written (or handed to the group that holds it): no longer this
-        // probe's to charge.
-        held.sub_bytes(held_bytes);
-    }
+    effects.cursor_advances.replay(ctx);
+    effects.failures.write(ctx, node_idx, name)?;
 
     ctx.counters.filtered_count += counters.filtered;
     ctx.counters.distinct_count += counters.distinct;
@@ -1838,9 +1891,9 @@ fn run_streaming_combine_probe(
 
 /// A recoverable combine output-row failure deferred for DLQ routing. The
 /// streaming-probe thread cannot touch `&mut ExecutorContext`, so it
-/// accumulates these and the dispatch thread replays each via
-/// [`dispatch_combine_output_error`] after the probe scope joins — matching
-/// the inline path's per-row routing in channel-arrival order.
+/// holds these ([`HeldProbeFailures`]) and the dispatch thread writes each
+/// after the probe scope joins — matching the inline path's per-row routing in
+/// channel-arrival order.
 struct ProbeFailure {
     probe_record: Record,
     rn: crate::executor::stream_event::SourceRowId,
@@ -1848,23 +1901,6 @@ struct ProbeFailure {
     error: cxl::eval::EvalError,
     /// Taken as the probe observed the failure, on whichever thread ran it.
     failed_at: DlqFailureStamp,
-}
-
-impl ProbeFailure {
-    /// Resident bytes this failure holds while it waits to be written: the
-    /// driver row and the build row it cloned, each priced by
-    /// [`held_record_bytes`], plus the failure itself. The same figure charges
-    /// the failure when it is appended and discharges it when it is written,
-    /// so the two cannot disagree.
-    fn held_bytes(&self, resources: &clinker_record::owned_storage::AllocationResources) -> u64 {
-        let build = self
-            .matched_build
-            .as_ref()
-            .map_or(0, |build| held_record_bytes(&build.record, resources));
-        held_record_bytes(&self.probe_record, resources)
-            .saturating_add(build)
-            .saturating_add(std::mem::size_of::<Self>() as u64)
-    }
 }
 
 // Finite previews charge each output before retaining it. A driver can
@@ -3114,6 +3150,43 @@ fn dispatch_combine_output_error(
     eval_err: cxl::eval::EvalError,
     failed_at: DlqFailureStamp,
 ) -> Result<(), PipelineError> {
+    let cause = CombineFailureCause {
+        message: eval_err.to_string(),
+        field: eval_err.triggering_field.clone(),
+        value: eval_err.triggering_value(),
+    };
+    write_combine_output_failure(
+        ctx,
+        node_idx,
+        probe_record,
+        row_num,
+        matched_build,
+        combine_name,
+        cause,
+        failed_at,
+    )
+}
+
+/// What a dead letter says about the evaluation that failed.
+struct CombineFailureCause {
+    message: String,
+    field: Option<Arc<str>>,
+    value: Option<Value>,
+}
+
+/// [`dispatch_combine_output_error`] for a failure already reduced to what its
+/// dead letter says.
+#[allow(clippy::too_many_arguments)]
+fn write_combine_output_failure(
+    ctx: &mut ExecutorContext<'_>,
+    node_idx: NodeIndex,
+    probe_record: &Record,
+    row_num: crate::executor::stream_event::SourceRowId,
+    matched_build: Option<&MatchedBuildFailure>,
+    combine_name: &str,
+    cause: CombineFailureCause,
+    failed_at: DlqFailureStamp,
+) -> Result<(), PipelineError> {
     let probe_source = source_name_arc_of(probe_record);
     let build_source = matched_build
         .as_ref()
@@ -3157,11 +3230,11 @@ fn dispatch_combine_output_error(
         row_num,
         probe_record.clone(),
         clinker_core_types::dlq::DlqErrorCategory::CombineOutputRow,
-        eval_err.to_string(),
+        cause.message,
         Some(DlqEntry::stage_combine(combine_name)),
         None,
-        eval_err.triggering_field.clone(),
-        eval_err.triggering_value(),
+        cause.field,
+        cause.value,
         failed_at,
     );
     if let Some(matched) = matched_build {
@@ -3174,80 +3247,80 @@ fn dispatch_combine_output_error(
 }
 
 #[cfg(test)]
-mod probe_failure_charge_tests {
+mod held_probe_failure_tests {
     use super::*;
     use clinker_record::owned_storage::SharedStorage;
     use clinker_record::{Schema, Value};
 
-    fn failure(schema: &SharedStorage<Schema>, text: &str, with_build: bool) -> ProbeFailure {
-        let record = Record::new(schema.clone(), vec![Value::String(text.into())]);
-        ProbeFailure {
-            probe_record: record.clone(),
-            rn: 0u64.into(),
-            matched_build: with_build.then(|| MatchedBuildFailure {
-                record,
-                row: 1u64.into(),
-            }),
-            error: cxl::eval::EvalError::division_by_zero(cxl::lexer::Span::new(0, 0)),
-            failed_at: DlqFailureStamp::now(),
-        }
-    }
-
+    /// Failures keep the build row they name through a spill, whichever of
+    /// the two stores fills first, and leave nothing charged or recorded.
     #[test]
-    fn held_failures_are_charged_once_and_discharge_to_zero() {
-        let schema = SharedStorage::from_arc(Arc::new(Schema::new(vec!["v".into()])));
-        let resources = clinker_format::preparation::MemoryOnlyResources::new(
-            std::num::NonZeroUsize::new(1024 * 1024).unwrap(),
-        )
-        .resources()
-        .allocation()
-        .clone();
-        let consumer = crate::pipeline::memory::ConsumerHandle::new();
-        let mut effects = StreamingProbeEffects {
-            cursor_advances: Default::default(),
-            failures: Vec::new(),
-            charged_failures: 0,
+    fn a_failure_keeps_its_own_build_row_through_a_spill() {
+        const FAILURES: u64 = 30_000;
+        let schema = |name: &str| {
+            SharedStorage::from_arc(Arc::new(Schema::new(vec![name.to_string().into()])))
         };
-
-        effects
-            .failures
-            .push(failure(&schema, &"x".repeat(1000), true));
-        assert_eq!(effects.charge_new_failures(&consumer, &resources), 1);
-        let pair = effects.failures[0].held_bytes(&resources);
-        let floor = 2 * std::mem::size_of::<Record>() + std::mem::size_of::<ProbeFailure>();
-        assert!(
-            pair >= floor as u64,
-            "a failure holding a driver row and a build row owns at least both records and \
-             itself: {pair} < {floor}"
+        let (driver, build) = (schema("driver"), schema("build"));
+        let spill_dir = tempfile::tempdir().unwrap();
+        let arbitrator = Arc::new(crate::pipeline::memory::MemoryArbitrator::with_policy(
+            1024 * 1024,
+            0.80,
+            0.70,
+            Box::new(crate::pipeline::memory::NoOpPolicy),
+        ));
+        let charge = crate::pipeline::memory::ConsumerHandle::new();
+        let mut held = HeldProbeFailures::new(
+            "join",
+            &charge,
+            HeldRowsRun {
+                arbitrator: Arc::clone(&arbitrator),
+                resources: clinker_format::preparation::MemoryOnlyResources::new(
+                    std::num::NonZeroUsize::new(1 << 30).unwrap(),
+                )
+                .resources()
+                .allocation()
+                .clone(),
+                spill_root_path: Arc::from(spill_dir.path()),
+                spill_compress: clinker_plan::config::CompressMode::Off,
+                batch_size: 2048,
+            },
         );
-        assert_eq!(consumer.bytes(), pair);
-
-        assert_eq!(
-            effects.charge_new_failures(&consumer, &resources),
-            0,
-            "a failure already charged is not charged again"
-        );
-        assert_eq!(consumer.bytes(), pair);
-
-        effects.failures.push(failure(&schema, "y", false));
-        assert_eq!(effects.charge_new_failures(&consumer, &resources), 1);
-        let alone = effects.failures[1].held_bytes(&resources);
-        assert!(
-            alone < pair,
-            "a failure with no build row holds one record fewer"
-        );
-        assert_eq!(consumer.bytes(), pair + alone);
-        assert_eq!(consumer.peak_bytes(), pair + alone);
-
-        for f in std::mem::take(&mut effects.failures) {
-            consumer.sub_bytes(f.held_bytes(&resources));
+        for id in 0..FAILURES {
+            let matched_build = (id % 3 != 0).then(|| MatchedBuildFailure {
+                record: Record::new(build.clone(), vec![Value::Integer(id as i64)]),
+                row: (id + FAILURES).into(),
+            });
+            held.push(ProbeFailure {
+                probe_record: Record::new(driver.clone(), vec![Value::Integer(id as i64)]),
+                rn: id.into(),
+                matched_build,
+                error: cxl::eval::EvalError::division_by_zero(cxl::lexer::Span::new(0, 0)),
+                failed_at: DlqFailureStamp::now(),
+            })
+            .unwrap();
         }
-        assert_eq!(consumer.bytes(), 0, "a fully replayed probe nets to zero");
-        assert_eq!(
-            consumer.peak_bytes(),
-            pair + alone,
-            "the high-water mark keeps what the probe held"
-        );
+        assert!(arbitrator.cumulative_spill_bytes() > 0);
+        assert!(charge.peak_bytes() < 4 * 1024 * 1024);
+
+        let mut builds = held.builds.drain();
+        let mut seen = 0;
+        for row in held.drivers.drain() {
+            let (record, failure) = row.unwrap();
+            assert_eq!(failure.rn, seen);
+            assert_eq!(record.values()[0], Value::Integer(seen as i64));
+            assert_eq!(failure.has_build, seen % 3 != 0);
+            if failure.has_build {
+                let (record, row) = builds.next().unwrap().unwrap();
+                assert_eq!(row, seen + FAILURES);
+                assert_eq!(record.values()[0], Value::Integer(seen as i64));
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, FAILURES);
+        assert!(builds.next().is_none());
+        drop(builds);
+        assert_eq!(charge.bytes(), 0);
+        assert_eq!(arbitrator.cumulative_spill_bytes(), 0);
     }
 }
 

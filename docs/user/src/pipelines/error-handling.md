@@ -241,9 +241,10 @@ DLQ files use does not grow with the number of failures.
   - a Combine output-row failure found while the Combine streams its driver
     on its own thread, or inside a grace-hash, sort-merge or IEJoin join.
 
-  The first kind is charged to the memory budget and moves to the spill
-  directory past 16 MiB, or sooner when memory is short. The other two stay
-  in memory.
+  They are charged to the memory budget and move to the spill directory past
+  16 MiB (a Combine holds up to 16 MiB each of driver rows and build rows), or
+  sooner when memory is short. Failures found inside a grace-hash, sort-merge
+  or IEJoin join are the exception: they stay in memory.
 - Under a [correlation key](#correlation-key) or
   [`dlq_granularity: document`](#document-level-dlq), records are held until
   their group or document is decided. That is those features' own state,

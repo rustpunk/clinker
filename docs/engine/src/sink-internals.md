@@ -411,7 +411,9 @@ Counter behavior under the streaming path matches the buffered Sink arm **exactl
   run-scoped counters, so it keeps its collisions in a `HeldDeadLetters`
   store (up to 16 MiB in memory, the rest in spill files), and the
   walk pushes them through the same funnel, in arrival order, when it joins
-  the thread at the end of its producer's turn.
+  the thread at the end of its producer's turn. An Aggregate reading its input
+  on its own thread, and a hash Combine streaming its driver, hold the rows
+  they reject in the same kind of store.
 
 Stage metrics (`SchemaScan`, `Write`, `Projection`) accumulate into the same fields the buffered path uses. The walk folds the streaming task's per-task accounting back into the run-wide totals when it joins the Sink's thread at the end of its producer's turn, so a streaming run and a buffered run over the same input produce identical counter output.
 
