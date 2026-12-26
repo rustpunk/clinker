@@ -99,7 +99,11 @@ impl<T> ReservedVec<T> {
     /// [`Self::reserve_exact`], admitting the capacity only if it fits now
     /// when `if_free` is set: the request is optional, so it must never make
     /// the provider free memory for it.
-    fn reserve_exact_with(&mut self, capacity: usize, if_free: bool) -> Result<(), ResourceError> {
+    pub(crate) fn reserve_exact_with(
+        &mut self,
+        capacity: usize,
+        if_free: bool,
+    ) -> Result<(), ResourceError> {
         if capacity <= self.capacity {
             return Ok(());
         }
@@ -138,6 +142,17 @@ impl<T> ReservedVec<T> {
         self.capacity = capacity;
         self.grant = Some(grant);
         Ok(())
+    }
+
+    /// Drop the elements, keeping the admitted capacity.
+    pub fn clear(&mut self) {
+        let len = std::mem::take(&mut self.len);
+        // SAFETY: exactly len elements were initialized, and the length is
+        // already zero, so a panicking destructor cannot expose or drop one
+        // twice.
+        unsafe {
+            std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), len));
+        }
     }
 
     /// Append one element, reserving its replacement allocation first.

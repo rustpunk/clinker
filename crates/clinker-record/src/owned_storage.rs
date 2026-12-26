@@ -592,6 +592,14 @@ impl OwnedValues {
     ) -> Result<(), (ResourceError, crate::Value)> {
         self.values.try_push(value, scope)
     }
+    /// Take the backing vector, ending any admission of the backing itself.
+    /// Each value keeps its own allocation owner.
+    pub fn into_vec(self) -> Vec<crate::Value> {
+        match self.values.storage {
+            VecStorage::Legacy(values) => values,
+            VecStorage::Governed(values) => values.into_parts().0,
+        }
+    }
     /// Move an element out without shrinking or releasing the backing charge.
     pub fn remove(&mut self, index: usize) -> Option<crate::Value> {
         if index < self.len() {

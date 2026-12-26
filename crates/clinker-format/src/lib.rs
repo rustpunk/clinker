@@ -27,7 +27,7 @@ pub mod x12;
 pub mod xml;
 
 pub use charset::Charset;
-pub use counting::{CountedFormatWriter, CountingWriter, SharedByteCounter};
+pub use counting::{CountedFormatWriter, CountingWriter, DeliveryProgress, SharedByteCounter};
 pub use doc_index::DocArenaIndex;
 pub use envelope::{
     EnvelopeConfig, EnvelopeEvent, EnvelopeExtract, EnvelopeFieldType, EnvelopeSection, FrameRole,

@@ -177,12 +177,16 @@ impl WriterFactory {
 pub struct SplittingWriter {
     file_factory: FileFactory,
     writer_factory: WriterFactory,
+    /// Authority for each file's delivery buffer; `None` writes through.
+    buffer_scope: Option<crate::preparation::WriterScope>,
     schema: SharedStorage<Schema>,
     policy: SplitPolicy,
     current_writer: Option<FormatWriterHandle>,
     /// Shared byte counter — owned by SplittingWriter, passed to each
     /// `CountingWriter` on rotation. Reset to zero on file open.
     byte_counter: SharedByteCounter,
+    /// Delivery of the current file's records.
+    delivery: crate::counting::RecordDelivery,
     /// Records written to the *current* file (reset on rotation).
     records_in_file: u64,
     current_key: Option<Vec<GroupByKey>>,
@@ -208,10 +212,12 @@ impl SplittingWriter {
         Self {
             file_factory,
             writer_factory,
+            buffer_scope: None,
             schema,
             policy,
             current_writer: None,
             byte_counter: SharedByteCounter::new(),
+            delivery: Default::default(),
             records_in_file: 0,
             current_key: None,
             file_seq: 0,
@@ -222,13 +228,26 @@ impl SplittingWriter {
         }
     }
 
+    /// Gather each file's small writes in one buffer admitted from `scope`.
+    /// Every file is flushed before rotation, so no bytes cross files.
+    pub fn with_buffered_files(mut self, scope: &crate::preparation::WriterScope) -> Self {
+        self.buffer_scope = Some(scope.clone());
+        self
+    }
+
     /// Open a new split file via the factories.
     fn open_new_file(&mut self) -> Result<(), FormatError> {
         self.file_seq += 1;
         let raw = (self.file_factory)(self.file_seq).map_err(FormatError::Io)?;
         self.total_bytes += self.byte_counter.bytes_written();
         self.byte_counter.reset();
-        let counting = CountingWriter::new(raw, self.byte_counter.clone());
+        // The retired writer is gone by now, so its buffer is free again.
+        let counter = self.byte_counter.clone();
+        let counting = match &self.buffer_scope {
+            Some(scope) => CountingWriter::buffered(raw, counter, scope),
+            None => CountingWriter::new(raw, counter),
+        };
+        self.delivery = crate::counting::RecordDelivery::new(counting.progress());
         let writer = self.writer_factory.create(counting, self.schema.clone())?;
         self.current_writer = Some(writer);
         self.records_in_file = 0;
@@ -356,6 +375,7 @@ impl FormatWriter for SplittingWriter {
         // Write record
         self.current_writer.as_mut().unwrap().write_record(record)?;
         self.records_in_file += 1;
+        self.delivery.accepted();
 
         // Push the format writer's internally buffered bytes through to the
         // CountingWriter so the byte-limit check sees the true on-disk size.
@@ -389,6 +409,10 @@ impl FormatWriter for SplittingWriter {
 
     fn bytes_written(&self) -> Option<u64> {
         Some(self.total_bytes + self.byte_counter.bytes_written())
+    }
+
+    fn undelivered_records(&self) -> u64 {
+        self.delivery.undelivered()
     }
 
     /// Retired files' truncations plus the active writer's, with record

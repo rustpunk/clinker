@@ -275,6 +275,28 @@ impl Record {
         &self.values
     }
 
+    /// Replace the value at a schema position. An out-of-range index is
+    /// ignored and returns `false`.
+    pub fn set_value_at(&mut self, index: usize, value: Value) -> bool {
+        match self.values.get_mut(index) {
+            Some(slot) => {
+                *slot = value;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Take the values out, keeping each value's own allocation.
+    pub fn into_values(self) -> Vec<Value> {
+        self.values.into_vec()
+    }
+
+    /// Take the values with their backing's admission.
+    pub fn into_owned_values(self) -> OwnedValues {
+        self.values
+    }
+
     /// Move a positional value out, leaving null in its existing schema slot.
     ///
     /// The record keeps its width and allocated slots; the returned value keeps

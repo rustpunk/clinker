@@ -2,11 +2,12 @@
 //!
 //! `SharedByteCounter` is shared between a `CountingWriter` (write side) and
 //! a `CountedFormatWriter` or `SplittingWriter` (read side). `CountingWriter`
-//! increments the counter on every `write()` call.
+//! increments the counter by the bytes its destination accepted.
 //!
 //! Uses `Arc<AtomicU64>` for `Send + Sync` — required because `SplittingWriter`
 //! and its contents must be `Send`.
 
+use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,6 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use clinker_record::{DocumentContext, Record};
 
 use crate::error::FormatError;
+use crate::preparation::WriterScope;
+use crate::reserved::ReservedBuffer;
 use crate::traits::{FormatWriter, FormatWriterHandle};
 
 /// Byte counter shared between a `CountingWriter` (write side) and
@@ -45,22 +48,160 @@ impl SharedByteCounter {
     }
 }
 
-/// Writer wrapper that counts bytes flowing through to the inner writer.
+/// How far one [`CountingWriter`]'s destination is behind what the writer
+/// accepted, shared with the owner that counts records.
+#[derive(Clone, Debug, Default)]
+pub struct DeliveryProgress(Arc<DeliveryState>);
+
+#[derive(Debug, Default)]
+struct DeliveryState {
+    accepted: AtomicU64,
+    delivered: AtomicU64,
+}
+
+impl DeliveryProgress {
+    fn accepted(&self) -> u64 {
+        self.0.accepted.load(Ordering::Relaxed)
+    }
+
+    fn delivered(&self) -> u64 {
+        self.0.delivered.load(Ordering::Relaxed)
+    }
+
+    fn accept(&self, n: u64) {
+        self.0.accepted.fetch_add(n, Ordering::Relaxed);
+    }
+
+    fn deliver(&self, n: u64) {
+        self.0.delivered.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// Counts the records a writer accepted whose bytes its destination does not
+/// hold in full, so a failed delivery is never reported as records written.
 ///
-/// Increments a `SharedByteCounter` on every `write()` call. The counter
-/// can be read by the owner (e.g., `SplittingWriter`) without reaching
-/// through the format writer's type hierarchy.
+/// It keeps one offset per such record. Undelivered bytes never exceed one
+/// delivery buffer, so neither do the offsets, whatever the input size.
+#[derive(Debug, Default)]
+pub(crate) struct RecordDelivery {
+    progress: DeliveryProgress,
+    /// Where each undelivered record ends in the accepted bytes, oldest first.
+    ends: VecDeque<u64>,
+}
+
+impl RecordDelivery {
+    pub(crate) fn new(progress: DeliveryProgress) -> Self {
+        Self {
+            progress,
+            ends: VecDeque::new(),
+        }
+    }
+
+    /// The writer accepted one more record.
+    pub(crate) fn accepted(&mut self) {
+        let delivered = self.progress.delivered();
+        while self.ends.front().is_some_and(|end| *end <= delivered) {
+            self.ends.pop_front();
+        }
+        let end = self.progress.accepted();
+        if end > delivered {
+            self.ends.push_back(end);
+        }
+    }
+
+    /// The latest records the destination does not hold in full.
+    pub(crate) fn undelivered(&self) -> u64 {
+        let delivered = self.progress.delivered();
+        let settled = self.ends.partition_point(|end| *end <= delivered);
+        (self.ends.len() - settled) as u64
+    }
+}
+
+/// Bytes a [`CountingWriter::buffered`] destination gathers before it writes.
+const DELIVERY_BUFFER_BYTES: usize = 8 * 1024;
+
+/// Writer wrapper that counts the bytes the inner writer accepted.
 ///
-/// Wraps `BufWriter` — counts format-output bytes (pre-buffer I/O).
-/// Flush mandatory on rotation (SO #23452660).
+/// The counter can be read by the owner (e.g., `SplittingWriter`) without
+/// reaching through the format writer's type hierarchy.
+///
+/// A [buffered](Self::buffered) destination gathers small writes, so output
+/// made of short records does not cost a system call each. Gathered bytes are
+/// counted only once delivered. `flush` delivers them and reports a failure:
+/// flush is mandatory before the file is rotated or closed. Dropping the writer
+/// still delivers what it accepted, so an output abandoned on a later failure
+/// holds every record written before it, but a failure of that last delivery is
+/// not reported. A cancelled run's writer delivers nothing more. A failed
+/// delivery is never retried.
 pub struct CountingWriter<W: Write> {
     inner: W,
     counter: SharedByteCounter,
+    gathered: Option<ReservedBuffer>,
+    /// The run a buffered destination belongs to, whose cancellation is
+    /// checked between delivering the gathered bytes and flushing.
+    scope: Option<WriterScope>,
+    progress: DeliveryProgress,
+    failed: bool,
 }
 
 impl<W: Write> CountingWriter<W> {
     pub fn new(inner: W, counter: SharedByteCounter) -> Self {
-        Self { inner, counter }
+        Self {
+            inner,
+            counter,
+            gathered: None,
+            scope: None,
+            progress: DeliveryProgress::default(),
+            failed: false,
+        }
+    }
+
+    /// Gather small writes in a buffer admitted from `scope`. The buffer is
+    /// optional: when it does not fit now, every write goes straight through.
+    pub fn buffered(inner: W, counter: SharedByteCounter, scope: &WriterScope) -> Self {
+        let mut buffer = ReservedBuffer::new(scope.allocation().clone());
+        let admitted = buffer
+            .reserve_exact_with(DELIVERY_BUFFER_BYTES, true)
+            .is_ok();
+        let mut writer = Self::new(inner, counter);
+        writer.gathered = admitted.then_some(buffer);
+        writer.scope = Some(scope.clone());
+        writer
+    }
+
+    /// This writer's delivery state, for the owner that counts its records.
+    pub fn progress(&self) -> DeliveryProgress {
+        self.progress.clone()
+    }
+
+    fn deliver_gathered(&mut self) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other("an earlier delivery failed"));
+        }
+        let Some(gathered) = &mut self.gathered else {
+            return Ok(());
+        };
+        let mut rest = gathered.as_slice();
+        while !rest.is_empty() {
+            match self.inner.write(rest) {
+                Ok(0) => {
+                    self.failed = true;
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                Ok(n) => {
+                    self.counter.add(n as u64);
+                    self.progress.deliver(n as u64);
+                    rest = &rest[n..];
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    self.failed = true;
+                    return Err(error);
+                }
+            }
+        }
+        gathered.clear();
+        Ok(())
     }
 
     /// Access the shared byte counter.
@@ -72,20 +213,46 @@ impl<W: Write> CountingWriter<W> {
     pub fn bytes_written(&self) -> u64 {
         self.counter.bytes_written()
     }
+}
 
-    pub fn into_inner(self) -> W {
-        self.inner
+impl<W: Write> Drop for CountingWriter<W> {
+    fn drop(&mut self) {
+        let cancelled = self
+            .scope
+            .as_ref()
+            .is_some_and(|scope| scope.check_cancelled().is_err());
+        if !self.failed && !cancelled && !std::thread::panicking() {
+            let _ = self.deliver_gathered();
+        }
     }
 }
 
 impl<W: Write> Write for CountingWriter<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(gathered) = &self.gathered {
+            if gathered.len() + buf.len() > gathered.capacity() || self.failed {
+                self.deliver_gathered()?;
+            }
+            if let Some(gathered) = &mut self.gathered
+                && buf.len() < gathered.capacity()
+            {
+                gathered.extend_from_slice(buf).map_err(io::Error::other)?;
+                self.progress.accept(buf.len() as u64);
+                return Ok(buf.len());
+            }
+        }
         let n = self.inner.write(buf)?;
         self.counter.add(n as u64);
+        self.progress.accept(n as u64);
+        self.progress.deliver(n as u64);
         Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        self.deliver_gathered()?;
+        if let Some(scope) = &self.scope {
+            scope.check_cancelled().map_err(io::Error::other)?;
+        }
         self.inner.flush()
     }
 }
@@ -102,19 +269,33 @@ impl<W: Write> Write for CountingWriter<W> {
 pub struct CountedFormatWriter {
     inner: FormatWriterHandle,
     counter: SharedByteCounter,
+    delivery: RecordDelivery,
 }
 
 impl CountedFormatWriter {
     /// Retain the inner writer and its ownership without allocating a wrapper.
     /// Heap-allocated counting wrappers require their own admitted handle.
     pub fn new(inner: FormatWriterHandle, counter: SharedByteCounter) -> Self {
-        Self { inner, counter }
+        Self {
+            inner,
+            counter,
+            delivery: RecordDelivery::default(),
+        }
+    }
+
+    /// Follow the delivery of the [`CountingWriter`] under this writer, taken
+    /// from [`CountingWriter::progress`] before it was handed over.
+    pub fn with_progress(mut self, progress: DeliveryProgress) -> Self {
+        self.delivery = RecordDelivery::new(progress);
+        self
     }
 }
 
 impl FormatWriter for CountedFormatWriter {
     fn write_record(&mut self, record: &Record) -> Result<(), FormatError> {
-        self.inner.write_record(record)
+        self.inner.write_record(record)?;
+        self.delivery.accepted();
+        Ok(())
     }
 
     fn flush(&mut self) -> Result<(), FormatError> {
@@ -130,6 +311,10 @@ impl FormatWriter for CountedFormatWriter {
 
     fn bytes_written(&self) -> Option<u64> {
         Some(self.counter.bytes_written())
+    }
+
+    fn undelivered_records(&self) -> u64 {
+        self.delivery.undelivered()
     }
 
     /// Forward to the wrapped writer so per-document framing reaches the real
@@ -185,6 +370,7 @@ mod tests {
         cw.write_all(b" world").unwrap();
         assert_eq!(cw.bytes_written(), 11);
         assert_eq!(counter.bytes_written(), 11);
+        drop(cw);
         assert_eq!(buf.len(), 11);
     }
 
@@ -310,5 +496,143 @@ mod tests {
             Some(1),
             "the inner writer's account reaches the wrapper's caller",
         );
+    }
+}
+
+#[cfg(test)]
+mod buffered_tests {
+    use super::*;
+    use crate::preparation::MemoryOnlyResources;
+    use std::num::NonZeroUsize;
+    use std::sync::Mutex;
+
+    /// Records each write; fails every write after `accept` bytes.
+    #[derive(Clone, Default)]
+    struct Probe {
+        writes: Arc<Mutex<Vec<Vec<u8>>>>,
+        accept: Option<usize>,
+    }
+    impl Write for Probe {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let mut writes = self.writes.lock().unwrap();
+            let taken: usize = writes.iter().map(Vec::len).sum();
+            let n = bytes.len().min(self.accept.unwrap_or(usize::MAX) - taken);
+            if n == 0 {
+                return Err(io::Error::other("destination is full"));
+            }
+            writes.push(bytes[..n].to_vec());
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn buffered(limit: usize, probe: &Probe) -> (CountingWriter<Probe>, MemoryOnlyResources) {
+        let provider = MemoryOnlyResources::new(NonZeroUsize::new(limit).unwrap());
+        let scope = provider.resources().scope().unwrap();
+        let writer = CountingWriter::buffered(probe.clone(), SharedByteCounter::new(), &scope);
+        (writer, provider)
+    }
+
+    #[test]
+    fn small_writes_are_gathered_in_order_and_counted_on_delivery() {
+        let probe = Probe::default();
+        let (mut writer, provider) = buffered(DELIVERY_BUFFER_BYTES, &probe);
+        assert_eq!(provider.used(), DELIVERY_BUFFER_BYTES, "buffer is admitted");
+        let mut expected = Vec::new();
+        for i in 0..5_000u32 {
+            let line = format!("row {i}\n");
+            writer.write_all(line.as_bytes()).unwrap();
+            expected.extend_from_slice(line.as_bytes());
+            let delivered: usize = probe.writes.lock().unwrap().iter().map(Vec::len).sum();
+            assert_eq!(writer.bytes_written(), delivered as u64);
+        }
+        // A write that cannot fit goes straight out, after what it follows.
+        let large = vec![b'x'; DELIVERY_BUFFER_BYTES];
+        writer.write_all(&large).unwrap();
+        expected.extend_from_slice(&large);
+        writer.write_all(b"tail").unwrap();
+        expected.extend_from_slice(b"tail");
+        writer.flush().unwrap();
+        assert_eq!(probe.writes.lock().unwrap().concat(), expected);
+        assert_eq!(writer.bytes_written(), expected.len() as u64);
+        assert!(probe.writes.lock().unwrap().len() < 14);
+        drop(writer);
+        assert_eq!(provider.used(), 0);
+    }
+
+    #[test]
+    fn a_buffer_that_does_not_fit_writes_through() {
+        let probe = Probe::default();
+        let (mut writer, provider) = buffered(DELIVERY_BUFFER_BYTES - 1, &probe);
+        assert_eq!(provider.used(), 0);
+        writer.write_all(b"ab").unwrap();
+        writer.write_all(b"cd").unwrap();
+        assert_eq!(*probe.writes.lock().unwrap(), [b"ab", b"cd"]);
+        assert_eq!(writer.bytes_written(), 4);
+    }
+
+    #[test]
+    fn a_record_counts_as_delivered_once_the_destination_holds_all_of_it() {
+        let probe = Probe {
+            accept: Some(DELIVERY_BUFFER_BYTES + 5),
+            ..Default::default()
+        };
+        let (mut writer, _provider) = buffered(DELIVERY_BUFFER_BYTES, &probe);
+        let mut records = RecordDelivery::new(writer.progress());
+        for (record, undelivered) in [
+            (b"abc".to_vec(), 1),
+            (b"def".to_vec(), 2),
+            // Does not fit beside the first two, which are delivered whole.
+            (vec![b'x'; DELIVERY_BUFFER_BYTES - 6], 3),
+            (b"four".to_vec(), 1),
+            (b"five".to_vec(), 2),
+        ] {
+            writer.write_all(&record).unwrap();
+            records.accepted();
+            assert_eq!(records.undelivered(), undelivered);
+        }
+        // The destination takes "four" and one byte of "five".
+        writer.flush().unwrap_err();
+        assert_eq!(records.undelivered(), 1);
+        drop(writer);
+        assert_eq!(records.undelivered(), 1, "a failed delivery is not retried");
+    }
+
+    #[test]
+    fn a_writer_that_gathers_nothing_leaves_no_record_undelivered() {
+        let mut writer = CountingWriter::new(Vec::new(), SharedByteCounter::new());
+        let mut records = RecordDelivery::new(writer.progress());
+        writer.write_all(b"abc").unwrap();
+        records.accepted();
+        assert_eq!(records.undelivered(), 0);
+    }
+
+    #[test]
+    fn dropping_an_unflushed_writer_delivers_what_it_accepted() {
+        let probe = Probe::default();
+        let (mut writer, provider) = buffered(DELIVERY_BUFFER_BYTES, &probe);
+        writer.write_all(b"unfinished").unwrap();
+        assert!(probe.writes.lock().unwrap().is_empty());
+        drop(writer);
+        assert_eq!(probe.writes.lock().unwrap().concat(), b"unfinished");
+        assert_eq!(provider.used(), 0);
+    }
+
+    #[test]
+    fn a_failed_delivery_is_never_retried() {
+        let probe = Probe {
+            accept: Some(3),
+            ..Probe::default()
+        };
+        let (mut writer, _provider) = buffered(DELIVERY_BUFFER_BYTES, &probe);
+        writer.write_all(b"abcdef").unwrap();
+        assert!(writer.flush().is_err());
+        assert_eq!(writer.bytes_written(), 3, "only accepted bytes are counted");
+        assert!(writer.flush().is_err());
+        assert!(writer.write_all(b"more").is_err());
+        drop(writer);
+        assert_eq!(probe.writes.lock().unwrap().concat(), b"abc");
     }
 }

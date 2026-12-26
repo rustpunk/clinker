@@ -213,6 +213,17 @@ pub trait FormatWriter: Send {
         None
     }
 
+    /// The latest records this writer accepted whose bytes its destination is
+    /// not known to hold, because they are still gathered or their delivery
+    /// failed. Zero for a writer that gathers nothing and after a successful
+    /// [`Self::flush`] or [`Self::flush_bytes`]. A caller that reports records
+    /// written leaves these out.
+    ///
+    /// A wrapper writer holding an inner writer must forward this hook.
+    fn undelivered_records(&self) -> u64 {
+        0
+    }
+
     /// Values this writer cut to fit a column under `truncation: warn`, over
     /// every record it delivered. `None` for a writer with no truncation
     /// policy (every format but fixed-width) or one that truncated nothing.
@@ -308,6 +319,9 @@ impl FormatWriter for FormatWriterHandle {
     }
     fn bytes_written(&self) -> Option<u64> {
         self.inner.bytes_written()
+    }
+    fn undelivered_records(&self) -> u64 {
+        self.inner.undelivered_records()
     }
     fn truncation_summary(&self) -> Option<crate::truncation::TruncationSummary> {
         self.inner.truncation_summary()

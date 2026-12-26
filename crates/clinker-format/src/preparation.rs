@@ -11,8 +11,9 @@ use std::sync::{Arc, Mutex};
 use crate::{FormatError, reserved::ReservedBuffer};
 use clinker_record::{DocumentContext, Record};
 
-/// Workspace retained from preparation through delivery, including spill.
-pub const PROGRESS_BYTES: usize = 16 * 1024;
+/// Readback workspace admitted before preparation and retained through
+/// delivery, so a stage that spills can always be read back.
+pub const PROGRESS_BYTES: usize = 8 * 1024;
 /// Independently admitted stage chunk size.
 pub const STAGE_CHUNK_BYTES: usize = 16 * 1024;
 
@@ -428,6 +429,14 @@ pub trait StageStorage: Read + Write + Send {
             .unwrap_or_else(|| io_resource(error, fallback))
     }
     fn seal(&mut self) -> Result<u64, ResourceError>;
+    /// The next unread sealed bytes, when they are already in memory. Delivery
+    /// takes them from here instead of copying them out with `read`, and
+    /// reports what it took with [`Self::consume`].
+    fn sealed_bytes(&self) -> Option<&[u8]> {
+        None
+    }
+    /// Advance past `n` bytes of [`Self::sealed_bytes`].
+    fn consume(&mut self, _n: usize) {}
     /// Release readback storage fallibly before the encoder commits state.
     fn complete(&mut self) -> Result<(), ResourceError>;
 }
@@ -448,7 +457,7 @@ impl<S: StageStorage + 'static> StorageStage<S> {
         })?;
         let mut progress = ReservedBuffer::new(scope.allocation().clone());
         progress
-            .extend_from_slice(&[0; PROGRESS_BYTES])
+            .reserve_exact(PROGRESS_BYTES)
             .inspect_err(|&error| {
                 storage.resource_failed(error);
             })?;
@@ -543,7 +552,20 @@ impl<S: StageStorage> StageBackend for StorageStage<S> {
             self.scope.check_cancelled().inspect_err(|&error| {
                 self.record_failure(error);
             })?;
-            let amount = remaining.min((PROGRESS_BYTES / 2) as u64) as usize;
+            let amount = remaining.min(PROGRESS_BYTES as u64) as usize;
+            if let Some(bytes) = self.storage.sealed_bytes()
+                && !bytes.is_empty()
+            {
+                let n = bytes.len().min(amount);
+                destination.write_all(&bytes[..n])?;
+                self.storage.consume(n);
+                remaining -= n as u64;
+                continue;
+            }
+            if self.progress.is_empty() {
+                // Capacity was admitted at creation; only the contents are new.
+                self.progress.extend_from_slice(&[0; PROGRESS_BYTES])?;
+            }
             let bytes = &mut self.progress.as_mut_slice()[..amount];
             let n = match self.storage.read(bytes) {
                 Ok(n) => n,
@@ -678,6 +700,16 @@ impl Read for MemoryStorage {
 impl StageStorage for MemoryStorage {
     fn failure(&self) -> Option<ResourceError> {
         self.failed
+    }
+    fn sealed_bytes(&self) -> Option<&[u8]> {
+        if self.failed.is_some() || self.read == self.len {
+            return None;
+        }
+        let chunk = &self.chunks.as_slice()[self.read / STAGE_CHUNK_BYTES];
+        Some(&chunk.as_slice()[self.read % STAGE_CHUNK_BYTES..])
+    }
+    fn consume(&mut self, n: usize) {
+        self.read += n;
     }
     fn complete(&mut self) -> Result<(), ResourceError> {
         Ok(())

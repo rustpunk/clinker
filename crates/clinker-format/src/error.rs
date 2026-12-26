@@ -699,8 +699,14 @@ impl std::error::Error for FormatError {
 }
 
 impl From<std::io::Error> for FormatError {
+    /// A cancellation carried through an I/O adapter stays a cancellation; any
+    /// other error is an I/O failure.
     fn from(e: std::io::Error) -> Self {
-        Self::Io(e)
+        use crate::preparation::{ResourceError, ResourceErrorKind};
+        match e.get_ref().and_then(|e| e.downcast_ref::<ResourceError>()) {
+            Some(error) if error.kind == ResourceErrorKind::Cancelled => Self::Resource(*error),
+            _ => Self::Io(e),
+        }
     }
 }
 

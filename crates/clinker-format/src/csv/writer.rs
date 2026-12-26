@@ -526,7 +526,9 @@ impl FormatEncoder for CsvEncoder {
                         .capture
                         .as_ref()
                         .map(|capture| capture.0.text.lock().unwrap_or_else(|e| e.into_inner()));
-                    if self.config.0.lossless {
+                    // Records on the encoder's own schema need no name lookup.
+                    let own_schema = SharedStorage::ptr_eq(record.schema(), &self.schema);
+                    if self.config.0.lossless && !own_schema {
                         for (index, (name, _)) in record.iter_user_fields().enumerate() {
                             if !self.schema.contains(name) {
                                 return Err(FormatError::OutputEncoding {
@@ -594,9 +596,12 @@ impl FormatEncoder for CsvEncoder {
                     }
                     for column in self.columns.as_slice() {
                         scope.check_cancelled()?;
-                        let value = record
-                            .get(self.schema.columns()[column.index].as_ref())
-                            .unwrap_or(&Value::Null);
+                        let value = if own_schema {
+                            record.values().get(column.index)
+                        } else {
+                            record.get(self.schema.columns()[column.index].as_ref())
+                        }
+                        .unwrap_or(&Value::Null);
                         self.cell(
                             &mut writer,
                             value,

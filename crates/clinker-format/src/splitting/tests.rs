@@ -177,6 +177,7 @@ fn test_counting_writer_accuracy() {
     cw.write_all(data2).unwrap();
     assert_eq!(cw.bytes_written(), 11);
     assert_eq!(counter.bytes_written(), 11);
+    drop(cw);
     assert_eq!(buf.len(), 11);
 }
 
