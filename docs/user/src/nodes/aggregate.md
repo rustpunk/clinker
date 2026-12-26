@@ -111,7 +111,7 @@ Hash aggregation works on unsorted input and is the safe default. It uses more m
 
 Groups are written in ascending `group_by` order, comparing the fields in the order you list them, with nulls first. The order is the same on every run and does not depend on `memory.limit` or on whether the groups spilled. With a tumbling or hopping `time_window:`, this is the order within each window; [session windows](#session-windows) have an order of their own. When a file or other document boundary closes groups, it is the order within each document.
 
-This is the order in which rows leave the Aggregate, not always the order in the file. A later stage, such as an interleaving Merge, can still mix them. When a Source declares `correlation_key:`, the Sink writes rows one correlation group at a time, ordered by the text of the group's key, so an Aggregate's rows usually land in another order there. Set `sort_order` on the Sink whenever the order of the file matters.
+This is the order in which rows leave the Aggregate, not always the order in the file. A later stage, such as an interleaving Merge, can still mix them. When a Source declares `correlation_key:`, the Sink gathers a hash Aggregate's rows by correlation group, so they usually land in another order there. Set `sort_order` on the Sink whenever the order of the file matters.
 
 ## Correlation-key interaction
 
@@ -258,8 +258,9 @@ so 10:50 starts a fresh session that runs through 10:55. Two
 sessions, two output rows.
 
 All of one key's sessions are written together, earliest first. Keys
-follow the text of their values rather than their numeric value, so
-`10` comes before `9`. The order is the same on every run.
+follow a fixed internal order that is not always numeric or
+alphabetical: the integer `10` comes before `9`. The order is the same
+on every run.
 
 ### Allowed lateness
 
