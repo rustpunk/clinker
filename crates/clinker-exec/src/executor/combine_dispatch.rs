@@ -1567,8 +1567,11 @@ impl HeldProbeFailures {
                     message: held.message,
                     field: held.field.map(Arc::from),
                     value: held.value,
+                    failed_at: DlqFailureStamp::from_parts(
+                        uuid::Uuid::from_bytes(held.id),
+                        held.at,
+                    ),
                 },
-                DlqFailureStamp::from_parts(uuid::Uuid::from_bytes(held.id), held.at),
             )?;
         }
         Ok(())
@@ -3154,6 +3157,7 @@ fn dispatch_combine_output_error(
         message: eval_err.to_string(),
         field: eval_err.triggering_field.clone(),
         value: eval_err.triggering_value(),
+        failed_at,
     };
     write_combine_output_failure(
         ctx,
@@ -3163,20 +3167,19 @@ fn dispatch_combine_output_error(
         matched_build,
         combine_name,
         cause,
-        failed_at,
     )
 }
 
-/// What a dead letter says about the evaluation that failed.
+/// What a dead letter says about the evaluation that failed, and when it did.
 struct CombineFailureCause {
     message: String,
     field: Option<Arc<str>>,
     value: Option<Value>,
+    failed_at: DlqFailureStamp,
 }
 
 /// [`dispatch_combine_output_error`] for a failure already reduced to what its
 /// dead letter says.
-#[allow(clippy::too_many_arguments)]
 fn write_combine_output_failure(
     ctx: &mut ExecutorContext<'_>,
     node_idx: NodeIndex,
@@ -3185,7 +3188,6 @@ fn write_combine_output_failure(
     matched_build: Option<&MatchedBuildFailure>,
     combine_name: &str,
     cause: CombineFailureCause,
-    failed_at: DlqFailureStamp,
 ) -> Result<(), PipelineError> {
     let probe_source = source_name_arc_of(probe_record);
     let build_source = matched_build
@@ -3235,7 +3237,7 @@ fn write_combine_output_failure(
         None,
         cause.field,
         cause.value,
-        failed_at,
+        cause.failed_at,
     );
     if let Some(matched) = matched_build {
         failure = failure.with_contributing_build(matched.record.clone(), matched.row);
