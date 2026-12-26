@@ -155,6 +155,12 @@ impl<S: StageStorage> StageStorage for ObservedStorage<S> {
     fn failure(&self) -> Option<ResourceError> {
         self.storage.failure()
     }
+    fn sealed_bytes(&self) -> Option<&[u8]> {
+        self.storage.sealed_bytes()
+    }
+    fn consume(&mut self, n: usize) {
+        self.storage.consume(n);
+    }
     fn resource_failed(&mut self, error: ResourceError) {
         self.storage.resource_failed(error);
         self.signal.finish(Err(error));
@@ -1254,6 +1260,14 @@ impl StageStorage for SpillStorage {
     fn failure(&self) -> Option<ResourceError> {
         self.failed
             .or_else(|| self.memory.as_ref().and_then(StageStorage::failure))
+    }
+    fn sealed_bytes(&self) -> Option<&[u8]> {
+        self.memory.as_ref().and_then(StageStorage::sealed_bytes)
+    }
+    fn consume(&mut self, n: usize) {
+        if let Some(memory) = &mut self.memory {
+            memory.consume(n);
+        }
     }
     fn complete(&mut self) -> Result<(), ResourceError> {
         self.close_and_remove()

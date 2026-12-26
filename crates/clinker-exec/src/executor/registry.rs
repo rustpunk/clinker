@@ -2,7 +2,7 @@
 
 use clinker_record::owned_storage::SharedStorage;
 use std::collections::HashMap;
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::sync::Arc;
 
 use clinker_record::Schema;
@@ -538,17 +538,6 @@ pub(crate) fn build_format_writer(
         .scope()
         .map_err(|error| PipelineError::Format(error.into()))?;
     let writer_factory = build_writer_factory(output, repeat_header, resources)?;
-    // Prepared codecs already batch complete operations. An additional
-    // BufWriter would count bytes before delivery and retry poison on drop.
-    let prepared_output = matches!(
-        output.format,
-        OutputFormat::Csv(_)
-            | OutputFormat::Json(_)
-            | OutputFormat::Xml(_)
-            | OutputFormat::FixedWidth(_)
-            | OutputFormat::Swift(_)
-    );
-
     if let Some(ref split) = output.split {
         let policy = build_split_policy(split);
         let output_path = output.path.clone();
@@ -590,14 +579,9 @@ pub(crate) fn build_format_writer(
                     output_staging.stage_output(output_name.clone(), if_exists, false, path_for_n)
                 };
                 let (_path, file) = staged.map_err(|e| std::io::Error::other(format!("{e:?}")))?;
-                let buffered: Box<dyn Write + Send> = if prepared_output {
-                    Box::new(file)
-                } else {
-                    Box::new(BufWriter::with_capacity(65536, file))
-                };
                 Ok(match &sink_byte_counter_for_files {
-                    Some(counter) => Box::new(CountingWriter::new(buffered, counter.clone())),
-                    None => buffered,
+                    Some(counter) => Box::new(CountingWriter::new(file, counter.clone())),
+                    None => Box::new(file),
                 })
             });
 
@@ -606,7 +590,8 @@ pub(crate) fn build_format_writer(
 
         FormatWriterHandle::try_new(
             TruncationReporting::new(
-                SplittingWriter::new(file_factory, writer_factory, schema, policy),
+                SplittingWriter::new(file_factory, writer_factory, schema, policy)
+                    .with_buffered_files(&scope),
                 truncation_ledger.clone(),
                 output.name.clone(),
             ),
@@ -614,19 +599,15 @@ pub(crate) fn build_format_writer(
         )
         .map_err(|error| PipelineError::Format(error.into()))
     } else {
-        let buf_writer: Box<dyn Write + Send> = if prepared_output {
-            raw_writer
-        } else {
-            Box::new(BufWriter::with_capacity(65536, raw_writer))
-        };
         let counter = sink_byte_counter.unwrap_or_default();
-        let counting_writer = CountingWriter::new(buf_writer, counter.clone());
+        let counting_writer = CountingWriter::buffered(raw_writer, counter.clone(), &scope);
+        let progress = counting_writer.progress();
         let inner = writer_factory
             .create(counting_writer, schema)
             .map_err(PipelineError::Format)?;
         FormatWriterHandle::try_new(
             TruncationReporting::new(
-                CountedFormatWriter::new(inner, counter),
+                CountedFormatWriter::new(inner, counter).with_progress(progress),
                 truncation_ledger.clone(),
                 output.name.clone(),
             ),
@@ -720,6 +701,7 @@ nodes:
                 vec![Value::String("20".into()), Value::String("body".into())],
             ))
             .unwrap();
+        writer.flush_bytes().unwrap();
         assert_eq!(bytes.contents(), b"{1:HEADER}{4:\r\n:20:body\r\n");
         assert_eq!(counter.bytes_written(), bytes.contents().len() as u64);
         writer.flush().unwrap();
@@ -1051,7 +1033,9 @@ nodes:
         .unwrap();
         let row = |text: &str| Record::new(schema.clone(), vec![Value::String(text.into())]);
         writer.write_record(&row("caf\u{e9}")).unwrap();
+        writer.flush_bytes().unwrap();
         let before = output.contents();
+        assert_eq!(before, b"caf\xe9\ncaf\xe9\n");
         assert!(writer.write_record(&row("late\u{20ac}")).is_err());
         assert_eq!(output.contents(), before);
         writer.write_record(&row("next")).unwrap();

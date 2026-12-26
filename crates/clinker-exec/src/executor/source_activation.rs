@@ -13,14 +13,13 @@ use clinker_plan::plan::execution::{
 use super::capabilities::{ActiveActivationGroup, AdmittedRunCapabilities, RunCapabilityError};
 use super::context::SourceRuntimePolicy;
 use super::ingest::{IngestTaskOutcome, ingest_source_body};
-use super::source_stream::{SourceConsumer, SourceIngestChannel, SourceStreamEvent};
+use super::source_stream::{SourceConsumer, SourceIngestChannel, SourceReceiver};
 use crate::pipeline::memory::ledger::Requester;
 use crate::pipeline::memory::{ConsumerHandle, ConsumerId, MemoryArbitrator};
 use crate::telemetry::{
     MetricKey, SpanFact, SpanName, SpanStatus, TelemetryProducer, unix_nanos_now,
 };
 
-type SourceReceiver = crossbeam_channel::Receiver<SourceStreamEvent>;
 type SourceConsumerRegistration = (ConsumerId, Arc<ConsumerHandle>);
 const SOURCE_LIFECYCLE_SCOPE: &str = "source";
 
@@ -148,7 +147,9 @@ impl SourceActivationController {
                     surface: clinker_plan::runtime_error::MemorySurface::RowsRead,
                 },
             )?;
-            let (stream, receiver) = SourceIngestChannel::new(
+            let (stream, receiver) = SourceIngestChannel::for_source(
+                &body.source,
+                &input,
                 SourceIngestChannel::DEFAULT_CAPACITY,
                 Arc::clone(&handle),
                 member.source_node,

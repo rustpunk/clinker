@@ -37,6 +37,114 @@ impl SourceAttemptEvent {
     }
 }
 
+/// One record of a [`SourceStreamEvent::Run`], with its charge while queued.
+#[derive(Debug)]
+pub(crate) struct QueuedRecord {
+    record: Record,
+    row_id: SourceRowId,
+    queued: QueuedCharge,
+}
+
+/// The walk's side of a Source channel. It yields the Source's events one at a
+/// time and holds the rest of the run it is reading.
+pub(crate) struct SourceReceiver {
+    rx: crossbeam_channel::Receiver<SourceStreamEvent>,
+    run: std::cell::RefCell<std::vec::IntoIter<QueuedRecord>>,
+}
+
+impl SourceReceiver {
+    fn new(rx: crossbeam_channel::Receiver<SourceStreamEvent>) -> Self {
+        Self {
+            rx,
+            run: std::cell::RefCell::new(Vec::new().into_iter()),
+        }
+    }
+
+    /// The next event already received, without touching the channel.
+    pub(crate) fn next_received(&self) -> Option<SourceStreamEvent> {
+        self.run
+            .borrow_mut()
+            .next()
+            .map(|next| SourceStreamEvent::Attempt {
+                event: SourceAttemptEvent::Record(next.record, next.row_id),
+                population: None,
+                queued: next.queued,
+            })
+    }
+
+    /// Unpack one message taken off [`Self::channel`].
+    pub(crate) fn unpack(&self, message: SourceStreamEvent) -> Option<SourceStreamEvent> {
+        match message {
+            SourceStreamEvent::Run(run) => {
+                *self.run.borrow_mut() = run.into_iter();
+                self.next_received()
+            }
+            event => Some(event),
+        }
+    }
+
+    /// The channel itself, for a step that waits on several Sources at once.
+    /// It must take [`Self::next_received`] first and [`Self::unpack`] what
+    /// it receives.
+    pub(crate) fn channel(&self) -> &crossbeam_channel::Receiver<SourceStreamEvent> {
+        &self.rx
+    }
+
+    pub(crate) fn recv(&self) -> Result<SourceStreamEvent, crossbeam_channel::RecvError> {
+        if let Some(event) = self.next_received() {
+            return Ok(event);
+        }
+        loop {
+            if let Some(event) = self.unpack(self.rx.recv()?) {
+                return Ok(event);
+            }
+        }
+    }
+
+    pub(crate) fn recv_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<SourceStreamEvent, crossbeam_channel::RecvTimeoutError> {
+        if let Some(event) = self.next_received() {
+            return Ok(event);
+        }
+        loop {
+            if let Some(event) = self.unpack(self.rx.recv_timeout(timeout)?) {
+                return Ok(event);
+            }
+        }
+    }
+
+    /// Whether the next [`Self::recv`] would wait.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.run.borrow().len() == 0 && self.rx.is_empty()
+    }
+}
+
+#[cfg(test)]
+impl SourceReceiver {
+    /// A second receiver competing for the same channel's messages.
+    pub(crate) fn share(&self) -> Self {
+        Self::new(self.rx.clone())
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.run.borrow().len() + self.rx.len()
+    }
+
+    pub(crate) fn try_recv(&self) -> Result<SourceStreamEvent, crossbeam_channel::TryRecvError> {
+        if let Some(event) = self.next_received() {
+            return Ok(event);
+        }
+        let message = self.rx.try_recv()?;
+        Ok(self.unpack(message).expect("a run is never empty"))
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = SourceStreamEvent> {
+        std::iter::from_fn(|| self.recv().ok())
+    }
+}
+
 /// Stable identity of one physical-file population decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct AttemptPopulationId {
@@ -77,6 +185,10 @@ pub(crate) enum SourceStreamEvent {
         /// The attempt's charge on its Source's handle while it is queued.
         queued: QueuedCharge,
     },
+    /// Direct record attempts in order, handed over together because every
+    /// message costs a wakeup. [`SourceReceiver`] unpacks it, so no step sees
+    /// one.
+    Run(Vec<QueuedRecord>),
     Punctuation(Punctuation),
     /// The reader read its whole input. Every event before this one is the
     /// Source's complete output. A read limit applied at the reader, such as
@@ -336,6 +448,21 @@ pub(crate) struct SourceIngestChannel {
     /// because a closure can surface on any push, a document boundary's
     /// included, while only the driver can report the read as stopped short.
     receiver_dropped: bool,
+    /// Records sent together as the next [`SourceStreamEvent::Run`].
+    run: Vec<QueuedRecord>,
+    /// Records per run. One sends each record by itself.
+    run_records: usize,
+    /// When the reader was last free to read its next record. `None` before
+    /// the first one.
+    reading_since: Option<std::time::Instant>,
+}
+
+impl Drop for SourceIngestChannel {
+    /// Every record the reader produced is delivered before the terminal
+    /// event, also when the reader stopped on an error.
+    fn drop(&mut self) {
+        let _ = self.send_run();
+    }
 }
 
 impl SourceIngestChannel {
@@ -363,6 +490,14 @@ impl SourceIngestChannel {
     /// `send` blocks once this many events are buffered, so the value
     /// paces back-pressure.
     pub(crate) const DEFAULT_CAPACITY: usize = 1024;
+
+    /// Records handed to the walk together by [`Self::for_source`].
+    const RUN_RECORDS: usize = 64;
+
+    /// A record its reader took this long to produce is sent at once, with the
+    /// records waiting before it: gathering a slow file's records would only
+    /// delay them.
+    const SLOW_READ: std::time::Duration = std::time::Duration::from_millis(1);
 
     /// The sender that ends this stream, named for `source`. Take it before
     /// the channel moves to the reader; see [`SourceStreamEnd`].
@@ -415,7 +550,7 @@ impl SourceIngestChannel {
         consumer_handle: Arc<crate::pipeline::memory::ConsumerHandle>,
         source: PlanNodeId,
         allocation_resources: clinker_record::owned_storage::AllocationResources,
-    ) -> (Self, crossbeam_channel::Receiver<SourceStreamEvent>) {
+    ) -> (Self, SourceReceiver) {
         let (tx, rx) = crossbeam_channel::bounded(capacity);
         (
             Self {
@@ -426,9 +561,50 @@ impl SourceIngestChannel {
                 allocation_resources,
                 order_barrier: None,
                 receiver_dropped: false,
+                run: Vec::new(),
+                run_records: 1,
+                reading_since: None,
             },
-            rx,
+            SourceReceiver::new(rx),
         )
+    }
+
+    /// Create the channel for `config`. Records are handed over in runs of
+    /// [`Self::RUN_RECORDS`], at most `capacity` records queued, counting the
+    /// run being gathered and the one being read. A partly
+    /// filled run waits for the reader's next record, so runs are used only
+    /// for files, whose next record does not wait on anyone; a file that reads
+    /// slowly has each record sent as it arrives. A row yielder may
+    /// pause for as long as it likes, and a Source whose idle time is observed
+    /// must show each record when it arrives; both send single records.
+    pub(crate) fn for_source(
+        config: &clinker_plan::config::SourceConfig,
+        input: &crate::source::SourceInput,
+        capacity: usize,
+        consumer_handle: Arc<crate::pipeline::memory::ConsumerHandle>,
+        source: PlanNodeId,
+        allocation_resources: clinker_record::owned_storage::AllocationResources,
+    ) -> (Self, SourceReceiver) {
+        let observes_idle = config
+            .watermark
+            .as_ref()
+            .is_some_and(|watermark| watermark.idle_timeout.is_some());
+        let run_records = match input {
+            crate::source::SourceInput::Files(_) if !observes_idle => Self::RUN_RECORDS,
+            _ => 1,
+        };
+        let (mut channel, rx) = Self::new(
+            if run_records > 1 {
+                (capacity / run_records).saturating_sub(2).max(1)
+            } else {
+                capacity
+            },
+            consumer_handle,
+            source,
+            allocation_resources,
+        );
+        channel.run_records = run_records;
+        (channel, rx)
     }
 
     /// Create the same bounded channel with a per-physical-file order barrier
@@ -444,7 +620,7 @@ impl SourceIngestChannel {
         spill_dir: std::path::PathBuf,
         spill_compress: bool,
         allocation_resources: clinker_record::owned_storage::AllocationResources,
-    ) -> (Self, crossbeam_channel::Receiver<SourceStreamEvent>) {
+    ) -> (Self, SourceReceiver) {
         let (tx, rx) = crossbeam_channel::bounded(capacity);
         let order_barrier = crate::source::order_barrier::SourceFileOrderBarrier::new(
             config,
@@ -464,8 +640,11 @@ impl SourceIngestChannel {
                 allocation_resources,
                 order_barrier: Some(order_barrier),
                 receiver_dropped: false,
+                run: Vec::new(),
+                run_records: 1,
+                reading_since: None,
             },
-            rx,
+            SourceReceiver::new(rx),
         )
     }
 
@@ -483,6 +662,12 @@ impl SourceIngestChannel {
         // notifies. Routed through the shared `ConsumerHandle` so
         // pause/resume from the arbitrator side and the producer-
         // side wait participate in the same primitive.
+        if self.consumer_handle.is_paused() {
+            // A paused Source keeps nothing back: the walk may need these
+            // records to free the memory it was paused for.
+            let sent = self.send_run();
+            self.note_closed(sent)?;
+        }
         self.consumer_handle.wait_while_paused();
         let row_id = self
             .next_row_id
@@ -506,6 +691,31 @@ impl SourceIngestChannel {
         } else {
             let queued =
                 QueuedCharge::take(&self.consumer_handle, &event, &self.allocation_resources);
+            let event = match event {
+                SourceAttemptEvent::Record(record, row_id) if self.run_records > 1 => {
+                    let now = std::time::Instant::now();
+                    let slow = self
+                        .reading_since
+                        .is_none_or(|since| now.duration_since(since) >= Self::SLOW_READ);
+                    self.reading_since = Some(now);
+                    if self.run.capacity() == 0 {
+                        self.run.reserve_exact(self.run_records);
+                    }
+                    self.run.push(QueuedRecord {
+                        record,
+                        row_id,
+                        queued,
+                    });
+                    if slow || self.run.len() == self.run_records {
+                        self.send_run()?;
+                        // Waiting on a full channel is not reading.
+                        self.reading_since = Some(std::time::Instant::now());
+                    }
+                    return Ok(());
+                }
+                event => event,
+            };
+            self.send_run()?;
             self.tx
                 .send(SourceStreamEvent::Attempt {
                     event,
@@ -516,6 +726,16 @@ impl SourceIngestChannel {
         }
         self.update_usage();
         Ok(())
+    }
+
+    /// Send the records gathered so far, keeping them ahead of what follows.
+    fn send_run(&mut self) -> Result<(), SourceStreamError> {
+        if self.run.is_empty() {
+            return Ok(());
+        }
+        self.tx
+            .send(SourceStreamEvent::Run(std::mem::take(&mut self.run)))
+            .map_err(|_| SourceStreamError::Closed)
     }
 
     /// Reserve the next source-scoped identity for a rejected input attempt.
@@ -557,9 +777,11 @@ impl SourceIngestChannel {
         let sent = if let Some(barrier) = self.order_barrier.as_mut() {
             barrier.observe_punctuation(punct).map(|_| ())
         } else {
-            self.tx
-                .send(SourceStreamEvent::Punctuation(punct))
-                .map_err(|_| SourceStreamError::Closed)
+            self.send_run().and_then(|()| {
+                self.tx
+                    .send(SourceStreamEvent::Punctuation(punct))
+                    .map_err(|_| SourceStreamError::Closed)
+            })
         };
         self.note_closed(sent)
     }

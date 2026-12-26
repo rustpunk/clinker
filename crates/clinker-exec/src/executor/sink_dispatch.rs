@@ -28,6 +28,7 @@ use crate::executor::schema_check::check_input_schema;
 use crate::executor::structured_output_guard::{
     StructuredOutputDocumentGuard, structured_output_format,
 };
+use crate::executor::undelivered_rows::UndeliveredRows;
 use crate::executor::{OutputDeliveryId, build_format_writer, stage_metrics};
 use crate::projection::project_output_from_record;
 use clinker_plan::config::ErrorStrategy;
@@ -646,13 +647,19 @@ fn dispatch_sink_work(
             .correlation_buffers
             .as_mut()
             .expect("correlation_buffers is Some — we just checked above");
+        let mut projection = crate::projection::ProjectionCache::default();
         for (record, rn, group_key) in buffered.iter() {
             // Do not feed the run-wide mapping probe yet: a dirty correlation
             // group is rejected wholesale, so its fields did not populate the
             // delivered file. Clean groups contribute their evidence at the
             // commit boundary without rebuilding this projection.
-            let projected =
-                crate::projection::project_output_from_record(record, out_cfg, cxl_emit_names_opt);
+            let projected = crate::projection::project_output_probed(
+                record,
+                out_cfg,
+                cxl_emit_names_opt,
+                None,
+                &mut projection,
+            );
             let entry = buffers.entry(group_key.clone()).or_default();
             entry.admit_entry(max_buf);
             entry.records.push(CorrelationRecordSlot {
@@ -759,6 +766,7 @@ fn dispatch_sink_work(
                 .mapping
                 .as_ref()
                 .map(|_| mapping_probe(&mut ctx.mapping_probes, name, out_cfg)),
+            projection: crate::projection::ProjectionCache::default(),
         };
         if let Some(per_file) = fan_out_writers {
             emit_fan_out(
@@ -999,6 +1007,7 @@ fn dispatch_sink_envelope(
     // `out_cfg` across the loop's `&mut ctx` phases, so it cannot stay a
     // borrow of `ctx.sink_configs`.
     let out_cfg = resolve_out_cfg(ctx, name).clone();
+    let mut projection = crate::projection::ProjectionCache::default();
     let cxl_emit_names_opt: Option<&[String]> = if cxl_emit_names.is_empty() {
         None
     } else {
@@ -1012,6 +1021,7 @@ fn dispatch_sink_envelope(
 
     let mut events = drain_sink_input_event_iter(ctx, current_dag, node_idx, name, false)?;
     let mut driver = EnvelopeWriterDriver::default();
+    let mut undelivered = UndeliveredRows::default();
     let mut structured_guard = StructuredOutputDocumentGuard::new(&out_cfg.format);
     let mut pending = None;
     let processing_result = (|| {
@@ -1085,9 +1095,16 @@ fn dispatch_sink_envelope(
                                 &out_cfg,
                                 cxl_emit_names_opt,
                                 Some(probe),
+                                &mut projection,
                             )
                         }
-                        None => project_output_from_record(&record, &out_cfg, cxl_emit_names_opt),
+                        None => crate::projection::project_output_probed(
+                            &record,
+                            &out_cfg,
+                            cxl_emit_names_opt,
+                            None,
+                            &mut projection,
+                        ),
                     }
                 };
                 {
@@ -1108,11 +1125,9 @@ fn dispatch_sink_envelope(
                 if !driver.errors.is_empty() {
                     return Ok(());
                 }
-                ctx.counters.records_written += 1;
-                ctx.records_emitted += 1;
-                if ctx.ok_source_rows.insert(row_num) {
-                    ctx.counters.ok_count += 1;
-                }
+                undelivered.accept(row_num, driver.writer.as_ref(), |row| {
+                    count_written_row(ctx, row);
+                });
             }
         }
         Ok(())
@@ -1121,6 +1136,7 @@ fn dispatch_sink_envelope(
         let _guard = ctx.write_timer.guard();
         driver.finish();
     }
+    undelivered.settle(driver.writer.as_ref(), |row| count_written_row(ctx, row));
 
     if any_record {
         ctx.collector.record(scan_timer.finish(1, 1));
@@ -1129,6 +1145,18 @@ fn dispatch_sink_envelope(
     }
     ctx.output_errors.append(&mut driver.errors);
     processing_result
+}
+
+/// Count one row an envelope Output delivered.
+fn count_written_row(
+    ctx: &mut ExecutorContext<'_>,
+    row: crate::executor::stream_event::SourceRowId,
+) {
+    ctx.counters.records_written += 1;
+    ctx.records_emitted += 1;
+    if ctx.ok_source_rows.insert(row) {
+        ctx.counters.ok_count += 1;
+    }
 }
 
 fn next_envelope_record(
@@ -1422,6 +1450,7 @@ struct FanOutContext<'a, 'l> {
     /// This Sink's `mapping:` resolution evidence, carried in so the per-record
     /// projections below feed the same probe the rest of the run's arms do.
     mapping_probe: Option<&'a mut crate::projection::MappingProbe>,
+    projection: crate::projection::ProjectionCache,
     /// The run's error strategy, so a `join_values` `on_conflict: error`
     /// collision dead-letters under `Continue` but still aborts under
     /// `FailFast` — the same disposition every other per-record failure gets.
@@ -1436,7 +1465,7 @@ struct FanOutContext<'a, 'l> {
     /// walk's error once the helper's borrows end.
     dlq_fatal: Option<PipelineError>,
     /// The source `row_num` of every record actually written, in write order —
-    /// one entry per successful `write_record`, so a `combine match: all`
+    /// one entry per delivered `write_record`, so a `combine match: all`
     /// fan-out that emits several output records for one driver row contributes
     /// several entries. The caller counts `records_written`/`records_emitted`
     /// from its length and inserts each into `ok_source_rows`, matching the
@@ -1471,6 +1500,7 @@ fn emit_single_writer(
         Ok(mut csv_writer) => {
             fan_ctx.collector.record(scan_timer.finish(1, 1));
             let mut write_failed = false;
+            let mut undelivered = UndeliveredRows::default();
             for (record, rn) in unbuffered {
                 let projected = {
                     let _guard = fan_ctx.projection_timer.guard();
@@ -1480,11 +1510,14 @@ fn emit_single_writer(
                             fan_ctx.out_cfg,
                             fan_ctx.cxl_emit_names_opt,
                             probe,
+                            &mut fan_ctx.projection,
                         ),
-                        None => crate::projection::project_output_from_record(
+                        None => crate::projection::project_output_probed(
                             record,
                             fan_ctx.out_cfg,
                             fan_ctx.cxl_emit_names_opt,
+                            None,
+                            &mut fan_ctx.projection,
                         ),
                     }
                 };
@@ -1520,7 +1553,9 @@ fn emit_single_writer(
                 if let Some(probe) = fan_ctx.mapping_probe.as_deref_mut() {
                     probe.commit_staged_record();
                 }
-                fan_ctx.written_rows.push(*rn);
+                undelivered.accept(*rn, Some(&csv_writer), |row| {
+                    fan_ctx.written_rows.push(row);
+                });
             }
             if !write_failed {
                 let flush_result = {
@@ -1531,6 +1566,7 @@ fn emit_single_writer(
                     push_write_error(fan_ctx.output_errors, e);
                 }
             }
+            undelivered.settle(Some(&csv_writer), |row| fan_ctx.written_rows.push(row));
         }
         Err(e) => fan_ctx.output_errors.push(e),
     }
@@ -1562,7 +1598,7 @@ fn emit_fan_out(
     // W367 record numbers differ between runs of the same input.
     let mut format_writers: std::collections::BTreeMap<
         Arc<str>,
-        Option<clinker_format::FormatWriterHandle>,
+        Option<(clinker_format::FormatWriterHandle, UndeliveredRows)>,
     > = std::collections::BTreeMap::new();
     for (file_arc, raw) in per_file {
         let mut resolved_config = fan_ctx.out_cfg.clone();
@@ -1589,7 +1625,7 @@ fn emit_fan_out(
             &fan_ctx.truncation_ledger,
         ) {
             Ok(fw) => {
-                format_writers.insert(file_arc, Some(fw));
+                format_writers.insert(file_arc, Some((fw, UndeliveredRows::default())));
             }
             Err(e) => {
                 format_writers.insert(file_arc, None);
@@ -1628,7 +1664,7 @@ fn emit_fan_out(
             });
             continue;
         };
-        let Some(fw) = slot.as_mut() else {
+        let Some((fw, undelivered)) = slot.as_mut() else {
             continue;
         };
         let projected = {
@@ -1639,11 +1675,14 @@ fn emit_fan_out(
                     fan_ctx.out_cfg,
                     fan_ctx.cxl_emit_names_opt,
                     probe,
+                    &mut fan_ctx.projection,
                 ),
-                None => crate::projection::project_output_from_record(
+                None => crate::projection::project_output_probed(
                     record,
                     fan_ctx.out_cfg,
                     fan_ctx.cxl_emit_names_opt,
+                    None,
+                    &mut fan_ctx.projection,
                 ),
             }
         };
@@ -1668,18 +1707,19 @@ fn emit_fan_out(
                 continue;
             }
             push_write_error(fan_ctx.output_errors, e);
+            undelivered.settle(Some(fw), |row| fan_ctx.written_rows.push(row));
             *slot = None;
             continue;
         }
         if let Some(probe) = fan_ctx.mapping_probe.as_deref_mut() {
             probe.commit_staged_record();
         }
-        fan_ctx.written_rows.push(*rn);
+        undelivered.accept(*rn, Some(fw), |row| fan_ctx.written_rows.push(row));
     }
 
     // Independent siblings still flush; terminal writers must not manufacture
     // a second error by attempting to continue a poisoned delivery.
-    for mut fw in format_writers.into_values().flatten() {
+    for (mut fw, mut undelivered) in format_writers.into_values().flatten() {
         let flush_result = {
             let _guard = fan_ctx.write_timer.guard();
             fw.flush()
@@ -1687,6 +1727,7 @@ fn emit_fan_out(
         if let Err(e) = flush_result {
             push_write_error(fan_ctx.output_errors, e);
         }
+        undelivered.settle(Some(&fw), |row| fan_ctx.written_rows.push(row));
     }
 }
 

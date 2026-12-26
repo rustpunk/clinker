@@ -140,7 +140,15 @@ impl<W: FormatWriter> Drop for TruncationReporting<W> {
 
 impl<W: FormatWriter> FormatWriter for TruncationReporting<W> {
     fn write_record(&mut self, record: &Record) -> Result<(), FormatError> {
-        self.inner.write_record(record)?;
+        if let Err(error) = self.inner.write_record(record) {
+            // Accepted bytes may still be gathered for delivery. When this
+            // record is the one at fault, a delivery that fails on an earlier
+            // record comes first and is the failure to report.
+            if !matches!(error, FormatError::Io(_) | FormatError::Resource(_)) {
+                self.inner.flush_bytes()?;
+            }
+            return Err(error);
+        }
         self.records = self.records.saturating_add(1);
         Ok(())
     }
@@ -158,6 +166,9 @@ impl<W: FormatWriter> FormatWriter for TruncationReporting<W> {
     }
     fn bytes_written(&self) -> Option<u64> {
         self.inner.bytes_written()
+    }
+    fn undelivered_records(&self) -> u64 {
+        self.inner.undelivered_records()
     }
     fn truncation_summary(&self) -> Option<TruncationSummary> {
         self.inner.truncation_summary()

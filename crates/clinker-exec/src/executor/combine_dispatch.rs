@@ -102,12 +102,16 @@ mod output_ownership_tests {
         );
         let delivered: Vec<i64> = rx
             .iter()
-            .map(|message| match message {
-                HopMessage::Event(StreamEvent::Record(record, _)) => match record.values()[0] {
+            .flat_map(|message| match message {
+                HopMessage::Events(events) => events,
+                other => panic!("unexpected message {other:?}"),
+            })
+            .map(|event| match event {
+                StreamEvent::Record(record, _) => match record.values()[0] {
                     Value::Integer(v) => v,
                     ref other => panic!("unexpected value {other:?}"),
                 },
-                other => panic!("unexpected message {other:?}"),
+                other => panic!("unexpected event {other:?}"),
             })
             .collect();
         assert_eq!(
@@ -1454,16 +1458,14 @@ struct StreamingProbeOutput {
 /// order, so the replay reproduces the materialized path's cursor / DLQ
 /// sequencing exactly.
 struct StreamingProbeEffects {
-    /// `(source_name, row_num)` for each driver record the probe consumed —
+    /// The furthest driver row the probe consumed per Source —
     /// replayed via [`advance_cursor`], the streaming analogue of the
-    /// materialized arm's operator-entry driver cursor advance.
-    cursor_advances: Vec<(Arc<str>, crate::executor::stream_event::SourceRowId)>,
-    /// Distinct driver source names the probe consumed, in first-seen
-    /// order. After the join — once the producer has fully advanced its
-    /// sources but before the deferred combine advances replay — the
-    /// dispatch thread reads each source's live cursor as its pre-fold
-    /// floor, matching the materialized path's fold-start snapshot timing.
-    driver_sources: Vec<Arc<str>>,
+    /// materialized arm's operator-entry driver cursor advance. It also names
+    /// each driver Source. After the join — once the producer has fully
+    /// advanced its sources but before these advances replay — the dispatch
+    /// thread reads each source's live cursor as its pre-fold floor, matching
+    /// the materialized path's fold-start snapshot timing.
+    cursor_advances: crate::executor::dispatch::CursorAdvances,
     /// Recoverable per-row failures, replayed via [`dispatch_combine_output_error`]
     /// after join (cursor rewind + DLQ) — matching the inline arm's per-row
     /// routing in arrival order. `FailFast` surfaces eagerly instead.
@@ -1582,8 +1584,7 @@ fn run_streaming_combine_probe(
     let inline_requester = held.requester();
 
     let mut effects = StreamingProbeEffects {
-        cursor_advances: Vec::new(),
-        driver_sources: Vec::new(),
+        cursor_advances: Default::default(),
         failures: Vec::new(),
         charged_failures: 0,
     };
@@ -1607,14 +1608,14 @@ fn run_streaming_combine_probe(
         let handle = scope.spawn(|| {
             // The thread owns the receiver, so a panic on it drops the
             // receiver and a driver's next `send` fails instead of blocking.
-            let rx = rx;
+            let mut rx = rx;
             let mut completed = false;
             let mut probe = || -> Result<crate::executor::stream_hop::HopVerdict, PipelineError> {
                 let mut probe_keys_buf: Vec<Value> =
                     Vec::with_capacity(kernel.probe_extractor.len());
                 let mut budget_cadence: usize = 0;
                 let verdict = loop {
-                    let event = match crate::executor::stream_hop::next_event(&rx) {
+                    let event = match crate::executor::stream_hop::next_event(&mut rx) {
                         std::ops::ControlFlow::Continue(event) => event,
                         std::ops::ControlFlow::Break(verdict) => break verdict,
                     };
@@ -1654,19 +1655,8 @@ fn run_streaming_combine_probe(
                         &upstream_name,
                     )?;
 
-                    // Track the driver source on first sight (for the post-join
-                    // pre-fold floor capture) and record the cursor advance for
-                    // replay.
-                    if !effects
-                        .driver_sources
-                        .iter()
-                        .any(|s| Arc::ptr_eq(s, &source_name_arc))
-                    {
-                        effects.driver_sources.push(Arc::clone(&source_name_arc));
-                    }
-                    effects
-                        .cursor_advances
-                        .push((Arc::clone(&source_name_arc), rn));
+                    // Record the driver source and its cursor advance for replay.
+                    effects.cursor_advances.note(&source_name_arc, rn);
 
                     // Mid-stream `$source.count` is `None` (the driver's total
                     // is unknown until its Source's stream ends) — the same
@@ -1743,7 +1733,7 @@ fn run_streaming_combine_probe(
                 // on the bounded `send` nor the End can deadlock the join.
                 failure_stop.trip();
                 crate::executor::stream_hop::discard_until_closed(
-                    &rx,
+                    &mut rx,
                     &charge_handle,
                     &allocation_resources,
                 );
@@ -1802,8 +1792,8 @@ fn run_streaming_combine_probe(
     // fold start. `or_insert` leaves any existing build-side entry (a source
     // that also drives) untouched.
     let driver_floors: Vec<(Arc<str>, u64)> = effects
-        .driver_sources
-        .iter()
+        .cursor_advances
+        .sources()
         .map(|src| {
             let floor = ctx.rollback_cursors.get(src).copied().unwrap_or(0);
             (Arc::clone(src), floor)
@@ -1818,9 +1808,7 @@ fn run_streaming_combine_probe(
     // Replay the per-record side effects the probe thread accumulated. The
     // cursor advances keep rollback / watermark state consistent; the DLQ
     // failures route through the same recoverable path the inline loop uses.
-    for (source_name_arc, rn) in std::mem::take(&mut effects.cursor_advances) {
-        advance_cursor(ctx, &source_name_arc, rn);
-    }
+    std::mem::take(&mut effects.cursor_advances).replay(ctx);
     for f in std::mem::take(&mut effects.failures) {
         let held_bytes = f.held_bytes(&allocation_resources);
         dispatch_combine_output_error(
@@ -2761,8 +2749,8 @@ fn stream_block_band_rows(
             pending,
             container,
         } = owned;
-        let result = charge.own_charged_batch(batch, pending).and_then(|batch| charge.route_charged_batch(batch, |event| {
-            sender.send(crate::executor::stream_hop::HopMessage::Event(event)).map_err(|_| PipelineError::Internal {
+        let result = charge.own_charged_batch(batch, pending).and_then(|batch| charge.route_charged_batch(batch, |events| {
+            sender.send(crate::executor::stream_hop::HopMessage::Events(events)).map_err(|_| PipelineError::Internal {
                 op: "executor", node: node_name.to_string(),
                 detail: "streaming Sink writer task dropped its receiver before the output drain finished".into(),
             })
@@ -3216,8 +3204,7 @@ mod probe_failure_charge_tests {
         .clone();
         let consumer = crate::pipeline::memory::ConsumerHandle::new();
         let mut effects = StreamingProbeEffects {
-            cursor_advances: Vec::new(),
-            driver_sources: Vec::new(),
+            cursor_advances: Default::default(),
             failures: Vec::new(),
             charged_failures: 0,
         };

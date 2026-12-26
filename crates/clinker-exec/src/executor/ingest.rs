@@ -1083,6 +1083,8 @@ fn drive_record_source(
 
         let preserve_empty_physical_files = stream.has_order_barrier();
         let mut read_attempts: u64 = 0;
+        let source_name_value = clinker_record::Value::from(source_name_arc.as_ref());
+        let mut file_value: Option<(Arc<str>, clinker_record::Value)> = None;
         // First successfully decoded body record for the current physical
         // file, kept together with the exact identity minted for it. A
         // trailer-level structural failure selects this pair as its DLQ
@@ -1195,7 +1197,8 @@ fn drive_record_source(
                         &file_arc,
                         preserve_empty_physical_files,
                     )?;
-                    let mut values: Vec<clinker_record::Value> = record.values().to_vec();
+                    let mut values = record.into_values();
+                    values.reserve_exact(widened_schema.column_count() - values.len());
                     let event_time_value: clinker_record::Value = if let Some(idx) =
                         watermark_column_idx
                         && let Some(value) = values.get(idx)
@@ -1209,8 +1212,18 @@ fn drive_record_source(
                     } else {
                         clinker_record::Value::Null
                     };
-                    values.push(clinker_record::Value::from(file_arc.as_ref()));
-                    values.push(clinker_record::Value::from(source_name_arc.as_ref()));
+                    // Rows of one file share its name's storage.
+                    if !file_value
+                        .as_ref()
+                        .is_some_and(|(file, _)| Arc::ptr_eq(file, &file_arc))
+                    {
+                        file_value = Some((
+                            Arc::clone(&file_arc),
+                            clinker_record::Value::from(file_arc.as_ref()),
+                        ));
+                    }
+                    values.extend(file_value.as_ref().map(|(_, value)| value.clone()));
+                    values.push(source_name_value.clone());
                     values.push(event_time_value);
                     let mut widened_record =
                         clinker_record::Record::new(widened_schema.clone(), values);
@@ -3555,7 +3568,7 @@ nodes:
         schema: SharedStorage<Schema>,
         read: bool,
         fail: bool,
-        receiver: crossbeam_channel::Receiver<crate::executor::source_stream::SourceStreamEvent>,
+        receiver: crate::executor::source_stream::SourceReceiver,
         seen: Arc<std::sync::Mutex<Option<ChannelAtReaderDrop>>>,
     }
 
@@ -3630,7 +3643,7 @@ nodes:
                     schema: SchemaBuilder::with_capacity(1).with_field("id").build(),
                     read: false,
                     fail,
-                    receiver: receiver.clone(),
+                    receiver: receiver.share(),
                     seen: seen.clone(),
                 };
                 let runtime = SourceRuntimePolicy::new(crate::executor::RunPolicy::new(
@@ -3797,6 +3810,9 @@ nodes:
                 }
                 crate::executor::source_stream::SourceStreamEvent::Population(population) => {
                     panic!("unexpected ordered population in envelope fixture: {population:?}")
+                }
+                crate::executor::source_stream::SourceStreamEvent::Run(run) => {
+                    panic!("the receiver unpacks every run: {run:?}")
                 }
                 crate::executor::source_stream::SourceStreamEvent::Ended
                 | crate::executor::source_stream::SourceStreamEvent::Interrupted

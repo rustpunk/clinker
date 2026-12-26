@@ -38,6 +38,7 @@ mod node_buffer;
 
 pub(crate) use dlq::AccountedRow;
 pub(crate) use dlq::ConsumedSourceEvent;
+pub(crate) use dlq::CursorAdvances;
 pub(crate) use dlq::DlqAccounts;
 pub(crate) use dlq::DlqCaptureMark;
 pub(crate) use dlq::DlqFunnel;
@@ -105,8 +106,7 @@ pub(crate) use node_buffer::validate_completed_node_buffer_scope;
 
 pub(crate) use fused::FusedMergeOutput;
 pub(crate) use fused::MergeStreamHandoff;
-pub(crate) use fused::build_engine_stamped_tail;
-pub(crate) use fused::canonicalize_to_source_schema;
+pub(crate) use fused::SourceCanonicalizer;
 pub(crate) use fused::finalize_node_rooted_windows;
 pub(crate) use fused::merge_fused_interleave;
 pub(crate) use fused::seed_source_vars_for_record;

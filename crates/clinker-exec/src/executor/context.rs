@@ -59,15 +59,25 @@ struct SourceWorkCapacity {
 }
 
 struct SourceWorkState {
-    available: Mutex<usize>,
+    permits: Mutex<SourcePermits>,
     wake: Condvar,
+}
+
+struct SourcePermits {
+    available: usize,
+    /// Threads parked on `wake`. Waking a condvar is a system call even when
+    /// nobody waits, and a permit is released once per record.
+    waiting: usize,
 }
 
 impl SourceWorkCapacity {
     pub(super) fn new(capacity: NonZeroUsize) -> Self {
         Self {
             state: Arc::new(SourceWorkState {
-                available: Mutex::new(capacity.get()),
+                permits: Mutex::new(SourcePermits {
+                    available: capacity.get(),
+                    waiting: 0,
+                }),
                 wake: Condvar::new(),
             }),
         }
@@ -78,9 +88,9 @@ impl SourceWorkCapacity {
         shutdown: Option<&crate::pipeline::shutdown::ShutdownToken>,
         failure_stop: Option<&crate::pipeline::shutdown::FailureStop>,
     ) -> Option<SourceWorkPermit> {
-        let mut available = self
+        let mut permits = self
             .state
-            .available
+            .permits
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
@@ -89,18 +99,20 @@ impl SourceWorkCapacity {
             {
                 return None;
             }
-            if *available > 0 {
-                *available -= 1;
+            if permits.available > 0 {
+                permits.available -= 1;
                 return Some(SourceWorkPermit {
                     state: Arc::clone(&self.state),
                 });
             }
+            permits.waiting += 1;
             let (next, _) = self
                 .state
                 .wake
-                .wait_timeout(available, Duration::from_millis(25))
+                .wait_timeout(permits, Duration::from_millis(25))
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            available = next;
+            permits = next;
+            permits.waiting -= 1;
         }
     }
 }
@@ -111,13 +123,17 @@ pub(super) struct SourceWorkPermit {
 
 impl Drop for SourceWorkPermit {
     fn drop(&mut self) {
-        let mut available = self
+        let mut permits = self
             .state
-            .available
+            .permits
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *available = available.saturating_add(1);
-        self.state.wake.notify_one();
+        permits.available = permits.available.saturating_add(1);
+        let wake = permits.waiting > 0;
+        drop(permits);
+        if wake {
+            self.state.wake.notify_one();
+        }
     }
 }
 

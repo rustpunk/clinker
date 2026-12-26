@@ -1,9 +1,7 @@
 //! Executor-internal transform spec and the per-record transform
 //! evaluation helpers the dispatch arms drive.
 
-use clinker_record::owned_storage::SharedStorage;
-
-use clinker_record::{Record, Schema, Value};
+use clinker_record::{Record, Value};
 
 use crate::pipeline::arena::Arena;
 use crate::pipeline::index::{GroupByKey, value_to_group_key};
@@ -11,7 +9,7 @@ use crate::pipeline::window_context::PartitionWindowContext;
 use clinker_plan::plan::execution::{ExecutionPlanDag, PlanTransformPayload};
 use cxl::eval::{EvalContext, EvalResult, ProgramEvaluator, SkipReason};
 
-use super::{NullStorage, record_with_emitted_fields};
+use super::{EmittedLayout, NullStorage};
 
 /// Single emitted (or skipped) output of a per-record transform
 /// evaluation. The `Result<(), SkipReason>` distinguishes a real emit
@@ -52,33 +50,33 @@ pub(crate) fn evaluate_single_transform(
     transform_name: &str,
     evaluator: &mut ProgramEvaluator,
     ctx: &EvalContext,
-    _output_schema: &SharedStorage<Schema>,
+    layout: &mut EmittedLayout,
 ) -> Result<Vec<TransformOutput>, TransformEvalError> {
     let input = record;
     let result = evaluator
         .eval_record::<NullStorage>(ctx, input, None)
         .map_err(|e| (transform_name.to_string(), e))?;
-    Ok(materialize_eval_result(input, result))
+    Ok(materialize_eval_result(input, result, layout))
 }
 
 /// Convert an [`EvalResult`] into the per-record dispatch shape used
 /// by the executor: one `(Record, Ok)` per emitted body record, or a
 /// single `(Record, Skip)` entry on Filtered/Duplicate. The fan-out
-/// case applies emitted fields and record-var writes on a fresh
-/// `record_with_emitted_fields` projection of `input` once per
-/// `EmitOne`; downstream cursor advancement happens once per emitted
+/// case applies emitted fields and record-var writes to a fresh copy of
+/// `input` once per `EmitOne`; downstream cursor advancement happens once per emitted
 /// record at the call site.
-fn materialize_eval_result(input: &Record, result: EvalResult) -> Vec<TransformOutput> {
+fn materialize_eval_result(
+    input: &Record,
+    result: EvalResult,
+    layout: &mut EmittedLayout,
+) -> Vec<TransformOutput> {
     match result {
         EvalResult::Emit {
             fields: emitted,
             record_vars,
             ..
         } => {
-            let mut out = record_with_emitted_fields(input, &emitted);
-            for (name, value) in &emitted {
-                out.set(name, value.clone());
-            }
+            let mut out = layout.apply(input, emitted);
             for (key, value) in *record_vars {
                 let _ = out.set_record_var(&key, value);
             }
@@ -91,10 +89,7 @@ fn materialize_eval_result(input: &Record, result: EvalResult) -> Vec<TransformO
                     fields: emitted,
                     record_vars,
                 } = rec;
-                let mut out = record_with_emitted_fields(input, &emitted);
-                for (name, value) in &emitted {
-                    out.set(name, value.clone());
-                }
+                let mut out = layout.apply(input, emitted);
                 for (key, value) in *record_vars {
                     let _ = out.set_record_var(&key, value);
                 }
@@ -158,6 +153,7 @@ pub(crate) fn evaluate_single_transform_windowed(
     evaluator: &mut ProgramEvaluator,
     ctx: &EvalContext,
     window: &WindowedEvalCtx<'_>,
+    layout: &mut EmittedLayout,
 ) -> Result<Vec<TransformOutput>, TransformEvalError> {
     let &WindowedEvalCtx {
         plan,
@@ -198,5 +194,5 @@ pub(crate) fn evaluate_single_transform_windowed(
             .map_err(|e| (transform_name.to_string(), e))?
     };
 
-    Ok(materialize_eval_result(record, result))
+    Ok(materialize_eval_result(record, result, layout))
 }

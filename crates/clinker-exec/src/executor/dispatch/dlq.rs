@@ -12,6 +12,7 @@ use clinker_record::GroupByKey;
 use clinker_record::PipelineCounters;
 use clinker_record::Record;
 use clinker_record::Value;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -45,17 +46,33 @@ pub(crate) fn source_file_path_of(record: &Record) -> Option<&str> {
     None
 }
 
-/// Read the per-record source-file `Arc<str>` from the record's
-/// [`FieldMetadata::SourceFile`] engine-stamped column, materializing
-/// a fresh `Arc<str>` per call. Falls back to a clone of
-/// [`MERGED_SOURCE_FILE`] when the stamp is absent. The Arc
-/// construction is O(N) on the path length per call; per-record
-/// dispatch sites accept this as a localized cost in exchange for
-/// post-merge correctness — records flowing past a Merge still resolve
-/// to their actual origin file rather than a primary-only fallback.
+thread_local! {
+    /// The last source-file and Source-node names this thread shared out.
+    static LAST_SOURCE_FILE: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
+    static LAST_SOURCE_NAME: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
+}
+
+/// `text` as an `Arc<str>`, reusing the one in `last` when it holds the same
+/// text. Consecutive records nearly always share their source stamps, and
+/// several stages read them for every record.
+fn share_stamp(
+    last: &'static std::thread::LocalKey<RefCell<Option<Arc<str>>>>,
+    text: &str,
+) -> Arc<str> {
+    last.with_borrow_mut(|last| match last {
+        Some(held) if **held == *text => Arc::clone(held),
+        _ => Arc::clone(last.insert(Arc::from(text))),
+    })
+}
+
+/// Read the per-record source-file name from the record's
+/// [`FieldMetadata::SourceFile`] engine-stamped column. Falls back to
+/// [`MERGED_SOURCE_FILE`] when the stamp is absent. Reading the record's own
+/// stamp keeps records flowing past a Merge resolving to their actual origin
+/// file.
 pub(crate) fn source_file_arc_of(record: &Record) -> Arc<str> {
     match source_file_path_of(record) {
-        Some(s) => Arc::from(s),
+        Some(s) => share_stamp(&LAST_SOURCE_FILE, s),
         None => Arc::clone(&MERGED_SOURCE_FILE),
     }
 }
@@ -75,16 +92,12 @@ pub(crate) fn source_name_of(record: &Record) -> Option<&str> {
     None
 }
 
-/// Read the per-record Source-node `Arc<str>` from the record's
-/// [`FieldMetadata::SourceName`] engine-stamped column, materializing
-/// a fresh `Arc<str>` per call. Falls back to a clone of
-/// [`MERGED_SOURCE_NAME`] when the stamp is absent. Same trade-off as
-/// [`source_file_arc_of`]: localized O(N) per-record Arc construction
-/// in exchange for post-merge correctness — peer Sources with shared
-/// column shape still resolve to their originating Source by name.
+/// Read the per-record Source-node name from the record's
+/// [`FieldMetadata::SourceName`] engine-stamped column. Falls back to
+/// [`MERGED_SOURCE_NAME`] when the stamp is absent.
 pub(crate) fn source_name_arc_of(record: &Record) -> Arc<str> {
     match source_name_of(record) {
-        Some(s) => Arc::from(s),
+        Some(s) => share_stamp(&LAST_SOURCE_NAME, s),
         None => Arc::clone(&MERGED_SOURCE_NAME),
     }
 }
@@ -689,6 +702,11 @@ pub(crate) fn consume_source_event(
     };
     match event {
         crate::executor::source_stream::SourceStreamEvent::Ended => Ok(ConsumedSourceEvent::Ended),
+        crate::executor::source_stream::SourceStreamEvent::Run(_) => Err(PipelineError::Internal {
+            op: "source-read",
+            node: expected_source.to_string(),
+            detail: "a run of records reached the walk before it was unpacked".to_string(),
+        }),
         crate::executor::source_stream::SourceStreamEvent::Interrupted => {
             ctx.interrupted = true;
             Err(PipelineError::Interrupted)
@@ -893,6 +911,43 @@ pub(crate) fn advance_cursor(
         .or_insert(0);
     if row_num.ordinal() > *slot {
         *slot = row_num.ordinal();
+    }
+}
+
+/// Cursor advances a hop's thread observed and cannot apply itself, because
+/// it has no `ExecutorContext`. A cursor only moves forward, so one furthest row
+/// per Source says the same as every row would, and this stays as small as
+/// the number of Sources whatever the input size.
+#[derive(Default)]
+pub(crate) struct CursorAdvances(Vec<(Arc<str>, crate::executor::stream_event::SourceRowId)>);
+
+impl CursorAdvances {
+    pub(crate) fn note(
+        &mut self,
+        source_name: &Arc<str>,
+        row_num: crate::executor::stream_event::SourceRowId,
+    ) {
+        match self
+            .0
+            .iter_mut()
+            .find(|(name, _)| Arc::ptr_eq(name, source_name) || name == source_name)
+        {
+            Some((_, furthest)) if furthest.ordinal() < row_num.ordinal() => *furthest = row_num,
+            Some(_) => {}
+            None => self.0.push((Arc::clone(source_name), row_num)),
+        }
+    }
+
+    /// The Sources seen so far, in first-seen order.
+    pub(crate) fn sources(&self) -> impl Iterator<Item = &Arc<str>> {
+        self.0.iter().map(|(source_name, _)| source_name)
+    }
+
+    /// Apply the advances on the walk, once the hop's thread has joined.
+    pub(crate) fn replay(self, ctx: &mut ExecutorContext<'_>) {
+        for (source_name, row_num) in self.0 {
+            advance_cursor(ctx, &source_name, row_num);
+        }
     }
 }
 
@@ -1172,4 +1227,28 @@ pub(crate) fn sink_collision_dlq_entry(
         triggering_value: Some(value),
         failed_at: DlqFailureStamp::now(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::executor::stream_event::SourceRowId;
+    use clinker_plan::plan::PlanNodeId;
+
+    #[test]
+    fn cursor_advances_hold_one_furthest_row_per_source() {
+        let mut advances = CursorAdvances::default();
+        // Each record carries its own copy of its Source's name.
+        for (source, ordinal) in [("a", 1), ("b", 7), ("a", 9), ("a", 4), ("b", 8)] {
+            let row = SourceRowId::new(PlanNodeId::new(1), ordinal);
+            advances.note(&Arc::from(source), row);
+        }
+        let held: Vec<_> = advances
+            .0
+            .iter()
+            .map(|(source, row)| (source.to_string(), row.ordinal()))
+            .collect();
+        assert_eq!(held, [("a".to_string(), 9), ("b".to_string(), 8)]);
+        assert_eq!(advances.sources().count(), 2);
+    }
 }

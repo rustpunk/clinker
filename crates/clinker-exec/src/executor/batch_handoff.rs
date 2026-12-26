@@ -36,6 +36,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::executor::stream_event::{Punctuation, SourceRowId, StreamEvent};
+use crate::executor::stream_hop::HOP_CHUNK_EVENTS;
 use crate::pipeline::memory::{ConsumerHandle, MemoryArbitrator};
 use clinker_plan::error::PipelineError;
 use clinker_record::owned_storage::AllocationResources;
@@ -117,15 +118,7 @@ impl EventBatch {
     /// Existing fixed-row heuristic for actual records, excluding only private
     /// value slots already charged to the receiving run's allocation ledger.
     pub(crate) fn unaccounted_estimated_bytes(&self, resources: &AllocationResources) -> u64 {
-        self.events
-            .iter()
-            .map(|event| match event {
-                StreamEvent::Record(record, _) => {
-                    crate::executor::node_buffer::unaccounted_record_byte_cost(record, resources)
-                }
-                StreamEvent::Punctuation(_) => 0,
-            })
-            .sum()
+        unaccounted_event_bytes(&self.events, resources)
     }
 
     /// Append a record event, preserving arrival order.
@@ -145,6 +138,19 @@ impl EventBatch {
     pub(crate) fn push_punctuation(&mut self, punct: Punctuation) {
         self.events.push(StreamEvent::punctuation(punct));
     }
+}
+
+/// Row estimates of `events` that no allocation in `resources` admitted.
+fn unaccounted_event_bytes(events: &[StreamEvent], resources: &AllocationResources) -> u64 {
+    events
+        .iter()
+        .map(|event| match event {
+            StreamEvent::Record(record, _) => {
+                crate::executor::node_buffer::unaccounted_record_byte_cost(record, resources)
+            }
+            StreamEvent::Punctuation(_) => 0,
+        })
+        .sum()
 }
 
 /// Accumulates [`StreamEvent`]s into bounded [`EventBatch`]es and flushes
@@ -350,7 +356,7 @@ impl StreamingChargeHandle {
     pub(crate) fn route_charged_batch(
         &self,
         charged: ChargedBatch,
-        send: impl FnMut(StreamEvent) -> Result<(), PipelineError>,
+        send: impl FnMut(Vec<StreamEvent>) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
         let ChargedBatch {
             batch,
@@ -413,7 +419,7 @@ impl StreamingChargeHandle {
     pub(crate) fn charge_and_route(
         &self,
         batch: EventBatch,
-        send: impl FnMut(StreamEvent) -> Result<(), PipelineError>,
+        send: impl FnMut(Vec<StreamEvent>) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
         if self.failure_stop.is_stopped() {
             return Ok(());
@@ -427,7 +433,7 @@ impl StreamingChargeHandle {
         &self,
         batch: EventBatch,
         reservation: &mut StreamingReservation,
-        mut send: impl FnMut(StreamEvent) -> Result<(), PipelineError>,
+        mut send: impl FnMut(Vec<StreamEvent>) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
         if self.failure_stop.is_stopped() {
             return Ok(());
@@ -452,7 +458,7 @@ impl StreamingChargeHandle {
                             reservation,
                             &mut send,
                         )?;
-                        self.publish(StreamEvent::punctuation(p), reservation, &mut send)?;
+                        self.publish(vec![StreamEvent::punctuation(p)], reservation, &mut send)?;
                     }
                 }
             }
@@ -460,11 +466,10 @@ impl StreamingChargeHandle {
             return Ok(());
         }
 
-        for event in batch.into_events() {
-            if self.failure_stop.is_stopped() {
-                return Ok(());
-            }
-            self.publish(event, reservation, &mut send)?;
+        let mut events = batch.into_events().into_iter();
+        while events.len() != 0 {
+            let run = events.by_ref().take(HOP_CHUNK_EVENTS).collect();
+            self.publish(run, reservation, &mut send)?;
         }
         Ok(())
     }
@@ -477,31 +482,23 @@ impl StreamingChargeHandle {
         }
     }
 
-    /// Publication moves only this row's ownership. A synchronous consumer may
+    /// Publication moves only this run's ownership. A synchronous consumer may
     /// have already discharged it before send returns, so detach is not atomic.
     fn publish(
         &self,
-        event: StreamEvent,
+        events: Vec<StreamEvent>,
         reservation: &mut StreamingReservation,
-        send: &mut impl FnMut(StreamEvent) -> Result<(), PipelineError>,
+        send: &mut impl FnMut(Vec<StreamEvent>) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
         if self.failure_stop.is_stopped() {
             return Ok(());
         }
-        let bytes = match &event {
-            StreamEvent::Record(record, _) => {
-                crate::executor::node_buffer::unaccounted_record_byte_cost(
-                    record,
-                    &self.allocation_resources,
-                )
-            }
-            StreamEvent::Punctuation(_) => 0,
-        };
+        let bytes = unaccounted_event_bytes(&events, &self.allocation_resources);
         let remaining = reservation
             .bytes
             .checked_sub(bytes)
             .ok_or_else(|| self.ownership_error())?;
-        send(event)?;
+        send(events)?;
         reservation.bytes = remaining;
         Ok(())
     }
@@ -519,7 +516,7 @@ impl StreamingChargeHandle {
         &self,
         run: Vec<(clinker_record::Record, SourceRowId)>,
         reservation: &mut StreamingReservation,
-        send: &mut impl FnMut(StreamEvent) -> Result<(), PipelineError>,
+        send: &mut impl FnMut(Vec<StreamEvent>) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
         if self.failure_stop.is_stopped() {
             return Ok(());
@@ -591,7 +588,7 @@ impl StreamingChargeHandle {
                 .checked_add(bytes)
                 .ok_or_else(|| self.ownership_error())?;
             reservation.resize(retained);
-            self.publish(StreamEvent::record(record, rn), reservation, send)?;
+            self.publish(vec![StreamEvent::record(record, rn)], reservation, send)?;
         }
         Ok(())
     }
@@ -691,6 +688,12 @@ mod tests {
     };
 
     use crate::executor::stream_event::PunctuationKind;
+
+    /// The one event of a message; a spilled run is replayed one at a time.
+    fn only(events: Vec<StreamEvent>) -> StreamEvent {
+        let [event] = <[StreamEvent; 1]>::try_from(events).expect("one event per message");
+        event
+    }
 
     fn legacy_test_resources() -> AllocationResources {
         clinker_format::preparation::MemoryOnlyResources::new(
@@ -822,9 +825,12 @@ mod tests {
         let mut remaining = costs.iter().sum::<u64>();
         let mut index = 0;
         rig.charge
-            .charge_and_route(batch, |event| {
-                assert_eq!(rig.charge.handle.bytes(), 317 + remaining);
-                if let StreamEvent::Record(record, id) = event {
+            .charge_and_route(batch, |events| {
+                for event in events {
+                    assert_eq!(rig.charge.handle.bytes(), 317 + remaining);
+                    let StreamEvent::Record(record, id) = event else {
+                        continue;
+                    };
                     let cost = crate::executor::node_buffer::unaccounted_record_byte_cost(
                         &record, resources,
                     );
@@ -872,8 +878,8 @@ mod tests {
             rig.force_spill();
             let mut ids = Vec::new();
             rig.charge
-                .charge_and_route(batch, |event| {
-                    match event {
+                .charge_and_route(batch, |events| {
+                    match only(events) {
                         StreamEvent::Record(record, id) => {
                             assert!(!record.values_are_accounted_by(resources));
                             let cost = crate::executor::node_buffer::unaccounted_record_byte_cost(
@@ -947,7 +953,7 @@ mod tests {
             rig.force_spill();
             let full = crate::executor::node_buffer::record_byte_cost(1);
             let mut queued = Vec::new();
-            let result = rig.charge.charge_and_route(batch, |event| {
+            let result = rig.charge.charge_and_route(batch, |events| {
                 assert_eq!(
                     observer.usage().memory,
                     leaf_bytes,
@@ -960,7 +966,7 @@ mod tests {
                 if queued.len() == fail_at {
                     return Err(PipelineError::Interrupted);
                 }
-                queued.push(event);
+                queued.push(only(events));
                 Ok(())
             });
             assert!(matches!(result, Err(PipelineError::Interrupted)));
@@ -1002,8 +1008,8 @@ mod tests {
             let charge = &rig.charge;
             let barrier = &barrier;
             let producer = threads.spawn(move || {
-                charge.charge_and_route(batch, |event| {
-                    sender.send(event).unwrap();
+                charge.charge_and_route(batch, |events| {
+                    sender.send(only(events)).unwrap();
                     barrier.wait();
                     Ok(())
                 })
@@ -1145,8 +1151,9 @@ mod tests {
         let pair = std::mem::size_of::<(Record, SourceRowId)>() as u64;
         let full = crate::executor::node_buffer::record_byte_cost(1);
         let mut queued = Vec::new();
-        let result = rig.charge.charge_and_route(batch, |event| {
+        let result = rig.charge.charge_and_route(batch, |events| {
             assert!(queued.is_empty());
+            let event = only(events);
             let StreamEvent::Record(record, id) = &event else {
                 panic!("later punctuation cannot escape decode failure")
             };
@@ -1234,9 +1241,10 @@ mod tests {
     #[test]
     fn output_owned_batch_releases_unsent_rows_on_failure() {
         let charge = owned_charge();
-        let mut batch = EventBatch::with_capacity(3);
-        for i in 0..3 {
-            batch.push_record(rec(i), i as u64);
+        let rows = 3 * HOP_CHUNK_EVENTS;
+        let mut batch = EventBatch::with_capacity(rows);
+        for i in 0..rows {
+            batch.push_record(rec(i as i64), i as u64);
         }
         let bytes = batch.estimated_bytes();
         let mut frontier = charge.retain_bytes(700);
@@ -1245,21 +1253,24 @@ mod tests {
         assert_eq!(charge.handle.bytes(), 200 + bytes);
         let batch = charge.own_charged_batch(batch, pending).unwrap();
         let mut sent = 0;
-        let result = charge.route_charged_batch(batch, |event| {
-            if sent == 1 {
+        let result = charge.route_charged_batch(batch, |events| {
+            if sent != 0 {
                 return Err(PipelineError::Interrupted);
             }
-            let StreamEvent::Record(record, _) = event else {
-                unreachable!()
-            };
-            charge
-                .handle
-                .sub_bytes(crate::executor::node_buffer::record_byte_cost(
-                    record.schema().column_count(),
-                ));
-            sent += 1;
+            for event in events {
+                let StreamEvent::Record(record, _) = event else {
+                    unreachable!()
+                };
+                charge
+                    .handle
+                    .sub_bytes(crate::executor::node_buffer::record_byte_cost(
+                        record.schema().column_count(),
+                    ));
+                sent += 1;
+            }
             Ok(())
         });
+        assert_eq!(sent, HOP_CHUNK_EVENTS, "one run went before the failure");
         assert!(matches!(result, Err(PipelineError::Interrupted)));
         assert_eq!(
             charge.handle.bytes(),
@@ -1502,8 +1513,8 @@ mod tests {
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let routed_sink = Arc::clone(&routed);
         charge
-            .charge_and_route(batch, move |event| {
-                routed_sink.lock().unwrap().push(event);
+            .charge_and_route(batch, move |events| {
+                routed_sink.lock().unwrap().extend(events);
                 Ok(())
             })
             .expect("charge_and_route on the spill path");
@@ -1610,8 +1621,8 @@ mod tests {
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let routed_sink = Arc::clone(&routed);
         charge
-            .charge_and_route(batch, move |event| {
-                routed_sink.lock().unwrap().push(event);
+            .charge_and_route(batch, move |events| {
+                routed_sink.lock().unwrap().extend(events);
                 Ok(())
             })
             .expect("charge_and_route on the spill path");
@@ -1699,8 +1710,8 @@ mod tests {
         let routed: Arc<std::sync::Mutex<Vec<StreamEvent>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
         let routed_sink = Arc::clone(&routed);
-        let result = charge.charge_and_route(batch, move |event| {
-            routed_sink.lock().unwrap().push(event);
+        let result = charge.charge_and_route(batch, move |events| {
+            routed_sink.lock().unwrap().extend(events);
             Ok(())
         });
 

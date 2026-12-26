@@ -1,12 +1,12 @@
 use clinker_core_types::QuoteName;
-use clinker_record::owned_storage::{OwnedKey, OwnedValues};
 #[cfg(test)]
-use clinker_record::owned_storage::{OwnedMap, SharedStorage};
+use clinker_record::owned_storage::OwnedMap;
+use clinker_record::owned_storage::{OwnedKey, OwnedValues, SharedStorage};
 use std::collections::HashMap;
 #[cfg(test)]
 use std::sync::Arc;
 
-use clinker_record::{Record, SchemaBuilder, Value, round_decimal_to_scale};
+use clinker_record::{FieldMetadata, Record, Schema, SchemaBuilder, Value, round_decimal_to_scale};
 use cxl::typecheck::Type;
 use indexmap::IndexMap;
 
@@ -86,11 +86,83 @@ pub fn project_output_from_record(
     config: &SinkConfig,
     cxl_emit_names: Option<&[String]>,
 ) -> Record {
-    project_output_probed(input_record, config, cxl_emit_names, None)
+    project_output_probed(
+        input_record,
+        config,
+        cxl_emit_names,
+        None,
+        &mut ProjectionCache::default(),
+    )
+}
+
+/// Where one projected column's value comes from.
+#[derive(Debug, Clone, Copy)]
+enum ColumnSource {
+    /// A declared column this record does not carry; written as `Null`.
+    Absent,
+    /// A position in the input record.
+    Input(usize),
+    /// A position in the input record's `$widened` sidecar map.
+    Sidecar(usize),
+}
+
+/// The projection resolved for one input shape: the output schema and where
+/// each of its columns comes from.
+#[derive(Debug)]
+struct ProjectionLayout {
+    /// The input schema this layout was resolved for. Holding the handle keeps
+    /// its address from being reused while pointer identity is the cache key.
+    input: SharedStorage<Schema>,
+    /// Sidecar keys the layout was resolved for, in map order.
+    sidecar_keys: Vec<OwnedKey>,
+    output: SharedStorage<Schema>,
+    columns: Vec<ColumnSource>,
+    /// Mapping entries whose source this input shape carries.
+    resolved: Vec<usize>,
+    /// Passthrough columns a mapped output name displaced.
+    shadowed: Vec<OwnedKey>,
+}
+
+/// The last projection layout one Sink resolved, reused while its input keeps
+/// the same shape.
+///
+/// A projection's column list depends only on the Sink's config, the input
+/// schema, and the keys of the record's `$widened` sidecar. Rows of one source
+/// share all three, so resolving names once and copying values by position
+/// after that also lets every projected row share one schema. One value serves
+/// one Sink: the config is not part of the key. It holds one layout, so its
+/// size does not depend on the number of rows or shapes.
+#[derive(Debug, Default)]
+pub struct ProjectionCache {
+    last: Option<ProjectionLayout>,
+}
+
+impl ProjectionCache {
+    fn layout(
+        &mut self,
+        input_record: &Record,
+        sidecar: Option<&IndexMap<OwnedKey, Value>>,
+        config: &SinkConfig,
+        cxl_emit_names: Option<&[String]>,
+    ) -> &ProjectionLayout {
+        let reusable = self.last.as_ref().is_some_and(|layout| {
+            SharedStorage::ptr_eq(&layout.input, input_record.schema())
+                && match sidecar {
+                    Some(map) => layout.sidecar_keys.iter().eq(map.keys()),
+                    None => layout.sidecar_keys.is_empty(),
+                }
+        });
+        if !reusable {
+            self.last = None;
+        }
+        self.last.get_or_insert_with(|| {
+            ProjectionLayout::resolve(input_record, sidecar, config, cxl_emit_names)
+        })
+    }
 }
 
 /// [`project_output_from_record`] with the per-Sink [`MappingProbe`] the
-/// end-of-stream report is built from.
+/// end-of-stream report is built from, and the Sink's [`ProjectionCache`].
 ///
 /// Every per-record projection for one Output must feed the SAME probe, or an
 /// entry that resolved only on the records routed elsewhere reads as never
@@ -100,17 +172,107 @@ pub fn project_output_probed(
     input_record: &Record,
     config: &SinkConfig,
     cxl_emit_names: Option<&[String]>,
-    mut probe: Option<&mut MappingProbe>,
+    probe: Option<&mut MappingProbe>,
+    cache: &mut ProjectionCache,
 ) -> Record {
-    if let Some(probe) = probe.as_deref_mut() {
+    // `include_unmapped: true` expands the `auto_widen` sidecar absorber
+    // column (`$widened`, carrying `Value::Map`) back into top-level fields at
+    // the sink. Pattern precedent: Auto Loader's `_rescued_data` JSON column
+    // expands to top-level when the destination schema accepts it. The sidecar
+    // is engine-stamped so `iter_user_fields` skips it by default; this is the
+    // opt-in path (default-on per the passthrough semantic).
+    let sidecar = config
+        .include_unmapped
+        .then(|| input_record.get(clinker_plan::config::pipeline_node::WIDENED_SIDECAR_COLUMN))
+        .flatten()
+        .and_then(|value| match value {
+            Value::Map(map) => Some(map.as_map()),
+            _ => None,
+        });
+    let layout = cache.layout(input_record, sidecar, config, cxl_emit_names);
+    if let Some(probe) = probe {
         probe.note_record();
+        for &index in &layout.resolved {
+            probe.note_resolved(index);
+        }
+        for column in &layout.shadowed {
+            probe.note_shadowed(column.as_ref());
+        }
     }
+
+    let mut values: Vec<Value> = Vec::with_capacity(layout.columns.len());
+    for source in &layout.columns {
+        values.push(match *source {
+            ColumnSource::Absent => Value::Null,
+            ColumnSource::Input(index) => input_record.values()[index].clone(),
+            ColumnSource::Sidecar(index) => sidecar
+                .and_then(|map| map.get_index(index))
+                .map_or(Value::Null, |(_, value)| value.clone()),
+        });
+    }
+    let mut out = Record::new(layout.output.clone(), values);
+    // The projected row is the same document's row — carry its envelope
+    // context forward so a writer that reconstructs the document envelope on
+    // output (e.g. EDIFACT `interchange_from_doc` echoing the source `UNB`
+    // header) can still resolve `$doc.<section>.<field>` after projection
+    // drops engine columns or renames fields.
+    out.set_doc_ctx(input_record.doc_ctx().clone());
+    round_declared_output_decimals(&mut out, config);
+    out
+}
+
+impl ProjectionLayout {
+    fn resolve(
+        input_record: &Record,
+        sidecar: Option<&IndexMap<OwnedKey, Value>>,
+        config: &SinkConfig,
+        cxl_emit_names: Option<&[String]>,
+    ) -> Self {
+        let mut resolved = Vec::new();
+        let mut shadowed = Vec::new();
+        let (names, columns) = resolve_columns(
+            input_record.schema(),
+            sidecar,
+            config,
+            cxl_emit_names,
+            &mut resolved,
+            &mut shadowed,
+        );
+        Self {
+            input: input_record.schema().clone(),
+            sidecar_keys: sidecar.map_or_else(Vec::new, |map| map.keys().cloned().collect()),
+            output: names.into_iter().collect::<SchemaBuilder>().build(),
+            columns,
+            resolved,
+            shadowed,
+        }
+    }
+}
+
+/// Resolve the ordered output columns for one input shape: gather, then
+/// exclude, then mapping.
+fn resolve_columns(
+    schema: &Schema,
+    sidecar: Option<&IndexMap<OwnedKey, Value>>,
+    config: &SinkConfig,
+    cxl_emit_names: Option<&[String]>,
+    resolved: &mut Vec<usize>,
+    shadowed: &mut Vec<OwnedKey>,
+) -> (Vec<OwnedKey>, Vec<ColumnSource>) {
     let drop_unmapped =
         !config.include_unmapped && cxl_emit_names.is_some() && config.mapping.is_none();
     let needs_rewrite = config.exclude.is_some()
         || config.mapping.is_some()
         || config.include_unmapped
         || drop_unmapped;
+    let is_correlation = |index: usize| {
+        matches!(
+            schema.field_metadata(index),
+            Some(
+                FieldMetadata::SourceCorrelation { .. } | FieldMetadata::AggregateGroupIndex { .. }
+            )
+        )
+    };
     // `include_correlation_keys: true` surfaces `$ck.<field>` source-CK
     // shadows and `$ck.aggregate.<name>` synthetic-CK lineage to the
     // sink — but NOT the `$widened` sidecar absorber. Sidecar
@@ -121,85 +283,42 @@ pub fn project_output_probed(
     // downstream writer, which CSV/XML writers JSON-encode and the
     // fixed-width writer silently empties — neither is the user's
     // intent when they opt into CK visibility.
-    let include_correlation_keys = config.include_correlation_keys;
+    let gathered = schema
+        .columns()
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| {
+            !schema.is_engine_stamped(*index)
+                || (config.include_correlation_keys && is_correlation(*index))
+        })
+        .map(|(index, name)| (name.as_ref(), ColumnSource::Input(index)));
 
     if !needs_rewrite {
-        // Fast path: no exclude, no mapping — emit all Record fields in
-        // natural iteration order, no intermediate allocation.
-        // Engine-stamped columns are dropped unless the Sink node
-        // opts in via the appropriate flag (CK → include_correlation_keys;
-        // sidecar → include_unmapped, handled in the slow path because
-        // expansion needs IndexMap-keyed access).
-        let field_count = input_record.total_field_count();
-        let mut schema_builder = SchemaBuilder::with_capacity(field_count);
-        let mut values: Vec<Value> = Vec::with_capacity(field_count);
-        if include_correlation_keys {
-            for (name, value) in input_record.iter_user_and_correlation_fields() {
-                schema_builder = schema_builder.with_field(name);
-                values.push(value.clone());
-            }
-        } else {
-            for (name, value) in input_record.iter_user_fields() {
-                schema_builder = schema_builder.with_field(name);
-                values.push(value.clone());
-            }
-        }
-        let mut out = Record::new(schema_builder.build(), values);
-        // The projected row is the same document's row — carry its
-        // envelope context forward so a writer that reconstructs the
-        // document envelope on output (e.g. EDIFACT `interchange_from_doc`
-        // echoing the source `UNB` header) can still resolve
-        // `$doc.<section>.<field>` after projection drops engine columns.
-        out.set_doc_ctx(input_record.doc_ctx().clone());
-        round_declared_output_decimals(&mut out, config);
-        return out;
+        // No exclude, no mapping: every gathered column in natural order.
+        return gathered
+            .map(|(name, source)| (OwnedKey::from(name), source))
+            .unzip();
     }
 
-    // Slow path: config requires rewriting field names / dropping
-    // fields, which wants the temporary IndexMap's keyed access.
-    let mut fields: IndexMap<String, Value> =
-        IndexMap::with_capacity(input_record.total_field_count());
-    if include_correlation_keys {
-        for (name, value) in input_record.iter_user_and_correlation_fields() {
-            fields.insert(name.to_string(), value.clone());
-        }
-    } else {
-        for (name, value) in input_record.iter_user_fields() {
-            fields.insert(name.to_string(), value.clone());
-        }
-    }
+    // The rewrites below want keyed access.
+    let mut fields: IndexMap<&str, ColumnSource> = gathered.collect();
 
-    // `include_unmapped: true` expands the `auto_widen` sidecar
-    // absorber column (`$widened`, carrying `Value::Map`) back into
-    // top-level fields at the sink. Pattern precedent: Auto Loader's
-    // `_rescued_data` JSON column expands to top-level when the
-    // destination schema accepts it. The sidecar is engine-stamped so
-    // `iter_user_fields` skips it by default; this branch is the
-    // opt-in path (default-on per the new passthrough semantic).
     if config.include_unmapped {
-        let sidecar_payload = input_record
-            .get(clinker_plan::config::pipeline_node::WIDENED_SIDECAR_COLUMN)
-            .cloned();
         // Strip the sidecar slot itself — its payload is being
         // expanded; the slot name should never appear in output.
         fields.swap_remove(clinker_plan::config::pipeline_node::WIDENED_SIDECAR_COLUMN);
-        if let Some(Value::Map(map)) = sidecar_payload {
-            for (k, v) in map.iter() {
-                fields.entry(k.to_string()).or_insert_with(|| v.clone());
-            }
+        for (index, name) in sidecar.into_iter().flat_map(IndexMap::keys).enumerate() {
+            fields
+                .entry(name.as_ref())
+                .or_insert(ColumnSource::Sidecar(index));
         }
     }
 
     // Restrict to user-emitted columns when the caller supplied the
     // upstream node's emit-name list and `include_unmapped: false`.
-    // Sidecar-expanded fields land in `fields` *before* this filter
-    // and survive it because they're not in `cxl_emit_names`; the
-    // filter below would drop them. Restrict only when the sidecar
-    // was not expanded.
-    if drop_unmapped {
-        let allowed: std::collections::HashSet<&str> =
-            cxl_emit_names.unwrap().iter().map(|s| s.as_str()).collect();
-        fields.retain(|k, _| allowed.contains(k.as_str()));
+    if drop_unmapped && let Some(emitted) = cxl_emit_names {
+        let allowed: std::collections::HashSet<&str> = emitted.iter().map(|s| s.as_str()).collect();
+        fields.retain(|name, _| allowed.contains(name));
     }
 
     if let Some(ref exclude_list) = config.exclude {
@@ -225,128 +344,79 @@ pub fn project_output_probed(
     // Heterogeneous streams — an `auto_widen` sidecar, a multi-record-type
     // source, a composition body's open row — are exactly the shapes where
     // a per-record column set would otherwise leak into the file's shape.
-    //
-    // Per-record cost: one lookup per listed column plus one `claims_*`
-    // lookup per surviving column. Every index the loop consults is
-    // resolved once when the config is parsed, and a listed column's value
-    // is MOVED out of `fields` rather than copied — the slot is left
-    // holding a `Null` placeholder that the append loop below never
-    // reaches, because it skips claimed sources. Only a source feeding two
-    // output columns is cloned, and only for the readers before the last.
-    // So this allocates nothing per record beyond the output record itself.
-    //
-    // The placeholder trick is what keeps the append order intact:
-    // removing the slot outright would need `swap_remove` (which reorders
-    // the passthrough columns) or a shift per listed column.
-    let (names, values): (Vec<OwnedKey>, Vec<Value>) = match config.mapping.as_ref() {
-        Some(mapping) => {
-            let mut names: Vec<OwnedKey> = Vec::with_capacity(mapping.entries().len());
-            let mut values: Vec<Value> = Vec::with_capacity(mapping.entries().len());
-            for (index, entry) in mapping.entries().iter().enumerate() {
-                let value = match fields.get_mut(entry.source.as_str()) {
-                    Some(slot) => {
-                        if let Some(probe) = probe.as_deref_mut() {
-                            probe.note_resolved(index);
-                        }
-                        if mapping.is_last_reader(index) {
-                            std::mem::replace(slot, Value::Null)
-                        } else {
-                            slot.clone()
-                        }
-                    }
-                    // Absent on this row. The column is still written, empty,
-                    // so the file's shape does not depend on the data. An entry
-                    // that resolves on NO record is a typo rather than a sparse
-                    // column, and the probe's end-of-stream report says so.
-                    None => Value::Null,
-                };
-                names.push(OwnedKey::from(entry.output.as_str()));
-                values.push(value);
-            }
-            if config.include_unmapped {
-                for (name, value) in fields {
-                    if mapping.claims_source(name.as_str()) {
-                        continue;
-                    }
-                    // Collision guard: a passthrough column whose name the block
-                    // already writes must not be appended beside it.
-                    // `SchemaBuilder` does not dedupe and the schema's name
-                    // index is last-write-wins, so the appended column would
-                    // answer `Record::get` for the mapped one and serve its
-                    // value under the mapped header. The mapping is the author's
-                    // explicit statement, so the mapped column wins — but the
-                    // displaced one is recorded, because dropping real upstream
-                    // data silently is the thing this must not do. The plan gate
-                    // catches this where it can enumerate the upstream columns;
-                    // open rows and sidecar-expanded columns reach here
-                    // unchecked, so the guard is not redundant.
-                    if mapping.claims_output(name.as_str()) {
-                        if let Some(probe) = probe.as_deref_mut() {
-                            probe.note_shadowed(name.as_str());
-                        }
-                        continue;
-                    }
-                    names.push(OwnedKey::from(name.as_str()));
-                    values.push(value);
-                }
-            } else {
-                // `include_unmapped: false` drops the unlisted USER columns.
-                // The engine-stamped correlation shadows are governed by their
-                // own flag, so a mapping must not silently defeat an explicit
-                // `include_correlation_keys: true` — they are appended after the
-                // declared columns instead.
-                //
-                // Selected by FieldMetadata, never by a name prefix: `$` is not
-                // reserved on the input side, so a source column named `$id` or
-                // `$schema` (ordinary in JSON-Schema and MongoDB-shaped
-                // payloads) is a user column and must stay dropped here. The
-                // record's correlation fields sit after its user fields in
-                // schema order, which is the order `fields` was gathered in, so
-                // walking them directly preserves the append order.
-                for (name, _) in input_record.iter_correlation_fields() {
-                    if mapping.claims_source(name) {
-                        continue;
-                    }
-                    if mapping.claims_output(name) {
-                        if let Some(probe) = probe.as_deref_mut() {
-                            probe.note_shadowed(name);
-                        }
-                        continue;
-                    }
-                    // `exclude:` may have removed it, and a CK column is present
-                    // in `fields` only when `include_correlation_keys` admitted
-                    // it in the first place. `swap_remove` is safe here where it
-                    // was not above: the append order comes from the record's
-                    // schema walk, not from `fields`, and `fields` is dead after
-                    // this loop.
-                    let Some(value) = fields.swap_remove(name) else {
-                        continue;
-                    };
-                    names.push(OwnedKey::from(name));
-                    values.push(value);
-                }
-            }
-            (names, values)
+    let Some(mapping) = config.mapping.as_ref() else {
+        return fields
+            .into_iter()
+            .map(|(name, source)| (OwnedKey::from(name), source))
+            .unzip();
+    };
+    let mut names: Vec<OwnedKey> = Vec::with_capacity(mapping.entries().len());
+    let mut columns: Vec<ColumnSource> = Vec::with_capacity(mapping.entries().len());
+    for (index, entry) in mapping.entries().iter().enumerate() {
+        // Absent on this shape: the column is still written, empty, so the
+        // file's shape does not depend on the data. An entry that resolves on
+        // NO record is a typo rather than a sparse column, and the probe's
+        // end-of-stream report says so.
+        let source = fields.get(entry.source.as_str()).copied();
+        if source.is_some() {
+            resolved.push(index);
         }
-        None => {
-            let mut names: Vec<OwnedKey> = Vec::with_capacity(fields.len());
-            let mut values: Vec<Value> = Vec::with_capacity(fields.len());
-            for (name, value) in fields {
-                names.push(OwnedKey::from(name.as_str()));
-                values.push(value);
-            }
-            (names, values)
+        names.push(OwnedKey::from(entry.output.as_str()));
+        columns.push(source.unwrap_or(ColumnSource::Absent));
+    }
+    // Collision guard: a passthrough column whose name the block already
+    // writes must not be appended beside it. `SchemaBuilder` does not dedupe
+    // and the schema's name index is last-write-wins, so the appended column
+    // would answer `Record::get` for the mapped one and serve its value under
+    // the mapped header. The mapping is the author's explicit statement, so
+    // the mapped column wins — but the displaced one is recorded, because
+    // dropping real upstream data silently is the thing this must not do. The
+    // plan gate catches this where it can enumerate the upstream columns; open
+    // rows and sidecar-expanded columns reach here unchecked, so the guard is
+    // not redundant.
+    let mut append = |name: &str, source: ColumnSource| {
+        if mapping.claims_output(name) {
+            shadowed.push(OwnedKey::from(name));
+        } else {
+            names.push(OwnedKey::from(name));
+            columns.push(source);
         }
     };
-
-    let schema = names.into_iter().collect::<SchemaBuilder>().build();
-    let mut out = Record::new(schema, values);
-    // Same document's row after the rename/exclude rewrite — carry the
-    // envelope context forward so document-reconstructing writers still
-    // resolve `$doc.<section>.<field>` on the projected record.
-    out.set_doc_ctx(input_record.doc_ctx().clone());
-    round_declared_output_decimals(&mut out, config);
-    out
+    if config.include_unmapped {
+        for (name, source) in fields {
+            if !mapping.claims_source(name) {
+                append(name, source);
+            }
+        }
+    } else {
+        // `include_unmapped: false` drops the unlisted USER columns.
+        // The engine-stamped correlation shadows are governed by their
+        // own flag, so a mapping must not silently defeat an explicit
+        // `include_correlation_keys: true` — they are appended after the
+        // declared columns instead.
+        //
+        // Selected by FieldMetadata, never by a name prefix: `$` is not
+        // reserved on the input side, so a source column named `$id` or
+        // `$schema` (ordinary in JSON-Schema and MongoDB-shaped
+        // payloads) is a user column and must stay dropped here. The
+        // record's correlation fields sit after its user fields in
+        // schema order, which is the order `fields` was gathered in, so
+        // walking them directly preserves the append order.
+        for (index, name) in schema.columns().iter().enumerate() {
+            let name = name.as_ref();
+            if !is_correlation(index) || mapping.claims_source(name) {
+                continue;
+            }
+            // A displaced correlation column is reported whether or not
+            // `include_correlation_keys` admitted it to `fields`.
+            if mapping.claims_output(name) {
+                append(name, ColumnSource::Absent);
+            } else if let Some(source) = fields.swap_remove(name) {
+                append(name, source);
+            }
+        }
+    }
+    (names, columns)
 }
 
 /// Project one record while staging its mapping evidence until the caller
@@ -362,9 +432,10 @@ pub(crate) fn project_output_staged(
     config: &SinkConfig,
     cxl_emit_names: Option<&[String]>,
     probe: &mut MappingProbe,
+    cache: &mut ProjectionCache,
 ) -> Record {
     probe.begin_staged_record();
-    project_output_probed(input_record, config, cxl_emit_names, Some(probe))
+    project_output_probed(input_record, config, cxl_emit_names, Some(probe), cache)
 }
 
 /// Per-Output evidence about how a `mapping:` block resolved over a whole
@@ -736,7 +807,6 @@ fn round_declared_output_decimals(record: &mut Record, config: &SinkConfig) {
 mod tests {
     use super::*;
     use clinker_plan::config::{MappingEntry, OutputMapping};
-    use clinker_record::Schema;
 
     fn make_input() -> Record {
         // Schema is pre-widened to include every field the post-transform
@@ -1259,6 +1329,101 @@ mod tests {
         assert_eq!(b.get("given_name"), Some(&Value::Null));
     }
 
+    /// A reused layout must answer exactly as a fresh one does, on every row,
+    /// when the schema, the column order or the sidecar's keys change under it.
+    #[test]
+    fn a_reused_layout_projects_every_shape_like_a_fresh_one() {
+        use clinker_plan::config::pipeline_node::WIDENED_SIDECAR_COLUMN;
+        let widened = SchemaBuilder::new()
+            .with_field("a")
+            .with_field("b")
+            .with_field_meta(WIDENED_SIDECAR_COLUMN, FieldMetadata::WidenedSidecar)
+            .build();
+        let row = |a: i64, extras: &[(&str, i64)]| {
+            let sidecar = if extras.is_empty() {
+                Value::Null
+            } else {
+                Value::Map(OwnedMap::from_map(
+                    extras
+                        .iter()
+                        .map(|(key, value)| (OwnedKey::from(*key), Value::Integer(*value)))
+                        .collect(),
+                ))
+            };
+            Record::new(
+                widened.clone(),
+                vec![Value::Integer(a), Value::Integer(a * 10), sidecar],
+            )
+        };
+        let reordered = Record::new(
+            SchemaBuilder::new().with_field("b").with_field("a").build(),
+            vec![Value::Integer(80), Value::Integer(8)],
+        );
+        let rows = [
+            row(1, &[]),
+            row(2, &[]),
+            row(3, &[("x", 31), ("y", 32)]),
+            row(4, &[("x", 41), ("y", 42)]),
+            row(5, &[("y", 52), ("x", 51)]),
+            row(6, &[("x", 61)]),
+            row(7, &[]),
+            reordered,
+            row(9, &[("b", 99)]),
+        ];
+
+        let mut mapped = fast_path_output_config(false);
+        mapped.include_unmapped = true;
+        mapped.mapping = Some(OutputMapping::new(vec![
+            MappingEntry::rename("first", "a"),
+            MappingEntry::rename("again", "a"),
+            MappingEntry::rename("b", "x"),
+        ]));
+        let mut declared_only = mapped.clone();
+        declared_only.include_unmapped = false;
+        let mut excluded = fast_path_output_config(false);
+        excluded.include_unmapped = true;
+        excluded.exclude = Some(vec!["a".into(), "x".into()]);
+        let mut passthrough = fast_path_output_config(false);
+        passthrough.include_unmapped = true;
+
+        for config in [mapped, declared_only, excluded, passthrough] {
+            let mut cache = ProjectionCache::default();
+            let mut probe = MappingProbe::for_config(&config);
+            let mut fresh_probe = MappingProbe::for_config(&config);
+            for (index, input) in rows.iter().enumerate() {
+                let reused =
+                    project_output_probed(input, &config, None, Some(&mut probe), &mut cache);
+                let fresh = project_output_probed(
+                    input,
+                    &config,
+                    None,
+                    Some(&mut fresh_probe),
+                    &mut ProjectionCache::default(),
+                );
+                assert_eq!(
+                    reused.schema().columns(),
+                    fresh.schema().columns(),
+                    "row {index}"
+                );
+                assert_eq!(reused.values(), fresh.values(), "row {index}");
+            }
+            assert_eq!(probe.findings("out"), fresh_probe.findings("out"));
+        }
+    }
+
+    /// Rows of one shape share one output schema, so the writer's per-row
+    /// schema check is a pointer comparison.
+    #[test]
+    fn rows_of_one_shape_share_one_projected_schema() {
+        let config = fast_path_output_config(false);
+        let mut cache = ProjectionCache::default();
+        let first = make_input();
+        let second = Record::new(first.schema().clone(), vec![Value::Null; 4]);
+        let first = project_output_probed(&first, &config, None, None, &mut cache);
+        let second = project_output_probed(&second, &config, None, None, &mut cache);
+        assert!(SharedStorage::ptr_eq(first.schema(), second.schema()));
+    }
+
     /// The probe distinguishes a typo from a sparse column. `first_name`
     /// resolved on one of the two records, so it is not reported; `nickname`
     /// resolved on neither, so it is.
@@ -1274,8 +1439,20 @@ mod tests {
         let mut probe = MappingProbe::for_config(&config);
         let with_name = one_field("first_name", Value::String("Alice".into()));
         let without = one_field("other", Value::Integer(1));
-        project_output_probed(&without, &config, None, Some(&mut probe));
-        project_output_probed(&with_name, &config, None, Some(&mut probe));
+        project_output_probed(
+            &without,
+            &config,
+            None,
+            Some(&mut probe),
+            &mut ProjectionCache::default(),
+        );
+        project_output_probed(
+            &with_name,
+            &config,
+            None,
+            Some(&mut probe),
+            &mut ProjectionCache::default(),
+        );
 
         let findings = probe.findings("out");
         assert_eq!(findings.len(), 1, "{findings:?}");
@@ -1320,7 +1497,13 @@ mod tests {
         );
 
         let mut probe = MappingProbe::for_config(&config);
-        let out = project_output_probed(&input, &config, None, Some(&mut probe));
+        let out = project_output_probed(
+            &input,
+            &config,
+            None,
+            Some(&mut probe),
+            &mut ProjectionCache::default(),
+        );
         assert_eq!(out.get("sold_to"), Some(&Value::String("right".into())));
 
         let findings = probe.findings("out");

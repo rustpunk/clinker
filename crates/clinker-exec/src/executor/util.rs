@@ -297,48 +297,108 @@ pub(crate) fn copy_build_ck_columns(
     }
 }
 
-/// Widen `input`'s schema in place to include every key in `emitted`
-/// that is not already declared. Allocates a fresh `SharedStorage<Schema>` only
-/// when new names appear; otherwise clones `input`. Used by the legacy
-/// linear pipeline path where the emit set is determined at eval time
-/// rather than via a plan-time `output_schema`, and by the
-/// commit-phase window recompute which materializes new output rows
-/// against the same emit shape the dispatcher's window arm produced.
-pub(crate) fn record_with_emitted_fields(
-    input: &Record,
-    emitted: &IndexMap<String, clinker_record::Value>,
-) -> Record {
-    let mut missing: Vec<&str> = Vec::new();
-    for key in emitted.keys() {
-        if input.schema().index(key).is_none() {
-            missing.push(key.as_str());
+/// The output layout one Transform last resolved, reused while its input
+/// schema and the set of emitted names stay the same.
+///
+/// The names a Transform emits can differ per record, so the layout is
+/// resolved from the record rather than taken from the plan. Consecutive rows
+/// almost always agree, and then every output row shares one schema and its
+/// values land by position. Holds one layout whatever the input size.
+#[derive(Default)]
+pub(crate) struct EmittedLayout {
+    last: Option<ResolvedLayout>,
+}
+
+struct ResolvedLayout {
+    /// Keeps the input schema's address from being reused while pointer
+    /// identity is the cache key.
+    input: SharedStorage<Schema>,
+    /// Emitted names in evaluation order, with the output slot of each.
+    emitted: Vec<(String, usize)>,
+    output: SharedStorage<Schema>,
+}
+
+impl EmittedLayout {
+    /// `input` with every emitted field applied: an emitted name that the
+    /// input already declares replaces that column in place, and a new name is
+    /// appended after every input column.
+    ///
+    /// Engine-stamp metadata of the input columns is kept, so readers of the
+    /// `$ck.<field>` shadow columns still see them as engine columns.
+    pub(crate) fn apply(
+        &mut self,
+        input: &Record,
+        emitted: IndexMap<String, clinker_record::Value>,
+    ) -> Record {
+        let reusable = self.last.as_ref().is_some_and(|layout| {
+            SharedStorage::ptr_eq(&layout.input, input.schema())
+                && layout
+                    .emitted
+                    .iter()
+                    .map(|(name, _)| name)
+                    .eq(emitted.keys())
+        });
+        if !reusable {
+            self.last = None;
+        }
+        let layout = self
+            .last
+            .get_or_insert_with(|| ResolvedLayout::resolve(input.schema(), emitted.keys()));
+
+        if SharedStorage::ptr_eq(&layout.output, input.schema()) {
+            let mut out = input.clone();
+            for ((_, slot), value) in layout.emitted.iter().zip(emitted.into_values()) {
+                out.set_value_at(*slot, value);
+            }
+            return out;
+        }
+        let mut values = Vec::with_capacity(layout.output.column_count());
+        values.extend_from_slice(input.values());
+        values.resize(layout.output.column_count(), clinker_record::Value::Null);
+        for ((_, slot), value) in layout.emitted.iter().zip(emitted.into_values()) {
+            values[*slot] = value;
+        }
+        let mut out = Record::new(layout.output.clone(), values);
+        // The same document's row: a downstream node reading
+        // `$doc.<section>.<field>` resolves against the originating document.
+        out.set_doc_ctx(input.doc_ctx().clone());
+        out
+    }
+}
+
+impl ResolvedLayout {
+    fn resolve<'a>(
+        input: &SharedStorage<Schema>,
+        names: impl ExactSizeIterator<Item = &'a String>,
+    ) -> Self {
+        let width = input.column_count();
+        let mut missing: Vec<&str> = Vec::new();
+        let mut emitted = Vec::with_capacity(names.len());
+        for name in names {
+            let slot = input.index(name).unwrap_or_else(|| {
+                missing.push(name);
+                width + missing.len() - 1
+            });
+            emitted.push((name.clone(), slot));
+        }
+        let output = if missing.is_empty() {
+            input.clone()
+        } else {
+            let mut builder = SchemaBuilder::with_capacity(width + missing.len());
+            for (index, name) in input.columns().iter().enumerate() {
+                builder = match input.field_metadata(index) {
+                    Some(meta) => builder.with_field_meta(name.as_ref(), meta.clone()),
+                    None => builder.with_field(name.as_ref()),
+                };
+            }
+            builder.extend(missing).build()
+        };
+        Self {
+            input: input.clone(),
+            emitted,
+            output,
         }
     }
-    if missing.is_empty() {
-        return input.clone();
-    }
-    let n = input.schema().column_count();
-    let mut builder = SchemaBuilder::with_capacity(n + missing.len());
-    // Preserve every existing column AND its `FieldMetadata`. Without
-    // explicit forwarding the engine-stamp annotation on `$ck.<field>`
-    // shadow columns is dropped and downstream readers (the buffer-key
-    // extractor at the Output arm, the projection fast path) treat the
-    // column as a user-declared one.
-    for i in 0..n {
-        let name = input
-            .schema()
-            .column_name(i)
-            .expect("column_name within column_count");
-        match input.schema().field_metadata(i) {
-            Some(meta) => builder = builder.with_field_meta(name, meta.clone()),
-            None => builder = builder.with_field(name),
-        }
-    }
-    for name in missing {
-        builder = builder.with_field(name);
-    }
-    let widened = builder.build();
-    widen_record_to_schema(input, &widened)
 }
 
 /// Build the run's `MemoryArbitrator` from the pipeline-level `memory:`
@@ -542,6 +602,71 @@ nodes:
         let config = clinker_plan::config::parse_config(&yaml).expect("pipeline parses");
         super::build_arbitrator_from_config(&config, &MemoryTestOverrides::process())
             .expect("a fresh arbitrator")
+    }
+
+    /// The layout is resolved from each row's emitted names, so a row that
+    /// emits other names, or arrives on another schema, gets its own.
+    #[test]
+    fn an_emitted_layout_follows_the_names_and_schema_of_each_row() {
+        use super::EmittedLayout;
+        use clinker_record::owned_storage::SharedStorage;
+        use clinker_record::{FieldMetadata, Record, SchemaBuilder, Value};
+        use indexmap::IndexMap;
+        let meta = FieldMetadata::source_correlation("id");
+        let input_schema = SchemaBuilder::new()
+            .with_field("id")
+            .with_field_meta("$ck.id", meta.clone())
+            .build();
+        let input = Record::new(
+            input_schema.clone(),
+            vec![Value::Integer(1), Value::Integer(1)],
+        );
+        let emit = |fields: &[(&str, i64)]| -> IndexMap<String, Value> {
+            fields
+                .iter()
+                .map(|(name, value)| (name.to_string(), Value::Integer(*value)))
+                .collect()
+        };
+        let shape = |record: &Record| -> Vec<(String, Value)> {
+            record
+                .iter_all_fields()
+                .map(|(name, value)| (name.to_string(), value.clone()))
+                .collect()
+        };
+        let expect =
+            |fields: &[(&str, i64)]| -> Vec<(String, Value)> { emit(fields).into_iter().collect() };
+
+        let mut layout = EmittedLayout::default();
+        let first = layout.apply(&input, emit(&[("x", 2), ("id", 9)]));
+        assert_eq!(shape(&first), expect(&[("id", 9), ("$ck.id", 1), ("x", 2)]));
+        assert_eq!(first.schema().field_metadata(1), Some(&meta));
+        let second = layout.apply(&input, emit(&[("x", 3), ("id", 8)]));
+        assert_eq!(
+            shape(&second),
+            expect(&[("id", 8), ("$ck.id", 1), ("x", 3)])
+        );
+        assert!(SharedStorage::ptr_eq(first.schema(), second.schema()));
+
+        let fewer = layout.apply(&input, emit(&[("x", 4)]));
+        assert_eq!(shape(&fewer), expect(&[("id", 1), ("$ck.id", 1), ("x", 4)]));
+        let other_order = layout.apply(&input, emit(&[("y", 5), ("x", 6)]));
+        assert_eq!(
+            shape(&other_order),
+            expect(&[("id", 1), ("$ck.id", 1), ("y", 5), ("x", 6)])
+        );
+        let overwrite_only = layout.apply(&input, emit(&[("id", 7)]));
+        assert_eq!(shape(&overwrite_only), expect(&[("id", 7), ("$ck.id", 1)]));
+        assert!(SharedStorage::ptr_eq(
+            overwrite_only.schema(),
+            &input_schema
+        ));
+
+        let other = Record::new(
+            SchemaBuilder::new().with_field("x").build(),
+            vec![Value::Integer(0)],
+        );
+        let moved = layout.apply(&other, emit(&[("id", 7)]));
+        assert_eq!(shape(&moved), expect(&[("x", 0), ("id", 7)]));
     }
 
     #[test]

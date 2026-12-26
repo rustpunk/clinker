@@ -728,6 +728,7 @@ nodes:
     cxl: |
       emit order_id = orders.order_id
       emit name = products.name
+      emit total = $source.count
     propagate_ck: driver
 - type: combine
   name: tagged
@@ -1251,6 +1252,7 @@ nodes:
     cxl: |
       emit order_id = orders.order_id
       emit name = products.name
+      emit total = $source.count
     propagate_ck: driver
 - type: sink
   name: out

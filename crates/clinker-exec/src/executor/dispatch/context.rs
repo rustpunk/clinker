@@ -349,10 +349,7 @@ pub(crate) struct ExecutorContext<'a> {
     /// concurrently with consumption, bounded by channel capacity so
     /// back-pressure flows end-to-end. A missing entry at the Source arm
     /// surfaces as a defense-in-depth Internal error.
-    pub(crate) source_records: HashMap<
-        String,
-        crossbeam_channel::Receiver<crate::executor::source_stream::SourceStreamEvent>,
-    >,
+    pub(crate) source_records: HashMap<String, crate::executor::source_stream::SourceReceiver>,
     /// Arbitrator registration for each declared Source's ingest-channel
     /// consumer, keyed by Source node name in lockstep with
     /// [`Self::source_records`]. Ownership follows the receiver: the arm
@@ -529,11 +526,11 @@ pub(crate) struct ExecutorContext<'a> {
     /// drops and rendered once at the end of the run as W367 advisories. Shared
     /// with the streaming writer threads.
     pub(crate) truncation_ledger: crate::executor::truncation_report::TruncationLedger,
-    pub(crate) ok_source_rows: HashSet<crate::executor::stream_event::SourceRowId>,
+    pub(crate) ok_source_rows: crate::executor::source_rows::SourceRowSet,
     /// Successful writes keyed by both the source row and the stable terminal
     /// Sink node. This preserves fan-out evidence without changing
     /// `ok_count`, which remains deduplicated by `ok_source_rows`.
-    pub(crate) ok_deliveries: HashSet<crate::executor::stream_event::OutputDeliveryId>,
+    pub(crate) ok_deliveries: crate::executor::source_rows::OutputDeliverySet,
     pub(crate) records_emitted: u64,
     pub(crate) transform_timer: stage_metrics::CumulativeTimer,
     pub(crate) route_timer: stage_metrics::CumulativeTimer,
@@ -1107,7 +1104,7 @@ impl<'a> ExecutorContext<'a> {
         producer_name: &str,
         reader_name: &str,
     ) -> Result<crate::executor::stream_hop::StreamingIngestHop, PipelineError> {
-        let (tx, rx) = crossbeam_channel::bounded::<crate::executor::stream_hop::HopMessage>(256);
+        let (tx, rx) = crate::executor::stream_hop::hop_channel();
         let charge_handle = crate::pipeline::memory::ConsumerHandle::new();
         let charge_consumer_id = self.memory_budget.register_node_consumer(
             Arc::new(crate::executor::node_buffer::NodeBufferConsumer::new(

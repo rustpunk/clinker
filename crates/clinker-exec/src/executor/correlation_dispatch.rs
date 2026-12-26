@@ -523,8 +523,11 @@ fn flush_clean_records_to_writers(
                     }
                 }
                 // Counter and delivery accounting is deferred until the writer
-                // accepts each record. A later failure cannot manufacture
+                // delivers each record. A later failure cannot manufacture
                 // success evidence for the failed slot or the untouched tail.
+                let undelivered =
+                    usize::try_from(writer.undelivered_records()).unwrap_or(usize::MAX);
+                written_slots.truncate(written_slots.len().saturating_sub(undelivered));
                 let mut newly_ok: u64 = 0;
                 for slot in &written_slots {
                     ctx.ok_deliveries

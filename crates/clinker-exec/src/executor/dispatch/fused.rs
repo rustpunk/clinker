@@ -21,6 +21,7 @@ use crate::log_dispatch::TransformSignalContext;
 use clinker_plan::error::PipelineError;
 use clinker_plan::plan::execution::ExecutionPlanDag;
 use clinker_plan::plan::execution::PlanNode;
+use clinker_record::FieldMetadata;
 use clinker_record::Record;
 use clinker_record::Schema;
 use clinker_record::Value;
@@ -82,9 +83,9 @@ pub(crate) fn stream_linear_producer_emit(
         |batch: crate::executor::batch_handoff::EventBatch| -> Result<(), PipelineError> {
             charge.charge_and_route(
                 batch,
-                |event: crate::executor::stream_event::StreamEvent| {
+                |events: Vec<crate::executor::stream_event::StreamEvent>| {
                     sender
-                        .send(crate::executor::stream_hop::HopMessage::Event(event))
+                        .send(crate::executor::stream_hop::HopMessage::Events(events))
                         .map_err(|_| PipelineError::Internal {
                             op: "executor",
                             node: node_name.to_string(),
@@ -115,98 +116,128 @@ pub(crate) fn stream_linear_producer_emit(
     batcher.finish()
 }
 
-/// Build the engine-stamped tail mapping for a Source's plan-time
-/// target schema: `(target_index, source_field_name)` per
-/// `$ck.<field>` shadow column. Resolved once per Source so the
-/// per-record canonicalize call does a single name-to-index lookup
-/// against the reader schema instead of re-scanning the target's
-/// `field_metadata` every record.
+/// Puts a Source's records onto its plan-time schema, so every downstream
+/// operator hits the `SharedStorage::ptr_eq` fast path on the first record.
+/// Used by the Source arm and by the fused consumers that own Source
+/// receivers directly.
 ///
-/// Aggregate-emitted synthetic CK columns are stamped at aggregate
-/// finalize, not at source ingest. The `$widened` sidecar is filled
-/// by `CoercingReader` from input-record keys, not by name-based
-/// mapping from the reader. `$source.file` and `$source.name` are
-/// stamped at ingest into the record's value vector directly, so
-/// they flow through canonicalize via the per-name copy loop in
-/// `canonicalize_to_source_schema` rather than this engine-stamp
-/// tail.
-pub(crate) fn build_engine_stamped_tail(target: &SharedStorage<Schema>) -> Vec<(usize, Box<str>)> {
-    (0..target.column_count())
-        .filter_map(|i| match target.field_metadata(i) {
-            Some(clinker_record::FieldMetadata::SourceCorrelation { source_field }) => {
-                Some((i, Box::<str>::from(source_field.as_ref())))
-            }
-            Some(clinker_record::FieldMetadata::AggregateGroupIndex { .. })
-            | Some(clinker_record::FieldMetadata::WidenedSidecar)
-            | Some(clinker_record::FieldMetadata::SourceFile)
-            | Some(clinker_record::FieldMetadata::SourceName)
-            | Some(clinker_record::FieldMetadata::SourceEventTime)
-            | Some(clinker_record::FieldMetadata::ReshapeAudit)
-            | None => None,
-        })
-        .collect()
+/// Target columns take the same-named value from the reader's record. Readers
+/// may be narrower (the extra target columns are engine-stamped) or wider
+/// (a composition-body port Source whose port schema is a subset of its
+/// parent's auto-widened schema; undeclared columns are not carried through).
+///
+/// Each `$ck.<field>` shadow column captures its user-declared field's value
+/// here, before any downstream Transform can rewrite it. Every other
+/// engine-stamped column was stamped at ingest or is filled by a later
+/// operator, so it copies by name, and is `Null` when the reader lacks it.
+pub(crate) struct SourceCanonicalizer {
+    /// `None` leaves records on their reader's schema.
+    target: Option<SharedStorage<Schema>>,
+    last: Option<ResolvedSourceColumns>,
 }
 
-/// Canonicalize a record produced by an ingest reader (or a body-
-/// port seeded record) onto a Source's plan-time `SharedStorage<Schema>` so
-/// every downstream operator hits the `SharedStorage::ptr_eq` fast path on the
-/// first record. Used by both the legacy Source dispatch arm and the
-/// `Merge.interleave` fusion that consumes Source receivers directly.
-///
-/// Build target-positional values by name lookup from the reader's
-/// record. Admits both narrower readers (extra target slots are
-/// engine-stamped — `$ck.<field>` filled by the snapshot stamp loop;
-/// `$widened` left `Null` when absent on the reader) and wider
-/// readers (e.g. composition-body port-sources whose port schema is
-/// a subset of the parent producer's auto_widen-extended schema —
-/// sidecar columns the body never declared simply do not get copied
-/// through).
-///
-/// The integrity contract: every user-declared column on the target
-/// appears under the same name on the reader, OR the target column
-/// is engine-stamped (filled here) or `$widened` (copied if reader
-/// has it, `Null` otherwise).
-pub(crate) fn canonicalize_to_source_schema(
-    r: &Record,
-    target: &SharedStorage<Schema>,
-    engine_stamped: &[(usize, Box<str>)],
-) -> Record {
-    if SharedStorage::ptr_eq(r.schema(), target) {
-        return r.clone();
+/// Where each target column comes from, for one reader schema.
+struct ResolvedSourceColumns {
+    /// Keeps the reader schema's address from being reused while pointer
+    /// identity is the cache key.
+    reader: SharedStorage<Schema>,
+    columns: Vec<ColumnOrigin>,
+}
+
+#[derive(Clone, Copy)]
+enum ColumnOrigin {
+    /// A later target column reads the same reader column.
+    Copied(usize),
+    /// No later target column reads this reader column.
+    Moved(usize),
+    Absent,
+}
+
+impl SourceCanonicalizer {
+    pub(crate) fn new(target: Option<SharedStorage<Schema>>) -> Self {
+        Self { target, last: None }
     }
-    let reader = r.schema();
-    let reader_vals = r.values();
-    let mut values: Vec<Value> = Vec::with_capacity(target.column_count());
-    for (target_idx, target_name) in target.columns().iter().enumerate() {
-        if let Some(src_idx) = reader.index(target_name) {
-            values.push(reader_vals[src_idx].clone());
-        } else {
-            debug_assert!(
-                target.field_metadata(target_idx).is_some(),
-                "target column {target_name:?} absent on reader and \
-                 not engine-stamped — reader: {:?}, target: {:?}",
-                reader.columns(),
-                target.columns(),
-            );
-            values.push(Value::Null);
+
+    /// `record` on the target schema, with its document context.
+    pub(crate) fn apply(&mut self, mut record: Record) -> Record {
+        let Some(target) = &self.target else {
+            return record;
+        };
+        if SharedStorage::ptr_eq(record.schema(), target) {
+            return record;
+        }
+        if !self
+            .last
+            .as_ref()
+            .is_some_and(|last| SharedStorage::ptr_eq(&last.reader, record.schema()))
+        {
+            self.last = None;
+        }
+        let resolved = self
+            .last
+            .get_or_insert_with(|| ResolvedSourceColumns::resolve(record.schema(), target));
+        // The row gets a fresh backing even when no column moves. This thread
+        // may hold rows up to the memory budget, and the allocator returns
+        // freed memory to the thread that allocated it: rows still backed by
+        // the reader thread would leave memory this thread's later stages
+        // could not reuse.
+        let values: Vec<Value> = resolved
+            .columns
+            .iter()
+            .map(|origin| match *origin {
+                ColumnOrigin::Copied(index) => record.values()[index].clone(),
+                ColumnOrigin::Moved(index) => record.take_value_at(index).unwrap_or(Value::Null),
+                ColumnOrigin::Absent => Value::Null,
+            })
+            .collect();
+        let mut out = Record::new(target.clone(), values);
+        // The record is the same document's row: carry its envelope context
+        // forward so `$doc.<section>.<field>` still resolves.
+        out.set_doc_ctx(record.doc_ctx().clone());
+        out
+    }
+}
+
+impl ResolvedSourceColumns {
+    fn resolve(reader: &SharedStorage<Schema>, target: &SharedStorage<Schema>) -> Self {
+        let sources: Vec<Option<usize>> = target
+            .columns()
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let metadata = target.field_metadata(index);
+                let named = reader.index(name);
+                debug_assert!(
+                    named.is_some() || metadata.is_some(),
+                    "target column {name:?} absent on reader and not engine-stamped — \
+                     reader: {:?}, target: {:?}",
+                    reader.columns(),
+                    target.columns(),
+                );
+                match metadata {
+                    Some(FieldMetadata::SourceCorrelation { source_field }) => {
+                        reader.index(source_field).or(named)
+                    }
+                    _ => named,
+                }
+            })
+            .collect();
+        let columns = sources
+            .iter()
+            .enumerate()
+            .map(|(index, source)| match source {
+                None => ColumnOrigin::Absent,
+                Some(column) if sources[index + 1..].contains(source) => {
+                    ColumnOrigin::Copied(*column)
+                }
+                Some(column) => ColumnOrigin::Moved(*column),
+            })
+            .collect();
+        Self {
+            reader: reader.clone(),
+            columns,
         }
     }
-    // Stamp the engine-stamped CK tail at ingest: each
-    // `$ck.<field>` slot captures the user-declared field's value
-    // here, before any downstream Transform can rewrite it. Frozen-
-    // identity semantics flow through the schema column for the
-    // rest of the DAG.
-    for (target_idx, source_field) in engine_stamped {
-        if let Some(src_idx) = reader.index(source_field) {
-            values[*target_idx] = reader_vals[src_idx].clone();
-        }
-    }
-    let mut out = Record::new(target.clone(), values);
-    // Canonicalization reshapes the schema but the record is the same
-    // document's row — carry its envelope context forward so
-    // `$doc.<section>.<field>` resolves on the canonicalized record.
-    out.set_doc_ctx(r.doc_ctx().clone());
-    out
 }
 
 /// Seed declared and channel-supplied `$source.<key>` defaults for
@@ -531,14 +562,12 @@ pub(crate) fn merge_fused_interleave(
     struct PredState {
         source_name_arc: Arc<str>,
         source_name_string: String,
-        source_schema: Option<SharedStorage<Schema>>,
-        engine_stamped: Vec<(usize, Box<str>)>,
+        canonicalizer: SourceCanonicalizer,
     }
 
     let mut states: Vec<PredState> = Vec::with_capacity(sorted_preds.len());
-    let mut receivers: Vec<
-        Option<crossbeam_channel::Receiver<crate::executor::source_stream::SourceStreamEvent>>,
-    > = Vec::with_capacity(sorted_preds.len());
+    let mut receivers: Vec<Option<crate::executor::source_stream::SourceReceiver>> =
+        Vec::with_capacity(sorted_preds.len());
     for pred in sorted_preds {
         let PlanNode::Source { name, .. } = &current_dag.graph[*pred] else {
             return Err(PipelineError::PlanMismatch {
@@ -561,16 +590,12 @@ pub(crate) fn merge_fused_interleave(
                      receiver in ctx.source_records — Source arm already consumed it?",
                     ),
                 })?;
-        let source_schema = current_dag.graph[*pred].stored_output_schema().cloned();
-        let engine_stamped: Vec<(usize, Box<str>)> = source_schema
-            .as_ref()
-            .map(build_engine_stamped_tail)
-            .unwrap_or_default();
         states.push(PredState {
             source_name_arc: Arc::from(ctx.qualified_node_name(name).into_owned()),
             source_name_string: name.clone(),
-            source_schema,
-            engine_stamped,
+            canonicalizer: SourceCanonicalizer::new(
+                current_dag.graph[*pred].stored_output_schema().cloned(),
+            ),
         });
         receivers.push(Some(rx));
     }
@@ -623,10 +648,10 @@ pub(crate) fn merge_fused_interleave(
             };
             handoff.charge.charge_and_route(
                 batch,
-                |event: crate::executor::stream_event::StreamEvent| {
+                |events: Vec<crate::executor::stream_event::StreamEvent>| {
                     handoff
                         .sender
-                        .send(crate::executor::stream_hop::HopMessage::Event(event))
+                        .send(crate::executor::stream_hop::HopMessage::Events(events))
                         .map_err(|_| PipelineError::Internal {
                             op: "executor",
                             node: merge_name.to_string(),
@@ -667,45 +692,56 @@ pub(crate) fn merge_fused_interleave(
                 cursor = cursor.wrapping_add(1);
                 s
             };
-            let mut sel = crossbeam_channel::Select::new();
-            // Map each registered select operation index back to its
-            // predecessor index.
-            let mut op_to_pred: Vec<usize> = Vec::with_capacity(n);
-            for offset in 0..n {
-                let i = (start + offset) % n;
-                if let Some(rx) = receivers[i].as_ref() {
-                    sel.recv(rx);
-                    op_to_pred.push(i);
+            // Finish the runs already received, one record per Source in
+            // turn, before waiting on any channel.
+            let received = (0..n).map(|offset| (start + offset) % n).find_map(|i| {
+                let event = receivers[i].as_ref()?.next_received()?;
+                Some((i, event))
+            });
+            let (i, item) = if let Some((i, event)) = received {
+                (i, Some(event))
+            } else {
+                let mut sel = crossbeam_channel::Select::new();
+                // Map each registered select operation index back to its
+                // predecessor index.
+                let mut op_to_pred: Vec<usize> = Vec::with_capacity(n);
+                for offset in 0..n {
+                    let i = (start + offset) % n;
+                    if let Some(rx) = receivers[i].as_ref() {
+                        sel.recv(rx.channel());
+                        op_to_pred.push(i);
+                    }
                 }
-            }
-            if op_to_pred.is_empty() {
-                // Every source closed.
-                break;
-            }
-            // Publish the staged tail before blocking. This loop has no
-            // record-count boundary of its own, so without this a fused
-            // interleave over several sources would report a frozen count for
-            // its whole run and jump only as each source closed — the stalled
-            // reading this counter exists to rule out.
-            let oper = match sel.try_select() {
-                Ok(ready) => ready,
-                Err(_) => {
-                    publish_record_progress(ctx);
-                    sel.select()
+                if op_to_pred.is_empty() {
+                    // Every source closed.
+                    break;
                 }
+                // Publish the staged tail before blocking. This loop has no
+                // record-count boundary of its own, so without this a fused
+                // interleave over several sources would report a frozen count for
+                // its whole run and jump only as each source closed — the stalled
+                // reading this counter exists to rule out.
+                let oper = match sel.try_select() {
+                    Ok(ready) => ready,
+                    Err(_) => {
+                        publish_record_progress(ctx);
+                        sel.select()
+                    }
+                };
+                let op_index = oper.index();
+                let i = op_to_pred[op_index];
+                // Complete the chosen operation on its receiver. `Err(RecvError)`
+                // means that source's channel disconnected (all senders dropped);
+                // `ok()` hands it to `consume_source_event` as `None`, a failure.
+                let receiver = receivers[i]
+                    .as_ref()
+                    .expect("select op_index maps to an active receiver");
+                let item = oper
+                    .recv(receiver.channel())
+                    .ok()
+                    .and_then(|message| receiver.unpack(message));
+                (i, item)
             };
-            let op_index = oper.index();
-            let i = op_to_pred[op_index];
-            // Complete the chosen operation on its receiver. `Err(RecvError)`
-            // means that source's channel disconnected (all senders dropped);
-            // `ok()` hands it to `consume_source_event` as `None`, a failure.
-            let item: Option<crate::executor::source_stream::SourceStreamEvent> = oper
-                .recv(
-                    receivers[i]
-                        .as_ref()
-                        .expect("select op_index maps to an active receiver"),
-                )
-                .ok();
             // A document-boundary punctuation off a Source channel is collected
             // for the close-time reconcile rather than forwarded inline; only
             // records flow into the per-record pipeline below.
@@ -738,13 +774,8 @@ pub(crate) fn merge_fused_interleave(
             };
             match item {
                 Some((record, rn)) => {
-                    let state = &states[i];
-                    let mut rec = match state.source_schema.as_ref() {
-                        Some(target) => {
-                            canonicalize_to_source_schema(&record, target, &state.engine_stamped)
-                        }
-                        None => record,
-                    };
+                    let state = &mut states[i];
+                    let mut rec = state.canonicalizer.apply(record);
                     if has_record_seed {
                         rec.seed_record_vars(ctx.record_var_seed);
                     }
@@ -767,8 +798,7 @@ pub(crate) fn merge_fused_interleave(
                             &state.source_name_string,
                         )?;
                         let doc_ctx = rec.doc_ctx().clone();
-                        let values = rec.values().to_vec();
-                        rec = Record::new(merge_schema.clone(), values);
+                        rec = Record::new(merge_schema.clone(), rec.into_values());
                         rec.set_doc_ctx(doc_ctx);
                     }
                     match stream_batch.as_mut() {
@@ -966,17 +996,8 @@ pub(crate) fn transform_fused_consume(
     };
     let source_name_owned = source_name.clone();
 
-    let source_schema = current_dag.graph[pred_idx].stored_output_schema().cloned();
-    let engine_stamped: Vec<(usize, Box<str>)> = source_schema
-        .as_ref()
-        .map(build_engine_stamped_tail)
-        .unwrap_or_default();
-    let canonicalize = |r: &Record| -> Record {
-        match source_schema.as_ref() {
-            Some(target) => canonicalize_to_source_schema(r, target, &engine_stamped),
-            None => r.clone(),
-        }
-    };
+    let mut canonicalizer =
+        SourceCanonicalizer::new(current_dag.graph[pred_idx].stored_output_schema().cloned());
 
     // The typed program + fan-out ceiling come off the `PlanNode::Transform`
     // payload. `None` is the defensive pass-through (a node that did not lower
@@ -992,7 +1013,7 @@ pub(crate) fn transform_fused_consume(
     let expected_input = current_dag.graph[node_idx]
         .expected_input_schema_in(current_dag)
         .cloned();
-    let output_schema = current_dag.graph[node_idx].stored_output_schema().cloned();
+    let mut layout = crate::executor::EmittedLayout::default();
     // Per-Transform-resolved streaming batch size. The fused loop drives
     // emitted records through an `EventBatcher` of this size, bounding the
     // in-flight working set to one batch before each flush. Resolved
@@ -1116,8 +1137,8 @@ pub(crate) fn transform_fused_consume(
                 // rather than silently dropping the record.
                 return charge.charge_and_route(
                     batch,
-                    |event: crate::executor::stream_event::StreamEvent| {
-                        tx.send(crate::executor::stream_hop::HopMessage::Event(event))
+                    |events: Vec<crate::executor::stream_event::StreamEvent>| {
+                        tx.send(crate::executor::stream_hop::HopMessage::Events(events))
                             .map_err(|_| PipelineError::Internal {
                                 op: "executor",
                                 node: String::from("fused-transform-stream"),
@@ -1202,7 +1223,7 @@ pub(crate) fn transform_fused_consume(
                 }
             };
             last_file = source_file_arc_of(&record);
-            let mut rec = canonicalize(&record);
+            let mut rec = canonicalizer.apply(record);
             if has_record_seed {
                 rec.seed_record_vars(ctx.record_var_seed);
             }
@@ -1274,13 +1295,9 @@ pub(crate) fn transform_fused_consume(
                     source_name: rec_source_name_arc,
                     doc_ctx: rec_doc_ctx,
                 };
-                let target_schema = output_schema
-                    .as_ref()
-                    .cloned()
-                    .unwrap_or_else(|| rec.schema().clone());
                 let eval_result = {
                     let _guard = ctx.transform_timer.guard();
-                    evaluate_single_transform(&rec, name, evaluator, &eval_ctx, &target_schema)
+                    evaluate_single_transform(&rec, name, evaluator, &eval_ctx, &mut layout)
                 };
                 match eval_result {
                     Ok(records) => {

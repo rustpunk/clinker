@@ -27,6 +27,13 @@ fn pipeline(streaming: bool) -> String {
         ""
     };
     let input = if streaming { "pass" } else { "events" };
+    // `$source.count` is known only once the Source has ended, so an
+    // Aggregate reading it takes its input as a finished buffer.
+    let total = if streaming {
+        ""
+    } else {
+        "        emit total = max($source.count)\n"
+    };
     format!(
         r#"
 pipeline:
@@ -52,7 +59,7 @@ nodes:
         emit k = k
         emit n = count(*)
         emit checksum = sum(1) + sum(2) + sum(3) + sum(4) + sum(5) + sum(6) + sum(7) + sum(8)
-  - type: sink
+{total}  - type: sink
     name: out
     input: by_key
     config:
@@ -198,10 +205,12 @@ fn successful_aggregate_spills_keep_every_group_on_both_ingest_paths() {
         assert_eq!(report.counters.total_count as usize, ROWS);
         assert_eq!(report.counters.dlq_count, 0);
         let (header, body) = output.split_once('\n').unwrap();
-        assert_eq!(header, "k,n,checksum");
+        let total = if streaming { "" } else { ",4000" };
+        let total_column = if streaming { "" } else { ",total" };
+        assert_eq!(header, format!("k,n,checksum{total_column}"));
         let mut actual: Vec<_> = body.lines().collect();
         actual.sort_unstable();
-        let mut expected: Vec<_> = (0..ROWS).map(|i| format!("{i},1,36")).collect();
+        let mut expected: Vec<_> = (0..ROWS).map(|i| format!("{i},1,36{total}")).collect();
         expected.sort_unstable();
         assert_eq!(actual, expected, "each accepted key appears exactly once");
         let mut ample_rows: Vec<_> = ample_output.lines().skip(1).collect();

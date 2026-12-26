@@ -85,9 +85,7 @@ pub struct OutputMapping {
     /// metadata on the public [`MappingEntry`] API or the runtime plan.
     entry_lines: Vec<u32>,
     /// Every source column some entry reads. Lets the projection pass answer
-    /// "has this column already been placed?" in O(1) per column with no
-    /// per-record allocation, which is what keeps the unlisted-column append
-    /// off the record-rate allocation path.
+    /// "has this column already been placed?" in O(1) per column.
     claimed: HashSet<Box<str>>,
     /// Every name some entry writes. The unlisted-column append consults it so
     /// a passthrough column cannot land under a name the block already
@@ -95,13 +93,6 @@ pub struct OutputMapping {
     /// through `Record::get`, which would serve the passthrough's value under
     /// the renamed column's header.
     claimed_outputs: HashSet<Box<str>>,
-    /// Per entry, whether it is the LAST one reading its source column. The
-    /// projection pass moves the value out of the gathered field map for a last
-    /// reader and clones only for the rare source feeding two output columns,
-    /// so the common path copies no `Value` per record.
-    ///
-    /// Parallel to `entries`; indexed by entry position.
-    last_reader: Vec<bool>,
     /// Capture slot for the superseded map form, read by the **E364** gate and
     /// by nothing else — the same device the retired `array_paths:` key uses.
     ///
@@ -119,8 +110,8 @@ pub struct OutputMapping {
 }
 
 impl OutputMapping {
-    /// Build from an ordered entry list, deriving the claimed-source,
-    /// claimed-output, and last-reader indexes.
+    /// Build from an ordered entry list, deriving the claimed-source
+    /// and claimed-output indexes.
     ///
     /// Accepts duplicate output names and an empty list: rejecting either is a
     /// plan-time diagnostic (**E364**). Programmatic construction has no source
@@ -135,19 +126,11 @@ impl OutputMapping {
             .iter()
             .map(|e| Box::<str>::from(e.output.as_str()))
             .collect();
-        // Walk backwards so the FIRST time a source is seen from the end is its
-        // last reader in declaration order.
-        let mut seen: HashSet<&str> = HashSet::with_capacity(entries.len());
-        let mut last_reader = vec![false; entries.len()];
-        for (i, entry) in entries.iter().enumerate().rev() {
-            last_reader[i] = seen.insert(entry.source.as_str());
-        }
         Self {
             entry_lines: vec![0; entries.len()],
             entries,
             claimed,
             claimed_outputs,
-            last_reader,
             legacy_map: Vec::new(),
             map_form: false,
         }
@@ -190,12 +173,6 @@ impl OutputMapping {
     /// that name must not be appended alongside it.
     pub fn claims_output(&self, column: &str) -> bool {
         self.claimed_outputs.contains(column)
-    }
-
-    /// Whether the entry at `index` is the last one reading its source column,
-    /// and may therefore take the value rather than copy it.
-    pub fn is_last_reader(&self, index: usize) -> bool {
-        self.last_reader.get(index).copied().unwrap_or(true)
     }
 
     /// Output names that appear more than once, in first-duplicate order.

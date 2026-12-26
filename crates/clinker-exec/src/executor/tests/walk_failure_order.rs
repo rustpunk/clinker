@@ -507,8 +507,9 @@ fn first_difference(written: &str, expected: &str) -> Option<String> {
     ))
 }
 
-/// The nodes `first`, then one Source -> Sink branch per name in
-/// `buffered`, each Sink buffered (fed by its Source, not streamed).
+/// The nodes `first`, then one Source -> Aggregate -> Sink branch per name in
+/// `buffered`, each Sink buffered (a hash Aggregate's groups
+/// are all held before any is passed on).
 fn buffered_branches(name: &str, first: &str, buffered: &[&str]) -> String {
     let mut nodes = String::new();
     for branch in buffered {
@@ -522,9 +523,15 @@ fn buffered_branches(name: &str, first: &str, buffered: &[&str]) -> String {
     path: src_{branch}.csv
     schema:
       - {{ name: id, type: string }}
+- type: aggregate
+  name: by_{branch}
+  input: src_{branch}
+  config:
+    group_by: [id]
+    cxl: 'emit id = id'
 - type: sink
   name: {branch}_out
-  input: src_{branch}
+  input: by_{branch}
   config:
     name: {branch}_out
     type: csv
@@ -557,7 +564,7 @@ fn converting_chain_nodes() -> &'static str {
     &CONVERTING_CHAIN[at + "nodes:".len()..]
 }
 
-/// Two independent branches: a buffered Sink `a_out` fed by its own Source,
+/// Two independent branches: a buffered Sink `a_out` fed from its own Source,
 /// whose writer refuses its bytes, and the converting chain, whose Transform
 /// fails on row 5,001. With no memory estimates the scheduler takes the
 /// runnable step that comes first in the plan's topological order, which

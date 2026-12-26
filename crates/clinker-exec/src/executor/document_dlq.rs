@@ -1692,8 +1692,10 @@ pub(crate) struct DocumentDlqDriver<'cfg> {
     arbitrator: Arc<crate::pipeline::memory::MemoryArbitrator>,
     ok_count: u64,
     records_written: u64,
+    undelivered: crate::executor::undelivered_rows::UndeliveredRows,
     structured_guard: StructuredOutputDocumentGuard,
     writer_boundary: OrderedWriterBoundary,
+    projection: crate::projection::ProjectionCache,
 }
 
 impl<'cfg> DocumentDlqDriver<'cfg> {
@@ -1727,9 +1729,11 @@ impl<'cfg> DocumentDlqDriver<'cfg> {
             writer: None,
             arbitrator: Arc::clone(&ctx.memory_budget),
             ok_count: 0,
+            undelivered: Default::default(),
             records_written: 0,
             structured_guard: StructuredOutputDocumentGuard::new(&out_cfg.format),
             writer_boundary,
+            projection: crate::projection::ProjectionCache::default(),
         }
     }
 
@@ -1864,12 +1868,15 @@ impl<'cfg> DocumentDlqDriver<'cfg> {
                             self.out_cfg,
                             self.cxl_emit_names.as_deref(),
                             Some(probe),
+                            &mut self.projection,
                         )
                     }
-                    None => crate::projection::project_output_from_record(
+                    None => crate::projection::project_output_probed(
                         &record,
                         self.out_cfg,
                         self.cxl_emit_names.as_deref(),
+                        None,
+                        &mut self.projection,
                     ),
                 };
                 let prior_errors = ctx.output_errors.len();
@@ -1877,10 +1884,7 @@ impl<'cfg> DocumentDlqDriver<'cfg> {
                 if ctx.output_errors.len() != prior_errors {
                     break;
                 }
-                if ctx.ok_source_rows.insert(source_row) {
-                    self.ok_count += 1;
-                }
-                self.records_written += 1;
+                self.count_accepted(ctx, source_row);
             }
             Ok(())
         })();
@@ -1921,20 +1925,34 @@ impl<'cfg> DocumentDlqDriver<'cfg> {
                     self.out_cfg,
                     self.cxl_emit_names.as_deref(),
                     Some(probe),
+                    &mut self.projection,
                 )
             }
-            None => crate::projection::project_output_from_record(
+            None => crate::projection::project_output_probed(
                 &record,
                 self.out_cfg,
                 self.cxl_emit_names.as_deref(),
+                None,
+                &mut self.projection,
             ),
         };
-        if ctx.ok_source_rows.insert(source_row) {
-            self.ok_count += 1;
-        }
-        self.records_written += 1;
+        let prior_errors = ctx.output_errors.len();
         self.write_projected(ctx, std::slice::from_ref(&projected));
+        if ctx.output_errors.len() == prior_errors {
+            self.count_accepted(ctx, source_row);
+        }
         Ok(())
+    }
+
+    /// Count `source_row` once its writer has delivered it, with every earlier
+    /// row that delivery settled.
+    fn count_accepted(&mut self, ctx: &mut ExecutorContext<'_>, source_row: SourceRowId) {
+        let (ok_count, records_written) = (&mut self.ok_count, &mut self.records_written);
+        self.undelivered
+            .accept(source_row, self.writer.as_ref(), |row| {
+                *ok_count += u64::from(ctx.ok_source_rows.insert(row));
+                *records_written += 1;
+            });
     }
 
     /// Write a batch of already-projected records through this Output's
@@ -2110,6 +2128,11 @@ impl<'cfg> DocumentDlqDriver<'cfg> {
             if let Err(e) = flush_result {
                 ctx.output_errors.push(e.into());
             }
+            let (ok_count, records_written) = (&mut self.ok_count, &mut self.records_written);
+            self.undelivered.settle(Some(&writer), |row| {
+                *ok_count += u64::from(ctx.ok_source_rows.insert(row));
+                *records_written += 1;
+            });
         }
         ctx.counters.ok_count += self.ok_count;
         ctx.counters.records_written += self.records_written;

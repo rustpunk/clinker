@@ -299,7 +299,7 @@ where
     let expected_input = current_dag.graph[node_idx]
         .expected_input_schema_in(current_dag)
         .cloned();
-    let output_schema = current_dag.graph[node_idx].stored_output_schema().cloned();
+    let mut layout = super::EmittedLayout::default();
     let upstream_name = current_dag
         .graph
         .neighbors_directed(node_idx, Direction::Incoming)
@@ -403,10 +403,6 @@ where
             // typechecked against.
             signals.fire_per_record(&record, &eval_ctx);
 
-            let target_schema = output_schema
-                .as_ref()
-                .cloned()
-                .unwrap_or_else(|| record.schema().clone());
             let eval_result = {
                 let _guard = ctx.transform_timer.guard();
                 if let Some(idx_num) = window_index {
@@ -449,15 +445,10 @@ where
                             runtime,
                             record_pos,
                         },
+                        &mut layout,
                     )
                 } else {
-                    evaluate_single_transform(
-                        &record,
-                        name,
-                        &mut evaluator,
-                        &eval_ctx,
-                        &target_schema,
-                    )
+                    evaluate_single_transform(&record, name, &mut evaluator, &eval_ctx, &mut layout)
                 }
             };
             match eval_result {

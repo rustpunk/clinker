@@ -248,6 +248,34 @@ pub struct CoercingReader {
     /// Optional authoring-only sink for the canonical string-to-schema numeric
     /// boundary. It is invoked synchronously per scalar and retains no records.
     numeric_observer: Option<NumericObserver>,
+    /// The admitted CSV path's column lookups for the last input schema.
+    csv_layout: Option<CsvInputLayout>,
+    /// The admitted CSV path's decision buffer, kept between rows.
+    csv_conversions: Option<CsvConversions>,
+}
+
+/// Where the admitted CSV path reads each declared column from, for one input
+/// schema.
+struct CsvInputLayout {
+    /// Keeps the input schema's address from being reused while pointer
+    /// identity is the cache key.
+    input: SharedStorage<Schema>,
+    /// Per declared output column, its input column if the input has one.
+    columns: Vec<Option<CsvInputColumn>>,
+    /// Input columns the declaration does not name, in input order.
+    undeclared: Vec<usize>,
+    /// The input has exactly the declared columns, in declared order.
+    same_columns: bool,
+}
+
+/// One row's conversion decisions, with each column's `long_unique` hint.
+type CsvConversions = clinker_format::reserved::ReservedVec<(CsvConversion, bool)>;
+
+#[derive(Clone, Copy)]
+struct CsvInputColumn {
+    slot: usize,
+    /// A later declared column reads the same input column.
+    read_again: bool,
 }
 
 enum CoercionMode {
@@ -551,6 +579,8 @@ impl CoercingReader {
             policy,
             source_name: source_name.into(),
             numeric_observer,
+            csv_layout: None,
+            csv_conversions: None,
         })
     }
 
@@ -573,38 +603,72 @@ impl CoercingReader {
         }
     }
 
+    /// Match `input`'s columns to this reader's declaration and apply the
+    /// undeclared-field policy to the rest.
+    fn resolve_csv_layout(
+        &self,
+        input: &SharedStorage<Schema>,
+    ) -> Result<CsvInputLayout, FormatError> {
+        let mut undeclared = Vec::new();
+        for (slot, name) in input.columns().iter().enumerate() {
+            let name = name.as_str();
+            if self.declared_names.contains(name) {
+                continue;
+            }
+            if let Some(physical) = self.aliased_exposed.get(name) {
+                return Err(FormatError::AliasNameCollision {
+                    source: self.source_name.to_string(),
+                    exposed: name.to_string(),
+                    physical: physical.to_string(),
+                });
+            }
+            if matches!(self.policy, OnUnmapped::Reject) {
+                return Err(FormatError::UndeclaredField {
+                    source: self.source_name.to_string(),
+                    field: name.to_string(),
+                });
+            }
+            undeclared.push(slot);
+        }
+        let count = self
+            .widened_idx
+            .unwrap_or(self.output_schema.column_count());
+        let columns: Vec<_> = (0..count)
+            .map(|index| {
+                let physical = self.physical_name(index);
+                input.index(physical).map(|slot| CsvInputColumn {
+                    slot,
+                    read_again: (index + 1..count)
+                        .any(|later| self.physical_name(later) == physical),
+                })
+            })
+            .collect();
+        Ok(CsvInputLayout {
+            input: input.clone(),
+            same_columns: input.column_count() == count
+                && columns.iter().enumerate().all(|(index, column)| {
+                    column.is_some_and(|column| column.slot == index && !column.read_again)
+                }),
+            columns,
+            undeclared,
+        })
+    }
+
     /// Validate the entire row before extracting any value. A malformed later
     /// field therefore returns the intact original row to the ordinary DLQ.
     fn reproject_csv_admitted(
         &self,
         mut record: Record,
+        layout: &CsvInputLayout,
+        pending: &mut CsvConversions,
         scope: &AllocationScope,
     ) -> Result<Record, FormatError> {
         scope.check_cancelled()?;
-        for (name, _) in record.iter_all_fields() {
-            if !self.declared_names.contains(name) {
-                if let Some(physical) = self.aliased_exposed.get(name) {
-                    return Err(FormatError::AliasNameCollision {
-                        source: self.source_name.to_string(),
-                        exposed: name.to_string(),
-                        physical: physical.to_string(),
-                    });
-                }
-                if matches!(self.policy, OnUnmapped::Reject) {
-                    return Err(FormatError::UndeclaredField {
-                        source: self.source_name.to_string(),
-                        field: name.to_string(),
-                    });
-                }
-            }
-        }
-        let count = self
-            .widened_idx
-            .unwrap_or(self.output_schema.column_count());
+        let count = layout.columns.len();
         // Stage only conversion decisions and scalar results. Identity cases
         // borrow the input during validation and move it after all fields pass.
         // The temporary decision vectors are themselves admitted before growth.
-        let mut pending = clinker_format::reserved::ReservedVec::new(scope.clone());
+        pending.clear();
         pending.reserve_exact(count)?;
         let active_reader_proofs = self
             .multi_record_proofs
@@ -612,8 +676,8 @@ impl CoercingReader {
             .map(|proofs| proofs.active_columns(&record))
             .transpose()?;
         for index in 0..count {
-            let raw = record
-                .get(self.physical_name(index))
+            let raw = layout.columns[index]
+                .map(|column| &record.values()[column.slot])
                 .unwrap_or(&Value::Null);
             let name = self.output_schema.columns()[index].as_str();
             let local_proof = active_reader_proofs.and_then(|proofs| proofs.get(name));
@@ -676,64 +740,61 @@ impl CoercingReader {
             };
             pending.push((plan, long_unique))?;
         }
-        let mut values = OwnedValues::try_with_capacity(self.output_schema.column_count(), scope)?;
-        for index in 0..count {
-            let physical = self.physical_name(index);
-            let raw = match record.schema().index(physical) {
-                Some(slot)
-                    if (index + 1..count).any(|later| self.physical_name(later) == physical) =>
-                {
-                    // Multiple declarations may consume the same physical slot.
-                    // Each necessary independent copy is admitted recursively;
-                    // the final consumer moves the original allocation owners.
-                    copy_csv_value(&record.values()[slot], scope)?
-                }
-                Some(slot) => record.take_value_at(slot).unwrap_or(Value::Null),
-                None => Value::Null,
-            };
-            let (plan, long_unique) = std::mem::replace(
-                &mut pending.as_mut_slice()[index],
-                (CsvConversion::Original, false),
-            );
+        let finish = |(plan, long_unique): (CsvConversion, bool), raw: Value| {
             let value = plan.finish(raw, scope)?;
-            let value = if long_unique {
-                unique_csv_value(value, scope)?
+            if long_unique {
+                unique_csv_value(value, scope)
             } else {
-                value
-            };
-            values.try_push(value, scope).map_err(|(error, _)| error)?;
-        }
-        if self.widened_idx.is_some() {
-            let extra_count = record
-                .schema()
-                .columns()
-                .iter()
-                .filter(|name| !self.declared_names.contains(name.as_str()))
-                .count();
-            let sidecar = if extra_count == 0 {
-                Value::Null
-            } else {
-                let mut map = OwnedMap::try_with_capacity(extra_count, scope)?;
-                for index in 0..record.field_count() {
-                    let name = record.schema().columns()[index].as_str();
-                    if !self.declared_names.contains(name) {
-                        let key = OwnedKey::try_new(name, scope)?;
-                        let value = record.take_value_at(index).unwrap_or(Value::Null);
-                        map.try_insert(key, value, scope)
-                            .map_err(|(error, _, _)| error)?;
-                    }
-                }
-                Value::Map(map)
-            };
+                Ok(value)
+            }
+        };
+        let doc_ctx = record.doc_ctx().clone();
+        let decisions = pending
+            .as_mut_slice()
+            .iter_mut()
+            .map(|decision| std::mem::replace(decision, (CsvConversion::Original, false)));
+        let values = if layout.same_columns {
+            // Every value stays in its slot, so the row keeps its backing.
+            let mut values = record.into_owned_values();
+            for (slot, decision) in values.as_mut_slice().iter_mut().zip(decisions) {
+                *slot = finish(decision, std::mem::replace(slot, Value::Null))?;
+            }
+            if self.widened_idx.is_some() {
+                values
+                    .try_push(Value::Null, scope)
+                    .map_err(|(error, _)| error)?;
+            }
             values
-                .try_push(sidecar, scope)
-                .map_err(|(error, _)| error)?;
-        }
+        } else {
+            let mut values =
+                OwnedValues::try_with_capacity(self.output_schema.column_count(), scope)?;
+            for (column, decision) in layout.columns.iter().zip(decisions) {
+                let raw = match *column {
+                    Some(column) if column.read_again => {
+                        // Multiple declarations may consume the same physical slot.
+                        // Each necessary independent copy is admitted recursively;
+                        // the final consumer moves the original allocation owners.
+                        copy_csv_value(&record.values()[column.slot], scope)?
+                    }
+                    Some(column) => record.take_value_at(column.slot).unwrap_or(Value::Null),
+                    None => Value::Null,
+                };
+                values
+                    .try_push(finish(decision, raw)?, scope)
+                    .map_err(|(error, _)| error)?;
+            }
+            if self.widened_idx.is_some() {
+                values
+                    .try_push(undeclared_csv_fields(&mut record, layout, scope)?, scope)
+                    .map_err(|(error, _)| error)?;
+            }
+            values
+        };
         let mut projected =
             Record::from_owned_values(self.output_schema.clone(), values).map_err(|_| {
                 FormatError::SchemaInference("CSV projection width invariant violated".into())
             })?;
-        projected.set_doc_ctx(record.doc_ctx().clone());
+        projected.set_doc_ctx(doc_ctx);
         Ok(projected)
     }
 
@@ -940,13 +1001,24 @@ impl FormatReader for CoercingReader {
         if let Some(scope) = &self.allocation {
             scope.check_cancelled()?;
         }
-        match self.inner.next_record()? {
-            Some(record) => Ok(Some(match &self.allocation {
-                Some(scope) => self.reproject_csv_admitted(record, scope)?,
-                None => self.reproject(&record)?,
-            })),
-            None => Ok(None),
-        }
+        let Some(record) = self.inner.next_record()? else {
+            return Ok(None);
+        };
+        let Some(scope) = &self.allocation else {
+            return self.reproject(&record).map(Some);
+        };
+        let layout = match self.csv_layout.take() {
+            Some(layout) if SharedStorage::ptr_eq(&layout.input, record.schema()) => layout,
+            _ => self.resolve_csv_layout(record.schema())?,
+        };
+        let mut conversions = self
+            .csv_conversions
+            .take()
+            .unwrap_or_else(|| CsvConversions::new(scope.clone()));
+        let projected = self.reproject_csv_admitted(record, &layout, &mut conversions, scope);
+        self.csv_layout = Some(layout);
+        self.csv_conversions = Some(conversions);
+        projected.map(Some)
     }
 
     fn current_source_file(&self) -> Option<&Arc<str>> {
@@ -1066,6 +1138,25 @@ impl CsvConversion {
 /// Apply a column's text storage policy to every leaf, including repeated and
 /// JSON-nested values. Arrays keep their original slot owner; map keys move
 /// unchanged into independently admitted replacement table backing.
+/// The `$widened` sidecar: every undeclared input field, or null without one.
+fn undeclared_csv_fields(
+    record: &mut Record,
+    layout: &CsvInputLayout,
+    scope: &AllocationScope,
+) -> Result<Value, FormatError> {
+    if layout.undeclared.is_empty() {
+        return Ok(Value::Null);
+    }
+    let mut map = OwnedMap::try_with_capacity(layout.undeclared.len(), scope)?;
+    for &slot in &layout.undeclared {
+        let key = OwnedKey::try_new(layout.input.columns()[slot].as_str(), scope)?;
+        let value = record.take_value_at(slot).unwrap_or(Value::Null);
+        map.try_insert(key, value, scope)
+            .map_err(|(error, _, _)| error)?;
+    }
+    Ok(Value::Map(map))
+}
+
 fn unique_csv_value(value: Value, scope: &AllocationScope) -> Result<Value, FormatError> {
     Ok(match value {
         Value::String(text) => Value::String(FieldStr::try_new_unique(text.as_str(), scope)?),

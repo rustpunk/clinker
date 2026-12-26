@@ -7,6 +7,7 @@ use super::{
     Cut, Error, Event, Observations, Operation, PlanNode, Recorder, Resources, RunPolicy, Snapshot,
 };
 use crate::executor::{
+    EmittedLayout,
     route_dispatch::RouteDispatch,
     schema_check::check_input_schema,
     transform::{TransformOutput, bind_transform, evaluate_single_transform},
@@ -79,6 +80,7 @@ enum Operator<'a> {
         name: &'a str,
         schema: &'a SharedStorage<Schema>,
         evaluator: Box<ProgramEvaluator>,
+        layout: EmittedLayout,
     },
 }
 
@@ -272,6 +274,7 @@ impl<'plan> Recorder<'plan, '_> {
                     name,
                     schema: output_schema,
                     evaluator: Box::new(bind_transform(payload, false)),
+                    layout: EmittedLayout::default(),
                 },
                 _ => return Err(Error::Unsupported),
             });
@@ -452,9 +455,10 @@ impl<'plan> Recorder<'plan, '_> {
                 },
                 Operator::Transform {
                     name,
-                    schema,
                     evaluator,
-                } => match evaluate_single_transform(&record, name, evaluator, &ctx, schema) {
+                    layout,
+                    ..
+                } => match evaluate_single_transform(&record, name, evaluator, &ctx, layout) {
                     Ok(outputs) => {
                         if matches!(outputs.as_slice(), [(_, Err(SkipReason::Filtered))]) {
                             self.record_event(

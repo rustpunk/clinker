@@ -257,9 +257,22 @@ where
             };
             match route_result {
                 Ok(targets) => {
+                    // A record reaching one branch, the usual case, moves
+                    // there; only a further branch costs a copy.
+                    let mut unplaced = Some(record);
+                    let mut remaining = targets
+                        .iter()
+                        .filter(|target| branch_records.contains_key(target.as_str()))
+                        .count();
                     for target in &targets {
                         if let Some(buf) = branch_records.get_mut(target.as_str()) {
-                            buf.push((record.clone(), rn));
+                            remaining -= 1;
+                            let placed = if remaining == 0 {
+                                unplaced.take()
+                            } else {
+                                unplaced.clone()
+                            };
+                            buf.extend(placed.map(|record| (record, rn)));
                             records_out = records_out.saturating_add(1);
                         }
                     }
@@ -360,10 +373,22 @@ where
         // Distinct branches whose records feed a predecessor-slot reader, admitted
         // last into this Route's own per-branch slots.
         let mut pred_branches: Vec<String> = Vec::new();
+        // The last reader of a branch takes its records, so a branch with one
+        // reader is never held twice. Predecessor-slot readers share one slot
+        // admitted after this loop, which makes that slot the last reader.
+        let mut last_reader: HashMap<String, petgraph::graph::EdgeIndex> = HashMap::new();
+        for (branch, _, edge_id) in &outgoing {
+            last_reader.insert(branch.clone(), *edge_id);
+        }
+        for (branch, succ_idx, _) in &outgoing {
+            if !crosses_into_deferred_consumer(current_dag, node_idx, *succ_idx)
+                && reads_predecessor_slot(&current_dag.graph[*succ_idx])
+            {
+                last_reader.remove(branch);
+            }
+        }
         for (branch, succ_idx, edge_id) in outgoing {
-            // Borrow the branch's record set; it is cloned only at the own-slot
-            // admit below (a predecessor-slot reader re-reads it in the second loop
-            // instead), so a non-crossing Merge/Combine branch costs no clone here.
+            let is_last = last_reader.get(&branch) == Some(&edge_id);
             let records: &[(Record, crate::executor::stream_event::SourceRowId)] =
                 branch_records.get(&branch).map_or(&[], |v| v.as_slice());
             if crosses_into_deferred_consumer(current_dag, node_idx, succ_idx) {
@@ -378,11 +403,16 @@ where
                     pred_branches.push(branch);
                 }
             } else {
+                let records = if is_last {
+                    branch_records.remove(&branch).unwrap_or_default()
+                } else {
+                    records.to_vec()
+                };
                 admit_node_buffer_with_readers(
                     ctx,
                     name,
                     succ_idx,
-                    records.to_vec(),
+                    records,
                     input_puncts.clone(),
                     node_buffer_spill_allowed(current_dag, succ_idx),
                     1,
@@ -391,7 +421,7 @@ where
         }
         let spill_allowed = node_buffer_spill_allowed(current_dag, node_idx);
         for branch in pred_branches {
-            let records = branch_records.get(&branch).cloned().unwrap_or_default();
+            let records = branch_records.remove(&branch).unwrap_or_default();
             let key = NodeBufferKey::with_port(node_idx, Some(branch.as_str()));
             admit_node_buffer(
                 ctx,

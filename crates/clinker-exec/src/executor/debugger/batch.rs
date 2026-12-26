@@ -11,7 +11,7 @@ use super::store::BatchPages;
 use super::transcript::{self, Event, Origin, Position};
 use crate::{
     executor::{
-        SourceRowId, combine_dispatch, merge_dispatch,
+        EmittedLayout, SourceRowId, combine_dispatch, merge_dispatch,
         route_dispatch::RouteDispatch,
         transform::{bind_transform, evaluate_single_transform},
     },
@@ -541,13 +541,13 @@ impl<'a> Batch<'a> {
                 }
                 PlanNode::Transform {
                     resolved: Some(payload),
-                    output_schema,
                     ..
                 } => {
                     let [arm] = arms.as_slice() else {
                         return Err(Error::Incomplete);
                     };
                     let mut evaluator = bind_transform(payload, false);
+                    let mut layout = EmittedLayout::default();
                     stream(arm)?.visit(&self, |row, id, parent| {
                         (self.poll)()?;
                         let ctx = EvalContext {
@@ -560,7 +560,7 @@ impl<'a> Batch<'a> {
                             name,
                             &mut evaluator,
                             &ctx,
-                            output_schema,
+                            &mut layout,
                         ) {
                             Ok(outputs) => outputs,
                             Err((_, error))

@@ -82,21 +82,29 @@ pub(super) type LockedLedger = LedgerState<ConsumerLabel, WriterBinding>;
 /// telemetry arena, storage callback or retained input value.
 pub(crate) struct ReservationState {
     pub(super) ledger: LedgerCell,
+    /// Set under the ledger lock when the run closes. Cancellation checks run
+    /// many times per record on every thread and read this instead of taking
+    /// that lock; every admission still checks the ledger itself.
+    closed: AtomicBool,
 }
 impl ReservationState {
     pub(super) fn new(limit: u64) -> Self {
         let state = Self {
             ledger: LedgerCore::new(limit, WriterBinding::default()),
+            closed: AtomicBool::new(false),
         };
         // Establish platform-native mutex storage at run startup.
         drop(state.ledger.lock());
         state
     }
     pub(crate) fn check_open(&self) -> Result<(), ResourceError> {
-        Self::require_open(&self.ledger.lock())
+        Self::open_unless(self.closed.load(Ordering::Acquire))
     }
     fn require_open(ledger: &LockedLedger) -> Result<(), ResourceError> {
-        if ledger.closed {
+        Self::open_unless(ledger.closed)
+    }
+    fn open_unless(closed: bool) -> Result<(), ResourceError> {
+        if closed {
             Err(ResourceError::new(ResourceErrorKind::Finalized, 0, 0))
         } else {
             Ok(())
@@ -304,6 +312,7 @@ impl MemoryArbitrator {
         let id = {
             let mut ledger = self.admission.ledger.lock();
             ledger.closed = true;
+            self.admission.closed.store(true, Ordering::Release);
             ledger.attachment.handle = None;
             ledger.attachment.consumer_id.take()
         };

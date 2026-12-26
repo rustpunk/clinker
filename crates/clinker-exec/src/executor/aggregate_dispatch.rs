@@ -396,9 +396,12 @@ where
                             name,
                             &input,
                             output_schema,
-                            &transform,
-                            &binding,
-                            &source,
+                            AccumulatorFailure {
+                                transform: &transform,
+                                binding: &binding,
+                                source: &source,
+                            },
+                            DlqFailureStamp::now(),
                         )?;
                         Vec::new()
                     }
@@ -825,7 +828,7 @@ impl RegisteredTables {
     /// Flush the bucket for one closing document at its `DocumentClose`
     /// boundary, routing the finalize outcome through `route` — the
     /// materialized arm to the DLQ via [`route_document_flush_result`], the
-    /// streaming arm as a hard error. A duplicate close, or a grouped fold's
+    /// streaming arm into the failures it hands the walk. A duplicate close, or a grouped fold's
     /// empty document (which owes no row), does nothing; a global fold owes
     /// one defaulted row per closing document even with zero records, so an
     /// absent bucket is built fresh before finalizing in that case. The
@@ -883,7 +886,7 @@ impl RegisteredTables {
     /// (the sentinel for no-document / unreconciled records, plus any
     /// document whose close never arrived), routing each finalize `Result`
     /// through `route` so the materialized arm sends `Accumulator` failures
-    /// to the DLQ while the streaming arm propagates them as hard errors.
+    /// to the DLQ while the streaming arm holds them for the walk to send.
     /// Deterministic order keeps emit ordering stable across runs; the
     /// dominant no-/single-document run leaves at most one bucket here, so
     /// the sort is skipped in that case.
@@ -1443,7 +1446,14 @@ fn run_strict_aggregate_per_document(
         if let Some(bucket) = tables.take_closing_document(doc_id, &factory)? {
             let result = finalize_bucket(bucket, &finalize_ctx, &factory.arbitrator, &mut out_rows);
             let attribution = document_attribution_record(input, doc_id);
-            route_document_flush_result(ctx, name, attribution, output_schema, result)?;
+            route_document_flush_result(
+                ctx,
+                name,
+                attribution,
+                output_schema,
+                result,
+                DlqFailureStamp::now(),
+            )?;
         }
     }
 
@@ -1457,7 +1467,14 @@ fn run_strict_aggregate_per_document(
     for key in tables.remaining_keys(input.is_empty(), &factory)? {
         let bucket = tables.take(&key).ok_or_else(|| missing_group_table(name))?;
         let result = finalize_bucket(bucket, &finalize_ctx, &factory.arbitrator, &mut out_rows);
-        route_document_flush_result(ctx, name, input, output_schema, result)?;
+        route_document_flush_result(
+            ctx,
+            name,
+            input,
+            output_schema,
+            result,
+            DlqFailureStamp::now(),
+        )?;
     }
 
     Ok(out_rows)
@@ -1488,8 +1505,8 @@ fn document_attribution_record(
 /// `&mut ExecutorContext` and so cannot reach the DLQ. That split is the seam
 /// between the two arms: the materialized caller (which does hold `ctx`)
 /// routes an `Accumulator` failure to the DLQ via
-/// [`route_document_flush_result`], while the streaming caller `?`-propagates
-/// it as a hard error. Centralizing the finalize-and-unregister step here
+/// [`route_document_flush_result`] at once, while the streaming caller holds
+/// it until its thread has joined and the walk can do the same. Centralizing the finalize-and-unregister step here
 /// keeps both arms byte-identical on the part they share and isolates the
 /// routing difference to the call site.
 ///
@@ -1528,6 +1545,7 @@ fn route_document_flush_result(
     attribution: &[(Record, crate::executor::stream_event::SourceRowId)],
     output_schema: &SharedStorage<Schema>,
     result: Result<(), crate::aggregation::HashAggError>,
+    failed_at: DlqFailureStamp,
 ) -> Result<(), PipelineError> {
     use crate::aggregation::HashAggError;
     match result {
@@ -1547,9 +1565,12 @@ fn route_document_flush_result(
                 name,
                 attribution,
                 output_schema,
-                &transform,
-                &binding,
-                &source,
+                AccumulatorFailure {
+                    transform: &transform,
+                    binding: &binding,
+                    source: &source,
+                },
+                failed_at,
             ),
         },
         Err(other) => Err(other.into()),
@@ -1562,10 +1583,10 @@ fn route_document_flush_result(
 /// channel arrival order, so the replay reproduces the materialized
 /// path's cursor / DLQ sequencing exactly.
 struct StreamingIngestEffects {
-    /// `(source_name, row_num)` for each successfully ingested record —
+    /// The furthest successfully ingested row per Source —
     /// replayed via [`advance_cursor`] so rollback cursors and watermark
     /// liveness match the drain-to-`Vec` path.
-    cursor_advances: Vec<(Arc<str>, crate::executor::stream_event::SourceRowId)>,
+    cursor_advances: crate::executor::dispatch::CursorAdvances,
     /// `(record, row_num, error_message, failed_at)` for each `add_record`
     /// failure under `Continue`, replayed via the dispatcher's DLQ routing
     /// after join. `failed_at` is stamped on the ingest thread as the failure
@@ -1577,6 +1598,96 @@ struct StreamingIngestEffects {
         String,
         DlqFailureStamp,
     )>,
+    /// Groups that failed to finalize under `Continue`, replayed after
+    /// `add_errors` through [`route_document_flush_result`], the order and
+    /// the routing of the drain-to-`Vec` path. `FailFast` surfaces the error
+    /// eagerly instead.
+    finalize_errors: Vec<StreamedFinalizeError>,
+}
+
+/// One group table's finalize failure on the streaming-ingest thread.
+struct StreamedFinalizeError {
+    /// The row the dead letter names: the failing document's first, or the
+    /// input's first for a table no document close flushed. `None` when no
+    /// row reached the Aggregate.
+    attribution: Option<(Record, crate::executor::stream_event::SourceRowId)>,
+    error: crate::aggregation::HashAggError,
+    failed_at: DlqFailureStamp,
+}
+
+/// The first row of the whole input and of each document whose group table
+/// is still open, so a finalize failure names a row of the document that
+/// failed. Holds one row per open table, and only where a failed group does
+/// not end the run.
+struct FirstRows {
+    keep: bool,
+    input: Option<(Record, crate::executor::stream_event::SourceRowId)>,
+    documents: HashMap<DocumentId, (Record, crate::executor::stream_event::SourceRowId)>,
+    /// The document of the last row seen, whose first row is already held.
+    current: Option<DocumentId>,
+}
+
+impl FirstRows {
+    fn new(strategy: ErrorStrategy) -> Self {
+        Self {
+            keep: matches!(strategy, ErrorStrategy::Continue),
+            input: None,
+            documents: HashMap::new(),
+            current: None,
+        }
+    }
+
+    fn note(&mut self, record: &Record, rn: crate::executor::stream_event::SourceRowId) {
+        let document = record.doc_ctx().id();
+        if !self.keep || self.current == Some(document) {
+            return;
+        }
+        self.current = Some(document);
+        if self.input.is_none() {
+            self.input = Some((record.clone(), rn));
+        }
+        if document != DocumentId::SYNTHETIC {
+            self.documents
+                .entry(document)
+                .or_insert_with(|| (record.clone(), rn));
+        }
+    }
+
+    /// The row a failure of `document`'s closing table names.
+    fn close(
+        &mut self,
+        document: DocumentId,
+    ) -> Option<(Record, crate::executor::stream_event::SourceRowId)> {
+        if self.current == Some(document) {
+            self.current = None;
+        }
+        self.documents
+            .remove(&document)
+            .or_else(|| self.input.clone())
+    }
+}
+
+/// Keep a finalize failure `Continue` can set aside for the walk to
+/// dead-letter; every other failure ends the ingest.
+fn hold_streamed_finalize_error(
+    strategy: ErrorStrategy,
+    result: Result<(), crate::aggregation::HashAggError>,
+    attribution: Option<(Record, crate::executor::stream_event::SourceRowId)>,
+    held: &mut Vec<StreamedFinalizeError>,
+) -> Result<(), PipelineError> {
+    match result {
+        Err(error @ crate::aggregation::HashAggError::Accumulator { .. })
+            if matches!(strategy, ErrorStrategy::Continue) =>
+        {
+            held.push(StreamedFinalizeError {
+                attribution,
+                error,
+                failed_at: DlqFailureStamp::now(),
+            });
+            Ok(())
+        }
+        other => other.map_err(Into::into),
+    }
 }
 
 /// Finalized aggregate output handed to [`finalize_aggregate_emit`]: the
@@ -1640,8 +1751,8 @@ struct AggregateEmit {
 /// advances and `add_record` DLQ errors into [`StreamingIngestEffects`],
 /// replayed on the dispatch thread after the scope joins so rollback
 /// cursors, watermark liveness, and DLQ sequencing match the drain-to-`Vec`
-/// path exactly. A finalize error surfaces as a hard error (no DLQ on the
-/// streaming finalize path, matching the prior behavior). Spill stays
+/// path exactly. A group that fails to finalize is dead-lettered under
+/// `Continue` the same way and ends the run under `FailFast`. Spill stays
 /// RSS-triggered inside `add_record` / `finalize`, never
 /// channel-depth-triggered.
 fn run_streaming_aggregate_ingest(
@@ -1697,9 +1808,11 @@ fn run_streaming_aggregate_ingest(
     let strategy = ctx.config.error_handling.strategy;
 
     let mut effects = StreamingIngestEffects {
-        cursor_advances: Vec::new(),
+        cursor_advances: Default::default(),
         add_errors: Vec::new(),
+        finalize_errors: Vec::new(),
     };
+    let mut first_rows = FirstRows::new(strategy);
     let mut out_rows: Vec<AggSortRow> = Vec::with_capacity(64);
     let mut puncts: Vec<crate::executor::stream_event::Punctuation> = Vec::new();
     let mut input_count: u64 = 0;
@@ -1725,7 +1838,7 @@ fn run_streaming_aggregate_ingest(
         let handle = scope.spawn(|| {
             // The thread owns the receiver, so a panic on it drops the
             // receiver and a producer's next `send` fails instead of blocking.
-            let rx = rx;
+            let mut rx = rx;
             let mut finalized = false;
             // The recv body is a single fallible closure so EVERY error exit
             // funnels through the one drain-then-return site below: an early
@@ -1733,7 +1846,7 @@ fn run_streaming_aggregate_ingest(
             // producer blocked on the bounded `send` would deadlock the join.
             let mut drive = || -> Result<crate::executor::stream_hop::HopVerdict, PipelineError> {
                 let verdict = loop {
-                    let event = match crate::executor::stream_hop::next_event(&rx) {
+                    let event = match crate::executor::stream_hop::next_event(&mut rx) {
                         std::ops::ControlFlow::Continue(event) => event,
                         std::ops::ControlFlow::Break(verdict) => break verdict,
                     };
@@ -1748,20 +1861,29 @@ fn run_streaming_aggregate_ingest(
                             // (non-fused producer: each close flushes its own,
                             // splitting the documents rather than folding them).
                             // The finalize `?` stays inside `drive` so a
-                            // finalize failure funnels through the single
-                            // drain-then-return site below and surfaces as a
-                            // hard error — the streaming arm routes nothing to
-                            // the DLQ on finalize. Punctuations carry zero
-                            // charge, so there is no discharge here.
+                            // failure that ends the run funnels through the
+                            // single drain-then-return site below; one
+                            // `Continue` sets aside is held for the walk.
+                            // Punctuations carry zero charge, so there is no
+                            // discharge here.
                             if p.kind()
                                 == crate::executor::stream_event::PunctuationKind::DocumentClose
                             {
+                                let attribution = first_rows.close(p.doc_id());
+                                let held = &mut effects.finalize_errors;
                                 tables.flush_closing_document(
                                     p.doc_id(),
                                     &factory,
                                     &finalize_ctx,
                                     &mut out_rows,
-                                    |result| result.map_err(Into::into),
+                                    |result| {
+                                        hold_streamed_finalize_error(
+                                            strategy,
+                                            result,
+                                            attribution,
+                                            held,
+                                        )
+                                    },
                                 )?;
                             }
                             puncts.push(p);
@@ -1779,6 +1901,7 @@ fn run_streaming_aggregate_ingest(
                         ),
                     );
                     input_count += 1;
+                    first_rows.note(&record, rn);
                     if let Some(exp) = expected_input.as_ref() {
                         check_input_schema(
                             exp,
@@ -1813,7 +1936,7 @@ fn run_streaming_aggregate_ingest(
                     // own id and flushes when its close arrives.
                     let stream = tables.entry_or_make(record.doc_ctx().id(), &factory)?;
                     match stream.add_record(&record, rn, &eval_ctx, &mut out_rows) {
-                        Ok(()) => effects.cursor_advances.push((source_name_arc, rn)),
+                        Ok(()) => effects.cursor_advances.note(&source_name_arc, rn),
                         // Only the current record's data errors can continue.
                         Err(e) if !e.is_record_error() => {
                             return Err(e.into_pipeline_error(name, &factory.arbitrator));
@@ -1847,16 +1970,22 @@ fn run_streaming_aggregate_ingest(
                 // bucket open before draining every surviving bucket in
                 // ascending `DocumentId` order (SYNTHETIC id 0 sorts first):
                 // the sentinel for no-document / unreconciled records, plus any
-                // document whose close never arrived. A finalize error
-                // propagates as a hard error through the drain-then-return site
-                // below.
+                // document whose close never arrived. A failure that
+                // ends the run goes through the drain-then-return site below.
                 finalized = true;
                 tables.drain_with_empty_sentinel(
                     input_count == 0,
                     &factory,
                     &finalize_ctx,
                     &mut out_rows,
-                    |result| result.map_err(Into::into),
+                    |result| {
+                        hold_streamed_finalize_error(
+                            strategy,
+                            result,
+                            first_rows.input.clone(),
+                            &mut effects.finalize_errors,
+                        )
+                    },
                 )?;
                 Ok(verdict)
             };
@@ -1875,7 +2004,7 @@ fn run_streaming_aggregate_ingest(
                 // join.
                 failure_stop.trip();
                 crate::executor::stream_hop::discard_until_closed(
-                    &rx,
+                    &mut rx,
                     &charge_handle,
                     &allocation_resources,
                 );
@@ -1933,9 +2062,7 @@ fn run_streaming_aggregate_ingest(
     // cursor advances keep rollback / watermark state consistent; the DLQ
     // errors route through the same `Continue` path the materialized ingest
     // loop uses.
-    for (source_name_arc, rn) in std::mem::take(&mut effects.cursor_advances) {
-        advance_cursor(ctx, &source_name_arc, rn);
-    }
+    std::mem::take(&mut effects.cursor_advances).replay(ctx);
     for (record, rn, message, failed_at) in std::mem::take(&mut effects.add_errors) {
         let failure = crate::executor::held_failure::HeldFailure::new(
             rn,
@@ -1952,6 +2079,16 @@ fn run_streaming_aggregate_ingest(
         {
             crate::executor::held_failure::write_failure(ctx, failure)?;
         }
+    }
+    for failure in std::mem::take(&mut effects.finalize_errors) {
+        route_document_flush_result(
+            ctx,
+            name,
+            failure.attribution.as_slice(),
+            spec.output_schema,
+            Err(failure.error),
+            failure.failed_at,
+        )?;
     }
 
     Ok(AggregateEmit {
@@ -2424,9 +2561,12 @@ fn run_time_windowed_aggregate(
                                 name,
                                 input,
                                 &output_schema,
-                                &transform,
-                                &binding,
-                                &source,
+                                AccumulatorFailure {
+                                    transform: &transform,
+                                    binding: &binding,
+                                    source: &source,
+                                },
+                                DlqFailureStamp::now(),
                             )?;
                         }
                     },
@@ -2566,9 +2706,12 @@ fn finalize_windows(
                         name,
                         input,
                         output_schema,
-                        &transform,
-                        &binding,
-                        &source,
+                        AccumulatorFailure {
+                            transform: &transform,
+                            binding: &binding,
+                            source: &source,
+                        },
+                        DlqFailureStamp::now(),
                     )?;
                 }
             },
@@ -2612,6 +2755,13 @@ fn push_late_record(
     )
 }
 
+/// The accumulator that failed to finalize, and why.
+struct AccumulatorFailure<'a> {
+    transform: &'a str,
+    binding: &'a str,
+    source: &'a clinker_record::accumulator::AccumulatorError,
+}
+
 /// Emit an `AggregateFinalize` DLQ entry for an accumulator failure at
 /// finalize-time. Shared by the strict per-document flush, the relaxed-CK
 /// arm, and the tumbling/hopping/session windowed finalizers.
@@ -2629,10 +2779,14 @@ fn emit_aggregate_finalize_dlq(
     name: &str,
     records: &[(Record, crate::executor::stream_event::SourceRowId)],
     output_schema: &SharedStorage<Schema>,
-    transform: &str,
-    binding: &str,
-    source: &clinker_record::accumulator::AccumulatorError,
+    failure: AccumulatorFailure<'_>,
+    failed_at: DlqFailureStamp,
 ) -> Result<(), PipelineError> {
+    let AccumulatorFailure {
+        transform,
+        binding,
+        source,
+    } = failure;
     let (synthetic, source_name) = if let Some((rec, _)) = records.first() {
         let sn = source_name_arc_of(rec);
         (rec.clone(), sn)
@@ -2655,7 +2809,7 @@ fn emit_aggregate_finalize_dlq(
             source_name,
             triggering_field: None,
             triggering_value: None,
-            failed_at: DlqFailureStamp::now(),
+            failed_at,
         },
     )
 }

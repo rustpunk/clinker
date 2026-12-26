@@ -15,11 +15,10 @@ use clinker_record::Record;
 use petgraph::graph::NodeIndex;
 
 use crate::executor::dispatch::{
-    ExecutorContext, MERGED_SOURCE_FILE, NodeBufferKey, admit_node_buffer,
-    admit_node_buffer_transferred, build_engine_stamped_tail, canonicalize_to_source_schema,
-    estimate_node_buffer_unaccounted_bytes, finalize_node_rooted_windows,
-    node_buffer_spill_allowed, require_node_buffer_input_transferred, seed_source_vars_for_record,
-    source_file_arc_of, tee_emit_to_region_input_buffers,
+    ExecutorContext, MERGED_SOURCE_FILE, NodeBufferKey, SourceCanonicalizer, admit_node_buffer,
+    admit_node_buffer_transferred, estimate_node_buffer_unaccounted_bytes,
+    finalize_node_rooted_windows, node_buffer_spill_allowed, require_node_buffer_input_transferred,
+    seed_source_vars_for_record, source_file_arc_of, tee_emit_to_region_input_buffers,
 };
 use crate::executor::node_buffer::TransientNodeBufferReservation;
 use clinker_plan::error::PipelineError;
@@ -214,16 +213,7 @@ where
         return Ok(());
     }
     let source_schema = current_dag.graph[node_idx].stored_output_schema().cloned();
-    let engine_stamped: Vec<(usize, Box<str>)> = source_schema
-        .as_ref()
-        .map(build_engine_stamped_tail)
-        .unwrap_or_default();
-    let canonicalize = |r: &Record| -> Record {
-        match source_schema.as_ref() {
-            Some(target) => canonicalize_to_source_schema(r, target, &engine_stamped),
-            None => r.clone(),
-        }
-    };
+    let mut canonicalizer = SourceCanonicalizer::new(source_schema.clone());
 
     let (records, source_puncts, transferred_reservation): (
         Vec<(Record, crate::executor::stream_event::SourceRowId)>,
@@ -282,7 +272,7 @@ where
         for event in seeded.drain() {
             match event? {
                 crate::executor::stream_event::StreamEvent::Record(r, rn) => {
-                    let mut rec = canonicalize(&r);
+                    let mut rec = canonicalizer.apply(r);
                     if has_record_seed {
                         rec.seed_record_vars(ctx.record_var_seed);
                     }
@@ -312,6 +302,45 @@ where
         let source_name_arc = Arc::clone(&source_identity);
         let mut drained: Vec<(Record, crate::executor::stream_event::SourceRowId)> = Vec::new();
         let mut drained_puncts: Vec<crate::executor::stream_event::Punctuation> = Vec::new();
+        // When the compiled plan certified this Source's one reader for
+        // streaming, each batch goes to that reader's thread over the bounded
+        // channel and the Source admits no node buffer. Otherwise the batches
+        // collect here for the buffer admitted below.
+        let streaming_hop = ctx.take_streaming_hop(current_dag, node_idx, name)?;
+        let streaming = streaming_hop.is_some();
+        let mut event_batcher = crate::executor::batch_handoff::EventBatcher::new(
+            ctx.batch_size_for(name),
+            |batch: crate::executor::batch_handoff::EventBatch| -> Result<(), PipelineError> {
+                if let Some((sender, charge)) = streaming_hop.as_ref() {
+                    return charge.charge_and_route(
+                        batch,
+                        |events: Vec<crate::executor::stream_event::StreamEvent>| {
+                            sender
+                                .send(crate::executor::stream_hop::HopMessage::Events(events))
+                                .map_err(|_| PipelineError::Internal {
+                                    op: "executor",
+                                    node: name.clone(),
+                                    detail: String::from(
+                                        "the step this Source streams into dropped its channel \
+                                         before the Source finished",
+                                    ),
+                                })
+                        },
+                    );
+                }
+                for event in batch.into_events() {
+                    match event {
+                        crate::executor::stream_event::StreamEvent::Record(record, row_id) => {
+                            drained.push((record, row_id));
+                        }
+                        crate::executor::stream_event::StreamEvent::Punctuation(punct) => {
+                            drained_puncts.push(punct);
+                        }
+                    }
+                }
+                Ok(())
+            },
+        );
         // Tracked so an idle-timeout flips THAT file's
         // partition to `Idle`. Before any record arrives the
         // consumer uses the synthetic [`MERGED_SOURCE_FILE`]
@@ -326,88 +355,109 @@ where
         // `release_source_consumer` at drain end clears the flag and resumes.
         ctx.activate_source_for_drain(name.as_str());
         let mut abandoned = false;
-        loop {
-            if ctx.failure_stop.is_stopped() {
-                abandoned = true;
-                break;
-            }
-            // About to wait on an empty channel: publish the staged tail
-            // first. A source that trickles never reaches the 1024-record
-            // boundary below, and a count frozen at zero while the run is
-            // merely slow is the reading a supervisor must not be given.
-            // Costs nothing while records are flowing, because the channel
-            // is not empty then.
-            if rx.is_empty() {
-                crate::executor::dispatch::publish_record_progress(ctx);
-            }
-            let item: Option<crate::executor::source_stream::SourceStreamEvent> = match timeout {
-                Some(t) => match rx.recv_timeout(t) {
-                    Ok(item) => Some(item),
-                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                        // Quiet for longer than
-                        // `idle_timeout` — flip the
-                        // partition tracked by `last_file`
-                        // to `Idle`. The next record un-
-                        // idles via `observe`. Idempotent on
-                        // repeat timeouts.
-                        ctx.watermarks
-                            .mark_idle(source_identity.as_ref(), &last_file);
-                        continue;
-                    }
-                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => None,
-                },
-                None => rx.recv().ok(),
-            };
-            let consumed =
-                crate::executor::dispatch::consume_source_event(ctx, &source_name_arc, item)?;
-            match consumed {
-                crate::executor::dispatch::ConsumedSourceEvent::Record(record, rn) => {
-                    last_file = source_file_arc_of(&record);
-                    let mut rec = canonicalize(&record);
-                    if has_record_seed {
-                        rec.seed_record_vars(ctx.record_var_seed);
-                    }
-                    seed_source_vars_for_record(ctx, name.as_str(), &rec)?;
-                    count += 1;
-                    records_since_check += 1;
-                    if records_since_check >= 1024 {
-                        records_since_check = 0;
-                        ctx.check_shutdown()?;
-                    }
-                    drained.push((rec, rn));
-                }
-                crate::executor::dispatch::ConsumedSourceEvent::Rejected => {
-                    count += 1;
-                    records_since_check += 1;
-                    if records_since_check >= 1024 {
-                        records_since_check = 0;
-                        ctx.check_shutdown()?;
-                    }
-                }
-                crate::executor::dispatch::ConsumedSourceEvent::Punctuation(p) => {
-                    // Mark a structural-count close failed BEFORE forwarding it,
-                    // so the Output arm's per-file buffer rejects the file at
-                    // this close rather than flushing it.
-                    crate::executor::document_dlq::mark_structural_reject_if_present(
-                        ctx,
-                        &p,
-                        name.as_str(),
-                    )?;
-                    drained_puncts.push(p);
-                }
-                crate::executor::dispatch::ConsumedSourceEvent::Population => {}
-                crate::executor::dispatch::ConsumedSourceEvent::Ended => break,
-                crate::executor::dispatch::ConsumedSourceEvent::Abandoned => {
+        let loop_result: Result<(), PipelineError> = (|| {
+            loop {
+                if ctx.failure_stop.is_stopped() {
                     abandoned = true;
                     break;
                 }
+                // About to wait on an empty channel: publish the staged tail
+                // first. A source that trickles never reaches the 1024-record
+                // boundary below, and a count frozen at zero while the run is
+                // merely slow is the reading a supervisor must not be given.
+                // Costs nothing while records are flowing, because the channel
+                // is not empty then.
+                if rx.is_empty() {
+                    crate::executor::dispatch::publish_record_progress(ctx);
+                }
+                let item: Option<crate::executor::source_stream::SourceStreamEvent> = match timeout
+                {
+                    Some(t) => match rx.recv_timeout(t) {
+                        Ok(item) => Some(item),
+                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                            // Quiet for longer than
+                            // `idle_timeout` — flip the
+                            // partition tracked by `last_file`
+                            // to `Idle`. The next record un-
+                            // idles via `observe`. Idempotent on
+                            // repeat timeouts.
+                            ctx.watermarks
+                                .mark_idle(source_identity.as_ref(), &last_file);
+                            continue;
+                        }
+                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => None,
+                    },
+                    None => rx.recv().ok(),
+                };
+                let consumed =
+                    crate::executor::dispatch::consume_source_event(ctx, &source_name_arc, item)?;
+                match consumed {
+                    crate::executor::dispatch::ConsumedSourceEvent::Record(record, rn) => {
+                        last_file = source_file_arc_of(&record);
+                        let mut rec = canonicalizer.apply(record);
+                        if has_record_seed {
+                            rec.seed_record_vars(ctx.record_var_seed);
+                        }
+                        seed_source_vars_for_record(ctx, name.as_str(), &rec)?;
+                        count += 1;
+                        records_since_check += 1;
+                        if records_since_check >= 1024 {
+                            records_since_check = 0;
+                            ctx.check_shutdown()?;
+                        }
+                        event_batcher.push_record(rec, rn)?;
+                    }
+                    crate::executor::dispatch::ConsumedSourceEvent::Rejected => {
+                        count += 1;
+                        records_since_check += 1;
+                        if records_since_check >= 1024 {
+                            records_since_check = 0;
+                            ctx.check_shutdown()?;
+                        }
+                    }
+                    crate::executor::dispatch::ConsumedSourceEvent::Punctuation(p) => {
+                        // Mark a structural-count close failed BEFORE forwarding it,
+                        // so the Output arm's per-file buffer rejects the file at
+                        // this close rather than flushing it.
+                        crate::executor::document_dlq::mark_structural_reject_if_present(
+                            ctx,
+                            &p,
+                            name.as_str(),
+                        )?;
+                        event_batcher.push_punctuation(p)?;
+                    }
+                    crate::executor::dispatch::ConsumedSourceEvent::Population => {}
+                    crate::executor::dispatch::ConsumedSourceEvent::Ended => break,
+                    crate::executor::dispatch::ConsumedSourceEvent::Abandoned => {
+                        abandoned = true;
+                        break;
+                    }
+                }
             }
+            Ok(())
+        })();
+        // The reader meets every row the Source took before the Source reports
+        // its failure, so it fails on the earliest row it cannot take. The
+        // loop's error is earlier in data order than any row still pending, so
+        // it is the one returned even when the flush fails too.
+        if let Err(loop_error) = loop_result {
+            if let Err(flush_error) = event_batcher.finish() {
+                tracing::warn!(
+                    node = %name,
+                    error = %flush_error,
+                    "the Source could not hand on the rows it read before its failure; the \
+                     run reports the Source's failure"
+                );
+            }
+            return Err(loop_error);
         }
         if abandoned {
+            drop(event_batcher);
             drop(rx);
             ctx.release_source_consumer(name.as_str());
             return Ok(());
         }
+        event_batcher.finish()?;
         ctx.finalize_source_count(&source_name_arc, count);
         ctx.release_source_consumer(name.as_str());
         if timeout.is_some() && ctx.watermarks.is_idle(source_identity.as_ref()) {
@@ -416,6 +466,11 @@ where
                 source = %name,
                 "source consumer ended with all partitions in WatermarkStatus::Idle"
             );
+        }
+        if streaming {
+            // Every row is on the channel. A certified Source roots no window
+            // and feeds no deferred region, so nothing below applies to it.
+            return Ok(());
         }
         (drained, drained_puncts, None)
     } else {

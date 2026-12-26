@@ -1748,6 +1748,7 @@ mod tests {
                         );
                         result.push(format!("punct:{:?}:{}", p.kind(), p.source_file()));
                     }
+                    SourceStreamEvent::Run(run) => panic!("the receiver unpacks runs: {run:?}"),
                     SourceStreamEvent::Population(p) => {
                         assert_eq!((p.attempted, p.rejected), (12, 3));
                         result.push(format!("population:{}:{}", p.attempted, p.rejected));
@@ -2219,6 +2220,9 @@ nodes:
             0.70,
             Box::new(NoOpPolicy),
         ));
+        // The whole test process shares one resident size, so reading it would
+        // let tests running beside this one force a spill here.
+        memory.read_no_process_memory();
         let dir = tempfile::tempdir().expect("temporary spill root");
         let barrier = SourceFileOrderBarrier::new(
             SourceOrderConfig {

@@ -23,12 +23,28 @@ use clinker_plan::error::PipelineError;
 
 use crate::executor::stream_event::StreamEvent;
 
-/// One item on a streaming hop's channel: a producer's event, or the end of
-/// the producer's output. Node buffers hold [`StreamEvent`]s; only the
+/// Most events one [`HopMessage::Events`] carries. Handing rows between
+/// threads costs a wakeup per message, so a hop moves them in short runs.
+pub(crate) const HOP_CHUNK_EVENTS: usize = 64;
+
+/// Most events queued on one hop. It paces the producer against a slow
+/// consumer, and bounds the rows in flight whatever the input size.
+const HOP_QUEUED_EVENTS: usize = 256;
+
+/// The bounded channel of one streaming hop.
+pub(crate) fn hop_channel() -> (HopSender, HopReceiver) {
+    // The run the consumer is reading has left the channel but is still queued.
+    let (tx, rx) = crossbeam_channel::bounded(HOP_QUEUED_EVENTS / HOP_CHUNK_EVENTS - 1);
+    (tx, HopReceiver::new(rx))
+}
+
+/// One item on a streaming hop's channel: a run of the producer's events in
+/// order, at most [`HOP_CHUNK_EVENTS`] of them, or the end of the producer's
+/// output. Node buffers hold [`StreamEvent`]s; only the
 /// channels between threads carry the end.
 #[derive(Debug)]
 pub(crate) enum HopMessage {
-    Event(StreamEvent),
+    Events(Vec<StreamEvent>),
     /// The producer's dispatch returned `Ok`, so the events before this one
     /// are its whole output.
     End,
@@ -37,8 +53,21 @@ pub(crate) enum HopMessage {
 /// The producer side of a streaming hop's channel.
 pub(crate) type HopSender = crossbeam_channel::Sender<HopMessage>;
 
-/// The consumer side of a streaming hop's channel.
-pub(crate) type HopReceiver = crossbeam_channel::Receiver<HopMessage>;
+/// The consumer side of a streaming hop's channel. It holds the rest of the
+/// run it is reading, so an abandoned read still discharges those rows.
+pub(crate) struct HopReceiver {
+    rx: crossbeam_channel::Receiver<HopMessage>,
+    current: std::vec::IntoIter<StreamEvent>,
+}
+
+impl HopReceiver {
+    pub(crate) fn new(rx: crossbeam_channel::Receiver<HopMessage>) -> Self {
+        Self {
+            rx,
+            current: Vec::new().into_iter(),
+        }
+    }
+}
 
 /// The hop driver's hold on the end of its hop's channel.
 ///
@@ -82,11 +111,44 @@ pub(crate) enum HopVerdict {
 
 /// Take the next event from `rx`, or stop with the verdict on how the input
 /// ended.
-pub(crate) fn next_event(rx: &HopReceiver) -> ControlFlow<HopVerdict, StreamEvent> {
-    match rx.recv() {
-        Ok(HopMessage::Event(event)) => ControlFlow::Continue(event),
-        Ok(HopMessage::End) => ControlFlow::Break(HopVerdict::Ended),
-        Err(crossbeam_channel::RecvError) => ControlFlow::Break(HopVerdict::UpstreamIncomplete),
+pub(crate) fn next_event(hop: &mut HopReceiver) -> ControlFlow<HopVerdict, StreamEvent> {
+    next_event_or_idle(hop, || ControlFlow::Continue(()))
+        .unwrap_or_else(|| unreachable!("an idle step that never stops cannot end the read"))
+}
+
+/// How long a consumer waits for its producer before it counts as idle.
+const HOP_IDLE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// [`next_event`], calling `idle` once if the producer has sent nothing for
+/// [`HOP_IDLE`], so a consumer can pass on what it holds before a long wait.
+/// `None` when `idle` broke off the read.
+pub(crate) fn next_event_or_idle(
+    hop: &mut HopReceiver,
+    mut idle: impl FnMut() -> ControlFlow<()>,
+) -> Option<ControlFlow<HopVerdict, StreamEvent>> {
+    loop {
+        if let Some(event) = hop.current.next() {
+            return Some(ControlFlow::Continue(event));
+        }
+        let message = match hop.rx.recv_timeout(HOP_IDLE) {
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                if idle().is_break() {
+                    return None;
+                }
+                hop.rx.recv()
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                Err(crossbeam_channel::RecvError)
+            }
+            Ok(message) => Ok(message),
+        };
+        match message {
+            Ok(HopMessage::Events(events)) => hop.current = events.into_iter(),
+            Ok(HopMessage::End) => return Some(ControlFlow::Break(HopVerdict::Ended)),
+            Err(crossbeam_channel::RecvError) => {
+                return Some(ControlFlow::Break(HopVerdict::UpstreamIncomplete));
+            }
+        }
     }
 }
 
@@ -97,15 +159,23 @@ pub(crate) fn next_event(rx: &HopReceiver) -> ControlFlow<HopVerdict, StreamEven
 /// producer blocked on the bounded send, or the driver sending End, can
 /// finish and the hop's join cannot wait on a send that never completes.
 pub(crate) fn discard_until_closed(
-    rx: &HopReceiver,
+    hop: &mut HopReceiver,
     charge: &crate::pipeline::memory::ConsumerHandle,
     resources: &clinker_record::owned_storage::AllocationResources,
 ) {
-    while let Ok(message) = rx.recv() {
-        if let HopMessage::Event(StreamEvent::Record(record, _)) = message {
-            charge.sub_bytes(crate::executor::node_buffer::unaccounted_record_byte_cost(
-                &record, resources,
-            ));
+    let discard = |events: std::vec::IntoIter<StreamEvent>| {
+        for event in events {
+            if let StreamEvent::Record(record, _) = event {
+                charge.sub_bytes(crate::executor::node_buffer::unaccounted_record_byte_cost(
+                    &record, resources,
+                ));
+            }
+        }
+    };
+    discard(std::mem::take(&mut hop.current));
+    while let Ok(message) = hop.rx.recv() {
+        if let HopMessage::Events(events) = message {
+            discard(events.into_iter());
         }
     }
 }
@@ -376,7 +446,7 @@ mod tests {
         drop(tx);
         end.end();
         assert!(matches!(
-            next_event(&rx),
+            next_event(&mut HopReceiver::new(rx)),
             ControlFlow::Break(HopVerdict::Ended)
         ));
 
@@ -385,7 +455,7 @@ mod tests {
         drop(tx);
         drop(end);
         assert!(matches!(
-            next_event(&rx),
+            next_event(&mut HopReceiver::new(rx)),
             ControlFlow::Break(HopVerdict::UpstreamIncomplete)
         ));
     }
@@ -418,9 +488,9 @@ mod tests {
             ),
             "the first Sink by name is reported: {result:?}"
         );
-        for rx in [&a_rx, &b_rx] {
+        for rx in [a_rx, b_rx] {
             assert!(matches!(
-                next_event(rx),
+                next_event(&mut HopReceiver::new(rx)),
                 ControlFlow::Break(HopVerdict::UpstreamIncomplete)
             ));
         }
@@ -429,7 +499,7 @@ mod tests {
         let ends = std::collections::HashMap::from([(petgraph::graph::NodeIndex::new(3), c)]);
         assert!(release_sink_hop_ends(ends, false).is_ok());
         assert!(matches!(
-            next_event(&c_rx),
+            next_event(&mut HopReceiver::new(c_rx)),
             ControlFlow::Break(HopVerdict::UpstreamIncomplete)
         ));
         assert!(release_sink_hop_ends(std::collections::HashMap::new(), true).is_ok());
