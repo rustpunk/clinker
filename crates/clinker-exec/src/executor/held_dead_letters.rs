@@ -22,6 +22,11 @@ use crate::pipeline::spill::{SpillFile, SpillWriter};
 /// Most bytes of dead letters one store keeps in memory.
 const HELD_IN_MEMORY_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Fewest bytes worth a spill file. Memory pressure is judged on the run's
+/// peak, so once seen it lasts to the end of the run; without this floor every
+/// later dead letter would get a file of its own.
+const LEAST_SPILLED_BYTES: u64 = 1024 * 1024;
+
 /// What a dead letter carries beside its record.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SpilledDeadLetter {
@@ -79,8 +84,8 @@ impl HeldDeadLetters {
     }
 
     /// Keep `entry` until the walk writes it. Moves what is in memory to a
-    /// spill file once it passes the store's bound, or once the run asks its
-    /// holders to spill.
+    /// spill file once it passes the store's bound, or sooner when the run is
+    /// short of memory.
     pub(crate) fn push(&mut self, entry: DlqEntry) -> Result<(), PipelineError> {
         if !entry.trigger
             || entry.route.is_some()
@@ -94,7 +99,9 @@ impl HeldDeadLetters {
             .saturating_add(entry_bytes(&entry, &self.resources));
         self.charge.resize(self.charged);
         self.held.push(entry);
-        if self.charged >= HELD_IN_MEMORY_BYTES || self.arbitrator.should_spill_self() {
+        if self.charged >= HELD_IN_MEMORY_BYTES
+            || (self.charged >= LEAST_SPILLED_BYTES && self.arbitrator.should_spill_self())
+        {
             self.spill()?;
         }
         Ok(())
@@ -225,4 +232,66 @@ fn entry_bytes(entry: &DlqEntry, resources: &AllocationResources) -> u64 {
             .map_or(0, clinker_record::Value::heap_size);
     crate::pipeline::combine::held_record_bytes(&entry.original_record, resources)
         .saturating_add((std::mem::size_of::<DlqEntry>() + strings) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clinker_format::preparation::MemoryOnlyResources;
+    use clinker_record::{Schema, Value};
+
+    /// A run over its memory limit from the start still writes files of a
+    /// useful size, not one for each dead letter.
+    #[test]
+    fn a_run_short_of_memory_spills_dead_letters_in_batches() {
+        const PUSHED: u64 = 30_000;
+        let spill_dir = tempfile::tempdir().unwrap();
+        let memory = MemoryOnlyResources::new(std::num::NonZeroUsize::new(1 << 30).unwrap());
+        let arbitrator = Arc::new(MemoryArbitrator::with_policy(
+            1024 * 1024,
+            0.80,
+            0.70,
+            Box::new(crate::pipeline::memory::NoOpPolicy),
+        ));
+        assert!(arbitrator.should_spill_self());
+
+        let category = clinker_core_types::dlq::DlqErrorCategory::TypeCoercionFailure;
+        let mut store = HeldDeadLetters::new(
+            "out",
+            category,
+            "sink:out".to_string(),
+            ConsumerHandle::new(),
+            HeldDeadLetterRun {
+                arbitrator,
+                resources: memory.resources().allocation().clone(),
+                spill_root_path: Arc::from(spill_dir.path()),
+                spill_compress: clinker_plan::config::CompressMode::Off,
+                batch_size: 2048,
+            },
+        );
+        let schema = SharedStorage::from_arc(Arc::new(Schema::new(vec!["id".into()])));
+        let mut bytes = 0;
+        for id in 0..PUSHED {
+            let entry = DlqEntry {
+                source_row: SourceRowId::from(id),
+                category,
+                error_message: "collision".to_string(),
+                source_name: Arc::from("src"),
+                original_record: Record::new(schema.clone(), vec![Value::Integer(id as i64)]),
+                stage: Some("sink:out".to_string()),
+                route: None,
+                trigger: true,
+                triggering_field: None,
+                triggering_value: None,
+                failed_at: DlqFailureStamp::now(),
+            };
+            bytes += entry_bytes(&entry, &store.resources);
+            store.push(entry).unwrap();
+        }
+
+        let files = store.spilled.len() as u64;
+        assert!(files > 0, "the run is short of memory");
+        assert!(files <= bytes / LEAST_SPILLED_BYTES, "{files} files");
+        assert!(store.charged < LEAST_SPILLED_BYTES);
+    }
 }
