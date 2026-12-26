@@ -691,6 +691,18 @@ pub(crate) fn consume_source_event(
     expected_source: &Arc<str>,
     item: Option<crate::executor::source_stream::SourceStreamEvent>,
 ) -> Result<ConsumedSourceEvent, PipelineError> {
+    let consumed = take_source_event(ctx, expected_source, item);
+    if let Err(error) = &consumed {
+        crate::executor::step_observer::source_failed(ctx, expected_source, error);
+    }
+    consumed
+}
+
+fn take_source_event(
+    ctx: &mut ExecutorContext<'_>,
+    expected_source: &Arc<str>,
+    item: Option<crate::executor::source_stream::SourceStreamEvent>,
+) -> Result<ConsumedSourceEvent, PipelineError> {
     let Some(event) = item else {
         return Err(PipelineError::Internal {
             op: "source-read",
@@ -1120,7 +1132,9 @@ pub(crate) fn dispatch_transform_eval_error(
         record,
         category,
         eval_err.to_string(),
-        Some(DlqEntry::stage_transform(&transform_name)),
+        Some(DlqEntry::stage_transform(
+            &ctx.qualified_node_name(&transform_name),
+        )),
         None,
         eval_err.triggering_field.clone(),
         eval_err.triggering_value(),

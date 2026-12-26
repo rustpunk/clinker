@@ -370,6 +370,17 @@ where
             })
             .collect();
 
+        // Once per branch, before the fan-out below copies a branch for each of
+        // its readers.
+        for (branch, records) in &branch_records {
+            crate::executor::step_observer::report(
+                ctx,
+                &current_dag.graph[node_idx],
+                Some(branch),
+                records,
+            );
+        }
+
         // Distinct branches whose records feed a predecessor-slot reader, admitted
         // last into this Route's own per-branch slots.
         let mut pred_branches: Vec<String> = Vec::new();

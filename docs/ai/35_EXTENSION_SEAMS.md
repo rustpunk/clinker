@@ -263,7 +263,12 @@ crate-private implementation handoffs. `RunProgress` is a published-counter
 seam, not a callback and not a global event bus: the executor advances its
 counters and an observer on another thread samples them on its own clock, so
 adding a reader costs nothing on the hot path and no producer has to know a
-reader exists.
+reader exists. `StepObserver` is the callback seam beside it, for a program that
+embeds the engine and shows a run step by step. The walk calls it with how each
+step ended and with the records each step inside a composition handed on. It is
+called on the walk's thread, so a slow observer slows the run, and it must not
+be used for a decision the run makes. A step that runs outside its own turn
+reports where its work is done: see `executor/step_observer.rs`.
 
 A stateful operator must account for every retained structure, register and
 unregister consumers for the correct lifetime, poll spill/abort gates at

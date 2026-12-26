@@ -41,6 +41,7 @@ pub(crate) mod source_dispatch;
 mod source_rows;
 pub mod source_stream;
 pub mod spill_purge;
+pub(crate) mod step_observer;
 pub mod storage_validate;
 pub(crate) mod stream_event;
 pub(crate) mod stream_hop;
@@ -83,6 +84,7 @@ pub use params::{
 pub use registry::WriterRegistry;
 pub(crate) use registry::build_format_writer;
 pub(crate) use route::CompiledRoute;
+pub use step_observer::{Step, StepEmit, StepObserver, StepState};
 pub use storage_validate::{
     CapHeadroomWarning, FreeSpaceWarning, ResolvedStorage, StorageValidationError,
     validate_storage_config,
@@ -2035,6 +2037,7 @@ impl PipelineExecutor {
             total_per_source,
             records_pending_publish: 0,
             progress: params.progress.clone(),
+            steps: step_observer::StepReports::new(params.step_observer.clone()),
             type_error_population: dispatch::TypeErrorPopulation::default(),
             applied_attempt_populations: HashSet::new(),
             rollback_cursors: HashMap::new(),
@@ -2243,6 +2246,7 @@ impl PipelineExecutor {
             let outcome = sink.join_into(&mut ctx);
             failures.extend(turns, &outcome.sink, outcome.errors);
         }
+        step_observer::end_walk(&mut ctx);
 
         // Every streaming writer has joined, so its discharge is
         // complete and no more batches will charge these slots.
@@ -2689,6 +2693,14 @@ fn settle_streaming_sink(
     let own_failure = errors
         .iter()
         .position(|error| !preparation::is_explicit_cancellation(error));
+    let finished =
+        errors.is_empty() && result.is_ok() && input_end == Some(stream_hop::HopVerdict::Ended);
+    let state = match own_failure {
+        Some(_) => StepState::Failed,
+        None if finished => StepState::Finished,
+        None => StepState::Stopped,
+    };
+    step_observer::end(ctx, &sink, state);
     match (own_failure, input_end) {
         (Some(at), _) => {
             let stops_walk = match &result {

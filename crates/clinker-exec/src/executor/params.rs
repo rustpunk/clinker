@@ -101,6 +101,9 @@ pub struct PipelineRunParams {
     /// publishing anything; the counters that drive its own decisions are
     /// owned state and are unaffected either way.
     pub progress: Option<crate::progress::RunProgress>,
+    /// Told how each step of the plan ends, and shown the records that steps
+    /// inside composition bodies hand on. `None` costs one check per step.
+    pub step_observer: Option<std::sync::Arc<dyn super::StepObserver>>,
     /// Per-run shutdown handle. The executor checks this at chunk boundaries
     /// and inside `Arena::build`. `None` disables shutdown signaling for this
     /// run; production callers typically construct one via

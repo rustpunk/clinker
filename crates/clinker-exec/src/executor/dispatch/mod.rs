@@ -281,13 +281,18 @@ pub(crate) fn dispatch_plan_node(
     let node = current_dag.graph.node_weight(node_idx);
     let node_consumer = node.and_then(|node| ctx.memory_budget.first_node_consumer(node.name()));
     let previous = ctx.memory_budget.set_walk_requester(node_consumer);
+    let turn = crate::executor::step_observer::begin_turn(ctx, current_dag, node_idx);
     let result = dispatch_plan_node_arm(ctx, current_dag, node_idx);
     ctx.memory_budget.set_walk_requester(previous);
-    settle_reclaim_slot(
+    let result = settle_reclaim_slot(
         &ctx.memory_budget,
         node.map_or("", |node| node.name()),
         result,
-    )
+    );
+    if let Some(turn) = turn {
+        crate::executor::step_observer::end_turn(ctx, current_dag, node_idx, turn, &result);
+    }
+    result
 }
 
 /// The result of `node`'s dispatch turn, given the reclaim slot. Runs on the
@@ -343,39 +348,22 @@ fn dispatch_plan_node_arm(
     // elected victim actually frees its memory instead of only carrying a
     // flag no one reads.
     service_node_buffer_spill_requests(ctx, current_dag)?;
-    // Single deferred-region guard: skip every non-producer member on
-    // the forward pass so the producer's narrow emit can be parked for
-    // commit-time replay. The flag flips when the commit-time deferred
-    // dispatcher walks the same arms on post-recompute aggregate emits.
-    // One guard, two pass modes — the architectural payoff of routing
-    // both passes through the same operator arms.
-    if !ctx.in_deferred_dispatch && current_dag.is_deferred_consumer(node_idx) {
-        return Ok(());
-    }
-    // Streaming-ingest producer short-circuit. A producer feeding a
-    // streaming-ingest Aggregate runs inside that Aggregate's dispatch turn
-    // (on the main thread, streaming into the bounded channel a scoped
-    // ingest thread drains), so its own topo turn is a no-op — mirroring the
-    // streaming-Output producer-stays / consumer-no-ops split, inverted. The
-    // composition-body guard matches `take_streaming_sender`: a body
-    // operator's index can collide with a top-level producer's, and only the
-    // top-level plan installs ingest edges.
-    if ctx.current_body_node_input_refs.is_none()
-        && ctx.streaming_aggregate_ingest_edges.contains_key(&node_idx)
-    {
-        return Ok(());
-    }
-    // Streaming-probe producer short-circuit. A driver (probe-side)
+    // Single guard for the turns that do nothing here.
+    //
+    // Deferred region: skip every non-producer member on the forward pass so
+    // the producer's narrow emit can be parked for commit-time replay. The
+    // flag flips when the commit-time deferred dispatcher walks the same arms
+    // on post-recompute aggregate emits. One guard, two pass modes: the
+    // architectural payoff of routing both passes through the same arms.
+    //
+    // Streaming ingest or probe: a producer feeding a streaming-ingest
+    // Aggregate runs inside that Aggregate's turn, on this thread, streaming
+    // into the bounded channel a scoped ingest thread drains. A driver
     // producer feeding a streaming-probe Combine runs inside that Combine's
-    // dispatch turn — the Combine materializes its build-side hash table on
-    // the main thread, spawns the probe consumer on its own thread, then
-    // redispatches this driver producer to stream into the bounded channel.
-    // So the driver's own topo turn is a no-op here. Same composition-body
-    // guard as the Aggregate-ingest short-circuit: only the top-level plan
-    // installs probe edges.
-    if ctx.current_body_node_input_refs.is_none()
-        && ctx.streaming_combine_probe_edges.contains_key(&node_idx)
-    {
+    // turn, after the Combine has built its hash table and spawned the probe
+    // thread. Both redispatch the producer, having removed its edge first, so
+    // the producer's own topo turn is a no-op.
+    if ctx.runs_outside_its_turn(current_dag, node_idx) {
         return Ok(());
     }
     let node = current_dag.graph[node_idx].clone();

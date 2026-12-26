@@ -687,6 +687,10 @@ fn emit_ports(
     let removed_port = config.removed_to.as_str();
     let is_removed_port = |port: Option<&str>| matches!(port, Some(p) if p == removed_port);
 
+    let node = &current_dag.graph[node_idx];
+    crate::executor::step_observer::report(ctx, node, None, &kept);
+    crate::executor::step_observer::report(ctx, node, Some(removed_port), &removed);
+
     // Predecessor-slot readers (Merge / Combine) drain by incoming edge, so one
     // slot per distinct producer output port lands in this Cull's own slot
     // keyed `(node_idx, Some(port))`. Materialize each port's set once (multiple

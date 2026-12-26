@@ -22,6 +22,7 @@ use crate::executor::dispatch::{
 };
 use crate::executor::held_failure::{HeldFailure, write_failure};
 use crate::executor::preparation::is_explicit_cancellation;
+use crate::executor::step_observer::StepState;
 use crate::executor::structured_output_guard::StructuredOutputDocumentGuard;
 use crate::executor::{
     DlqEntry, DlqFailureStamp, OutputDeliveryId, build_format_writer, format_group_key,
@@ -412,6 +413,7 @@ fn flush_clean_records_to_writers(
         if slots.is_empty() {
             continue;
         }
+        let errors_before = ctx.output_errors.len();
         let mut signal = ctx.telemetry_producer.clone().map(|producer| {
             let logical_node = ctx.qualified_node_name(&output_name);
             crate::telemetry::SinkSignal::new(producer, logical_node.into_owned())
@@ -422,6 +424,9 @@ fn flush_clean_records_to_writers(
         let slots = match order_clean_slots(ctx, current_dag, &output_name, slots) {
             Ok(slots) => slots,
             Err(error) => {
+                if !is_explicit_cancellation(&error) {
+                    crate::executor::step_observer::end(ctx, &output_name, StepState::Failed);
+                }
                 if let Some(mut signal) = signal.take() {
                     if is_explicit_cancellation(&error) {
                         signal.interrupt();
@@ -448,6 +453,7 @@ fn flush_clean_records_to_writers(
         for slot in &slots {
             if let Err(err) = structured_guard.observe(&output_name, slot.projected.doc_ctx()) {
                 ctx.output_errors.push(err);
+                crate::executor::step_observer::sink_errors(ctx, &output_name, errors_before);
                 if let Some(mut signal) = signal.take() {
                     signal.record_errors(1);
                     signal.fail();
@@ -464,7 +470,6 @@ fn flush_clean_records_to_writers(
             }
             continue;
         };
-        let errors_before = ctx.output_errors.len();
         let truncations_before = ctx.truncation_ledger.truncated_cells(&out_cfg.name);
         match build_format_writer(
             out_cfg,
@@ -542,6 +547,7 @@ fn flush_clean_records_to_writers(
                 ctx.records_emitted += written;
                 // Settle the writer's truncations before they are read.
                 drop(writer);
+                crate::executor::step_observer::sink_errors(ctx, &output_name, errors_before);
                 if let Some(mut signal) = signal.take() {
                     signal.record_records(written);
                     signal.record_bytes(
@@ -577,6 +583,7 @@ fn flush_clean_records_to_writers(
             Err(e) => {
                 let cancelled = is_explicit_cancellation(&e);
                 ctx.output_errors.push(e);
+                crate::executor::step_observer::sink_errors(ctx, &output_name, errors_before);
                 if let Some(mut signal) = signal.take() {
                     signal.record_bytes(
                         sink_byte_counter

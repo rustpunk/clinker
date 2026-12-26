@@ -1843,6 +1843,12 @@ fn run_streaming_combine_probe(
                 detail: "streaming combine probe thread panicked".to_string(),
             })
         });
+        // The step was cut short by its producer's failure, not by its own.
+        ctx.steps.failed_upstream = producer_result.is_err()
+            && matches!(
+                probe,
+                Ok(crate::executor::stream_hop::HopVerdict::UpstreamIncomplete)
+            );
         crate::executor::stream_hop::settle_hop(name, &upstream_name, probe, producer_result)
     });
 
@@ -2600,7 +2606,8 @@ fn drain_block_band_output(
     // A window root or cross-region tee needs the whole
     // slice materialized; the traversal that decides this is walked once and
     // reused by both the streaming guard and the spilled-buffer branch.
-    let needs_materialization = block_band_output_needs_materialization(current_dag, node_idx);
+    let needs_materialization = block_band_output_needs_materialization(current_dag, node_idx)
+        || crate::executor::step_observer::observed(ctx);
 
     // Streaming graft: drain the SAME payload-sorted handle through the
     // back-pressure sink instead of admitting a node-buffer. Take the sender
@@ -3233,7 +3240,9 @@ fn write_combine_output_failure(
         probe_record.clone(),
         clinker_core_types::dlq::DlqErrorCategory::CombineOutputRow,
         cause.message,
-        Some(DlqEntry::stage_combine(combine_name)),
+        Some(DlqEntry::stage_combine(
+            &ctx.qualified_node_name(combine_name),
+        )),
         None,
         cause.field,
         cause.value,

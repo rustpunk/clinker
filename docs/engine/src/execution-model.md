@@ -122,6 +122,15 @@ envelope: execution and batch IDs, pipeline/static/source/record variable
 overlays, a shutdown token, and spill root, quota, and compression policy.
 These parameters affect a run without serving as a second authoring topology.
 
+A program that embeds the engine can also pass a `step_observer`. The run tells
+it when each step starts and how it ends: `Finished`, `Failed`, or `Stopped` by
+another step's failure or a cancellation. The walk ends every step it started,
+so a step the observer was never told about never started. Steps inside a
+composition are named with the calls around them, and their records are shown to
+the observer too, because no Sink outside can read them. A step under a
+correlation key can run again after the commit takes records back. Its latest
+report then replaces the earlier ones.
+
 This is the observed implementation, not the locked destination. D-01 through
 D-11 require Phase 5 / PERF-01 to execute the supplied plan's stored DAG,
 composition bodies, bound schemas, compiled expression artifacts, statistics,

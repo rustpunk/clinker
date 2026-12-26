@@ -1843,7 +1843,7 @@ nodes:
     let dlq = only_file(&files, 1);
     let row = &dlq.rows[0];
     assert_eq!(cell(row, "_cxl_dlq_source_name"), "src");
-    assert_eq!(cell(row, "_cxl_dlq_stage"), "transform:ratio");
+    assert_eq!(cell(row, "_cxl_dlq_stage"), "transform:ratio_call.ratio");
     assert_eq!(cell(row, "id"), "2");
     assert_eq!(cell(row, "amount"), "0");
     assert_eq!(

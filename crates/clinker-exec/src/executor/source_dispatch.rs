@@ -209,7 +209,7 @@ where
         .borrow()
         .slots()
         .contains_buffer(&source_slot_key);
-    if !has_seeded_own_slot && ctx.fused_sources.contains(name.as_str()) {
+    if !has_seeded_own_slot && ctx.source_is_read_by_its_reader(name) {
         return Ok(());
     }
     let source_schema = current_dag.graph[node_idx].stored_output_schema().cloned();

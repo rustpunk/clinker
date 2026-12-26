@@ -261,6 +261,7 @@ where
         }
 
         let records_out = records.len() as u64;
+        crate::executor::step_observer::report(ctx, &current_dag.graph[node_idx], None, &records);
         admit_node_buffer(
             ctx,
             current_dag,

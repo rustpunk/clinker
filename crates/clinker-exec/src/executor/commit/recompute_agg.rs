@@ -253,6 +253,7 @@ pub(crate) fn emit_post_recompute(
     // The stale slot was discarded before finalize; publish the replacement
     // through the ordinary atomic slot/count/registration boundary.
     let agg_name = current_dag.graph[agg_idx].name().to_string();
+    crate::executor::step_observer::report_again(ctx, &current_dag.graph[agg_idx], &projected);
     admit_node_buffer(
         ctx,
         current_dag,

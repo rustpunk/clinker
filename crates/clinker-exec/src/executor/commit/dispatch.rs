@@ -49,6 +49,7 @@ use crate::executor::dispatch::{
     planned_materialized_reader_counts, publish_node_buffer_view, require_node_buffer_input,
     validate_completed_node_buffer_scope,
 };
+use crate::executor::step_observer;
 use crate::pipeline::memory::walk::{NodeBufferSlots, WalkReclaimSet};
 use clinker_plan::error::PipelineError;
 use clinker_plan::plan::CompositionBodyId;
@@ -164,7 +165,14 @@ fn dispatch_deferred_inner(
         if !needs_recurse {
             continue;
         }
-        recurse_into_body(ctx, current_dag, composition_idx, body_id, events)?;
+        // The call's own turn ended on the forward pass; its deferred steps
+        // run now, so the call is reported as running again around them.
+        let call = &current_dag.graph[composition_idx];
+        step_observer::begin(ctx, call.name(), call.kind_name());
+        let recursed = recurse_into_body(ctx, current_dag, composition_idx, body_id, events);
+        let state = step_observer::ending(ctx, &recursed);
+        step_observer::end(ctx, call.name(), state);
+        recursed?;
     }
 
     Ok(())

@@ -4,6 +4,20 @@ All notable changes to Clinker are tracked here.
 
 ## Unreleased
 
+### Added — a program running Clinker can follow each step
+
+`PipelineRunParams::step_observer` takes a `StepObserver`. It is told when each
+step starts and whether it finished, failed or was stopped, so a step the run
+never reached can be told apart from one that handed on no rows. It is also shown
+the records each step inside a composition hands on, one Route branch at a time,
+with the names of the calls around it. Runs from the command line are unchanged.
+
+### Changed — rejected rows name the composition call
+
+**Breaking:** for a Transform or Combine inside a composition, `_cxl_dlq_stage`
+now starts with the name of the call, as in `transform:enrich.parse`. It was
+`transform:parse`, which was the same for every call of the composition.
+
 ### Fixed — a workspace can hold thousands of channels
 
 A catalog now holds up to 65,536 entries. The limit was 1,024 over all kinds,

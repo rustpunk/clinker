@@ -2109,6 +2109,12 @@ fn run_streaming_aggregate_ingest(
                 detail: "streaming aggregate ingest thread panicked".to_string(),
             })
         });
+        // The step was cut short by its producer's failure, not by its own.
+        ctx.steps.failed_upstream = producer_result.is_err()
+            && matches!(
+                ingest,
+                Ok(crate::executor::stream_hop::HopVerdict::UpstreamIncomplete)
+            );
         crate::executor::stream_hop::settle_hop(name, &upstream_name, ingest, producer_result)
     });
 

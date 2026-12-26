@@ -358,7 +358,7 @@ Every DLQ record includes these metadata columns:
 | `_cxl_dlq_source_row` | 1-based row number in the source file |
 | `_cxl_dlq_triggering_field` | The field whose evaluation failed, when the failure names one; empty for collateral rejections |
 | `_cxl_dlq_triggering_value` | The value the failure reported, when it carries one (for example the text that failed to convert) |
-| `_cxl_dlq_stage` | Name of the transform or aggregate node where the error occurred |
+| `_cxl_dlq_stage` | Name of the transform or aggregate node where the error occurred. Inside a composition, the name of the call comes first, as in `transform:enrich.parse` |
 | `_cxl_dlq_route` | Route branch name (if the error occurred after routing) |
 | `_cxl_dlq_trigger` | `true` when the row's own failure dead-lettered it; `false` when another row's failure took it along (a `correlated` or `document_rejected` row, or a Combine build row) |
 | `_cxl_dlq_source_record` | One of the record columns rather than a metadata column: present in any file a Source rejection can reach under `strategy: continue`, and filled only for a record-grained E345 rejection. Contains the fixed-width line text or a JSON array of decoded CSV cells, preserving the physical row without assigning it a declared record shape. |

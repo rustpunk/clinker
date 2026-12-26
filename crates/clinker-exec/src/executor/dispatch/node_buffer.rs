@@ -81,6 +81,7 @@ pub(crate) fn tee_emit_to_region_input_buffers(
     emit_rows: &[(Record, crate::executor::stream_event::SourceRowId)],
 ) -> Result<(), PipelineError> {
     use petgraph::visit::EdgeRef;
+    crate::executor::step_observer::report(ctx, &current_dag.graph[producer_idx], None, emit_rows);
     let mut crossing_edges: Vec<petgraph::graph::EdgeIndex> = Vec::new();
     for edge_ref in current_dag
         .graph
