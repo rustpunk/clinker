@@ -1398,6 +1398,12 @@ pub struct AdmissionTicket {
     lane: AdmissionLane,
 }
 
+/// How often a signal that meets a held arena tries again before it is dropped.
+/// Another producer holds the arena only to write one signal into its slot, so
+/// this outlasts two steps that end at the same moment. It never sleeps: a run
+/// loses tens of microseconds at most, whoever holds the arena.
+const ADMISSION_RETRIES: u32 = 1024;
+
 impl TelemetryProducer {
     /// Apply exact field policy and admit one log record without blocking.
     pub fn emit_log(&self, event: LogEvent<'_>) -> AdmissionOutcome {
@@ -1562,7 +1568,15 @@ impl TelemetryProducer {
 
     fn admit_sampled<T: Serialize>(&self, ticket: AdmissionTicket, signal: &T) -> AdmissionOutcome {
         let lane = ticket.lane;
-        let mut shared = match self.shared.try_lock() {
+        let mut attempt = self.shared.try_lock();
+        for _ in 0..ADMISSION_RETRIES {
+            if !matches!(attempt, Err(TryLockError::WouldBlock)) {
+                break;
+            }
+            std::hint::spin_loop();
+            attempt = self.shared.try_lock();
+        }
+        let mut shared = match attempt {
             Ok(shared) => shared,
             Err(TryLockError::WouldBlock) => {
                 self.stats.contended.fetch_add(1, Ordering::Relaxed);
