@@ -425,7 +425,7 @@ nodes:
 }
 
 #[test]
-fn nested_modes_invalid_second_physical_file_fails_with_no_rows_written() {
+fn nested_modes_invalid_second_physical_file_fails_with_none_of_its_rows_written() {
     use clinker_exec::source::{SourceInput, multi_file::FileSlot};
     for format in ["json", "xml"] {
         for failure in ["bom", "utf8", "declaration-or-bom32"] {
@@ -471,7 +471,10 @@ nodes:
             let result = common::run_config(&config, [("rows".into(), SourceInput::Files(files))].into(), writers, &params());
             let error = result.expect_err("invalid second input must fail");
             assert!(error.to_string().contains("UTF"), "{format}/{failure}: {error}");
-            assert_eq!(output.contents(), b"", "{format}/{failure}: a failed Source writes no rows");
+            // The Source streams into the Sink, so the first file's row is
+            // already written when the second file fails. The run fails and
+            // the output is never finished, so a staged file is not published.
+            assert_eq!(output.contents(), b"{\"id\":1}\n", "{format}/{failure}: only the valid file's row is written");
         }
     }
 }

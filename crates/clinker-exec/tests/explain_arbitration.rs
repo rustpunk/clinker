@@ -170,16 +170,21 @@ fn explain_arbitration_semantics_are_not_inverted() {
         "hash Aggregate accumulates the full group table and spills it; it never pauses"
     );
 
-    // The materialized Source→Aggregate boundary surfaces as a priority-0
-    // node_buffer edge — the cheapest spill victim class.
+    // The Source streams into the Aggregate, so that boundary holds no
+    // buffer. The materialized Aggregate→Sink boundary surfaces as a
+    // priority-0 node_buffer edge — the cheapest spill victim class.
+    assert!(
+        !text.contains("edge source.orders -> aggregation.dept_totals:"),
+        "a streamed boundary has no node_buffer edge, got:\n{text}"
+    );
     assert!(
         text.contains("=== Buffer Edges ===")
-            && text.contains("edge source.orders -> aggregation.dept_totals:")
+            && text.contains("edge aggregation.dept_totals -> sink.out:")
             && text.contains(
                 "arbitration: spill_priority=0, can_back_pressure=false, \
                  predicted_peak=0B, predicted_freed=0B"
             ),
-        "expected a priority-0 node_buffer edge for the materialized Source→Aggregate boundary, got:\n{text}"
+        "expected a priority-0 node_buffer edge for the materialized Aggregate→Sink boundary, got:\n{text}"
     );
 }
 
@@ -292,15 +297,15 @@ fn explain_nonzero_predictions_are_surfaced() {
          its subtree reclaim equals its own freed (nothing downstream accumulates more)"
     );
 
-    // The node_buffer slot between the sized Source and the Aggregate holds
-    // the producer's materialized output, so it carries the producer's
-    // non-zero predicted volume.
+    // The node_buffer slot between the Aggregate and the Sink holds the
+    // producer's materialized output, so it carries the producer's non-zero
+    // predicted volume. The Source streams into the Aggregate and has none.
     assert!(
         text.contains(
             "arbitration: spill_priority=0, can_back_pressure=false, \
-             predicted_peak=1K, predicted_freed=1K (producer: source)"
+             predicted_peak=1K, predicted_freed=1K (producer: aggregation)"
         ),
-        "the Source→Aggregate node_buffer edge must carry the producer's non-zero volume, got:\n{text}"
+        "the Aggregate→Sink node_buffer edge must carry the producer's non-zero volume, got:\n{text}"
     );
 }
 

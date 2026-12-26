@@ -2,11 +2,11 @@
 //!
 //! These predicates decide which `producer → streaming-consumer` edges
 //! bypass a `node_buffers` slot and stream record-by-record over a bounded
-//! channel. The consumer side is parameterized over consumer kind, with
-//! `Output` (a file-writer thread) as the sole certified consumer kind
-//! today. Both `--explain` (plan-only) and the runtime dispatcher consult
-//! the same predicates so the buffer-class annotation can never drift from
-//! what the dispatcher actually does.
+//! channel. The consumer side is parameterized over consumer kind: a Sink's
+//! writer thread, an Aggregate's ingest, a hash Combine's probe. Both
+//! `--explain` (plan-only) and the runtime dispatcher consult the same
+//! predicates so the buffer-class annotation can never drift from what the
+//! dispatcher actually does.
 
 use std::collections::{HashMap, HashSet};
 
@@ -234,6 +234,9 @@ pub enum StreamClass {
 ///   (Merge.interleave fusion or single-Transform fusion). The Source
 ///   dispatch arm returns without admitting a buffer; the downstream
 ///   fused consumer takes the receiver directly.
+/// - A **Source** whose single downstream is a streaming-eligible consumer,
+///   as decided by [`certify_streaming_edge`]. Its arm canonicalizes each
+///   record and hands it on in bounded batches.
 /// - A fused **Transform** whose single downstream is a streaming-
 ///   eligible Output, as decided by [`certify_streaming_edge`]. Such a
 ///   Transform hands each bounded batch straight to the streaming Output
@@ -309,7 +312,7 @@ pub fn classify_stream_nodes(
                 }
                 // Any producer the eligibility predicate accepts as
                 // feeding a streaming consumer (Output writer, Aggregate
-                // ingest, or Combine probe) — fused Transform, non-fused
+                // ingest, or Combine probe) — Source, fused Transform, non-fused
                 // Merge, single-branch Route, streaming Aggregate, inline
                 // Combine probe, pure-range block-band Combine output drain
                 // — streams its output over the bounded channel and admits
@@ -318,7 +321,8 @@ pub fn classify_stream_nodes(
                 // Aggregate; equi+range / sort-merge / grace-hash Combine)
                 // and window roots, so this branch only fires for genuinely
                 // streaming producers.
-                PlanNode::Transform { .. }
+                PlanNode::Source { .. }
+                | PlanNode::Transform { .. }
                 | PlanNode::Merge { .. }
                 | PlanNode::Route { .. }
                 | PlanNode::Aggregation { .. }
@@ -468,6 +472,12 @@ pub fn compute_streaming_combine_probe_edges(
 /// because a window rooted at the producer needs the producer's full
 /// output materialized and streaming would starve it):
 ///
+/// - `Source`: its arm hands each record it takes from its reader to the
+///   consumer. A consumer whose own expressions read `$source.count` keeps
+///   the Source materialized: that total is known only once the Source has
+///   ended, and such a consumer reads it on every record. So does a CSV
+///   `Output` whose header depends on every record the Source reads
+///   ([`csv_header_needs_every_record`]).
 /// - fused `Merge.interleave` (issue #72): a `PlanNode::Merge` in
 ///   `interleave` mode whose every direct predecessor is a fused Source.
 /// - non-fused `Merge` (concat, or interleave with non-Source inputs):
@@ -599,7 +609,107 @@ pub fn certify_streaming_edge(
         _ => return None,
     };
 
+    let (producer, consumer) = (&plan.graph[producer_idx], &plan.graph[consumer_idx]);
+    if matches!(producer, PlanNode::Source { .. })
+        && (reads_source_count(consumer) || csv_header_needs_every_record(producer, consumer))
+    {
+        return None;
+    }
+
     certify_linear_producer(plan, producer_idx, fused_transforms)
+}
+
+/// Whether a CSV `Output` can only know its header once `source` has ended.
+///
+/// An `auto_widen` Source carries each record's undeclared fields to the
+/// Output, which writes them as columns. A CSV or fixed-width file gives every
+/// record the same fields, so the first record settles the header. The other
+/// formats can add a field on any record, and the Output then needs the whole
+/// input to write the union of their columns.
+fn csv_header_needs_every_record(source: &PlanNode, output: &PlanNode) -> bool {
+    use crate::config::{InputFormat, OutputFormat, pipeline_node::OnUnmapped};
+
+    let (
+        PlanNode::Source {
+            resolved: Some(source),
+            ..
+        },
+        PlanNode::Sink {
+            resolved: Some(output),
+            ..
+        },
+    ) = (source, output)
+    else {
+        return false;
+    };
+    matches!(output.sink.format, OutputFormat::Csv(_))
+        && output.sink.include_unmapped
+        && matches!(source.body.on_unmapped, OnUnmapped::AutoWiden)
+        && !matches!(
+            source.body.source.format,
+            InputFormat::Csv(_) | InputFormat::FixedWidth(_)
+        )
+}
+
+/// Whether a streaming consumer's own expressions read `$source.count`.
+///
+/// Fed by a materialized Source, the consumer starts after that Source has
+/// ended, so every record sees its final total. Fed by a streaming one it
+/// would see `Null` instead.
+fn reads_source_count(consumer: &PlanNode) -> bool {
+    use cxl::analyzer::visitor::{Visitor, walk_expr};
+    use cxl::ast::Expr;
+
+    #[derive(Default)]
+    struct Finder {
+        found: bool,
+    }
+    impl Visitor for Finder {
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::SourceAccess { field, .. } | Expr::QualifiedSourceAccess { field, .. }
+                    if field.as_ref() == "count" =>
+                {
+                    self.found = true;
+                }
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+
+    let mut finder = Finder::default();
+    let mut visit_program = |program: &cxl::typecheck::TypedProgram| {
+        for statement in &program.program.statements {
+            finder.visit_statement(statement);
+        }
+    };
+    match consumer {
+        PlanNode::Aggregation { typed, .. } => visit_program(typed),
+        PlanNode::Combine {
+            typed,
+            decomposed_predicate,
+            ..
+        } => {
+            if let Some(body) = typed {
+                visit_program(body);
+            }
+            if let Some(predicate) = decomposed_predicate {
+                for equality in &predicate.equalities {
+                    visit_program(&equality.left_program);
+                    visit_program(&equality.right_program);
+                }
+                if let Some(residual) = &predicate.residual {
+                    visit_program(residual);
+                }
+                for range in &predicate.ranges {
+                    finder.visit_expr(&range.left_expr);
+                    finder.visit_expr(&range.right_expr);
+                }
+            }
+        }
+        _ => {}
+    }
+    finder.found
 }
 
 /// Resolve the sole incoming producer of a linear (single-fan-in)
@@ -623,7 +733,7 @@ fn single_incoming_producer(
 
 /// Certify the producer-kind half of a streaming edge: given the resolved
 /// producer index, return `Some(producer_idx)` when the producer is a
-/// linear streaming source (fused `Merge.interleave`, non-fused `Merge`, a
+/// linear streaming source (`Source`, fused `Merge.interleave`, non-fused `Merge`, a
 /// `Source → Transform` the plan fuses, single-branch `Route`,
 /// streaming-strategy `Aggregate`, hash build-probe `Combine`, or pure-range
 /// block-band `Combine`) feeding only the consumer and rooting no
@@ -661,6 +771,14 @@ fn certify_linear_producer(
     };
 
     match &plan.graph[producer_idx] {
+        PlanNode::Source { .. } => {
+            // A Source feeding several readers must keep its rows for each of
+            // them, so only a Source with one reader streams.
+            if !has_single_outgoing(plan, producer_idx) || roots_window(producer_idx) {
+                return None;
+            }
+            Some(producer_idx)
+        }
         PlanNode::Merge { .. } => {
             // Fused Merge.interleave streams off the live Source channels
             // directly inside `merge_fused_interleave`; the non-fused

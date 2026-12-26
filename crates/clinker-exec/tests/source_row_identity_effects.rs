@@ -455,7 +455,7 @@ fn deliveries_state_retains_row_and_terminal_consumer_identity() {
     let correlation = compact(include_str!("../src/executor/correlation_dispatch.rs"));
 
     assert!(
-        dispatch.contains("ok_deliveries:HashSet<crate::executor::stream_event::OutputDeliveryId>"),
+        dispatch.contains("ok_deliveries:crate::executor::source_rows::OutputDeliverySet"),
         "ExecutorContext must retain typed per-consumer delivery evidence"
     );
     for (name, source) in [

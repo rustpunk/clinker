@@ -553,17 +553,16 @@ fn destination_fault_matrix(yaml: &str) {
                     let report = result.expect("explicit cancellation remains interruption");
                     assert!(report.interrupted);
                     assert_eq!(
-                        report.counters.records_written, 0,
-                        "accepted bytes do not commit a cancelled operation"
+                        report.counters.records_written, 2,
+                        "the destination holds both rows; only the flush was cancelled"
                     );
                 } else {
                     assert_broken_pipe(&result.expect_err("real failure wins over shutdown"));
                 }
                 let (writes, flushes) = *calls.lock().unwrap();
-                let records = if matches!(fault, DestinationFault::Flush) {
-                    2
-                } else {
-                    0
+                let records = match fault {
+                    DestinationFault::Flush | DestinationFault::CancelAfterWrite => 2,
+                    DestinationFault::Refuse { .. } => 0,
                 };
                 match fault {
                     DestinationFault::Refuse { prefix } => {
@@ -581,10 +580,12 @@ fn destination_fault_matrix(yaml: &str) {
                         assert_eq!(flushes, 1);
                     }
                     DestinationFault::CancelAfterWrite => {
+                        // Both rows gather into the one write that requests
+                        // the shutdown.
                         let expected = if yaml == STREAMING_PIPELINE {
-                            b"id,label\n2,beta\n".as_slice()
+                            b"id,label\n2,beta\n1,alpha\n".as_slice()
                         } else {
-                            b"id,label\n1,alpha\n".as_slice()
+                            b"id,label\n1,alpha\n2,beta\n".as_slice()
                         };
                         assert_eq!(output.bytes(), expected);
                         assert_eq!((writes, flushes), (1, 0));
@@ -690,9 +691,9 @@ fn terminal_fan_out_writers_are_not_reused_and_sibling_failures_survive() {
         if cancelled {
             let report = result.expect("no poisoned continuation after cancellation");
             assert!(report.interrupted);
-            assert_eq!(report.counters.records_written, 0);
+            assert_eq!(report.counters.records_written, 2);
             assert_eq!(*primary_calls.lock().unwrap(), (1, 0));
-            assert_eq!(output.bytes(), b"id,label\n1,alpha\n");
+            assert_eq!(output.bytes(), b"id,label\n1,alpha\n2,beta\n");
         } else {
             let PipelineError::Multiple(errors) = result.unwrap_err() else {
                 panic!("two independent errors")
@@ -711,7 +712,7 @@ fn terminal_fan_out_writers_are_not_reused_and_sibling_failures_survive() {
         assert_eq!(actual.failed, u64::from(!cancelled));
         assert_eq!(actual.interrupted, u64::from(cancelled));
         assert_eq!(actual.errors, if cancelled { 0 } else { 2 });
-        assert_eq!(actual.records, 0);
+        assert_eq!(actual.records, if cancelled { 2 } else { 0 });
         assert_eq!(actual.bytes, output.bytes().len() as u64);
         assert_admitted_spans(
             &actual,

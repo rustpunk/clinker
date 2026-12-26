@@ -509,7 +509,7 @@ nodes:
                             operations[..operation].iter().map(Vec::len).sum::<usize>()
                                 + operations[operation]
                                     .len()
-                                    .min(clinker_format::preparation::PROGRESS_BYTES / 2)
+                                    .min(clinker_format::preparation::PROGRESS_BYTES)
                         }
                         "zero" => 0,
                         _ => usize::MAX,
@@ -5612,7 +5612,7 @@ nodes:
                     assert!(report.interrupted);
                     assert_eq!(report.counters.records_written, 0);
                     assert_eq!(calls.load(Ordering::SeqCst), 1);
-                    let n = clinker_format::preparation::PROGRESS_BYTES / 2;
+                    let n = clinker_format::preparation::PROGRESS_BYTES;
                     (n, [1, 0, 0, 0, n as u64, 0, 1], SpanStatus::Unset)
                 }
                 _ => {

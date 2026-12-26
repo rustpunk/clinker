@@ -640,9 +640,9 @@ fn barrier_verifies_each_physical_file_independently() {
         !output.contains("bad-one"),
         "the inverted second file leaked: {output}"
     );
-    assert!(
-        output.is_empty(),
-        "a failed Source wrote rows before the run failed: {output}"
+    assert_eq!(
+        output, "key,payload\n1,good-one\n2,good-two\n",
+        "only the verified first file reaches the Sink before the run fails"
     );
 }
 

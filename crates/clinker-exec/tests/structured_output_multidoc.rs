@@ -44,7 +44,40 @@ fn run_yaml(yaml: &str, readers: SourceReaders) -> Result<String, String> {
         .map_err(|e| format!("{e}"))
 }
 
+/// The body's columns: a segment tag and its first element where the writer
+/// maps only its own names, and any two for the other writers.
+fn body_columns(output_format: &str) -> [&'static str; 2] {
+    match output_format {
+        "x12" | "edifact" => ["seg_id", "e01"],
+        "hl7" => ["seg_id", "f01"],
+        _ => ["id", "tag"],
+    }
+}
+
 fn single_source_yaml(output_format: &str) -> String {
+    // The Sink meets the first file's rows before the second file opens, so
+    // each writer needs what one document needs for the document count to be
+    // what it refuses.
+    let options = match output_format {
+        "x12" => {
+            r#"      options:
+        interchange:
+          ["00", "          ", "00", "          ", "ZZ", "SENDER         ",
+           "ZZ", "RECEIVER       ", "240101", "1200", "U", "00401",
+           "000000001", "0", "P", ":"]
+        group_header: ["PO", "SENDER", "RECEIVER", "20240101", "1200", "1", "X", "004010"]
+        set_type: "850"
+"#
+        }
+        "edifact" => {
+            r#"      options:
+        interchange: ["UNOA:1", "SENDER", "RECEIVER", "240101:1200", "REF1"]
+        message_type: "ORDERS:D:96A:UN"
+"#
+        }
+        _ => "",
+    };
+    let [tag_column, value_column] = body_columns(output_format);
     format!(
         r#"
 pipeline:
@@ -57,8 +90,8 @@ nodes:
       type: csv
       glob: ./*.csv
       schema:
-        - {{ name: id, type: int }}
-        - {{ name: tag, type: string }}
+        - {{ name: {tag_column}, type: string }}
+        - {{ name: {value_column}, type: string }}
   - type: sink
     name: out
     input: body
@@ -66,18 +99,19 @@ nodes:
       name: out
       type: {output_format}
       path: out.{output_format}
-"#
+{options}"#
     )
 }
 
 #[test]
 fn structured_single_writer_outputs_reject_multi_file_bodies() {
     for output_format in ["swift", "x12", "edifact", "hl7"] {
+        let header = body_columns(output_format).join(",");
         let readers: SourceReaders = HashMap::from([(
             "body".to_string(),
             clinker_exec::executor::SourceInput::Files(vec![
-                slot("a", "id,tag\n1,A\n"),
-                slot("b", "id,tag\n2,B\n"),
+                slot("a", &format!("{header}\nBEG,A\n")),
+                slot("b", &format!("{header}\nPO1,B\n")),
             ]),
         )]);
 

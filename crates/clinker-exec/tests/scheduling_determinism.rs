@@ -137,16 +137,12 @@ fn run_params(memory_test: MemoryTestOverrides) -> PipelineRunParams {
 /// The `memory.limit` of a pressure run; its pressure is ledger capacity.
 const AMPLE_LIMIT: &str = "512M";
 
-/// The ledger capacity the pressure runs are held to: 118,000 bytes.
+/// The ledger capacity the pressure runs are held to: 80,000 bytes.
 ///
-/// The test ran under `memory.limit: 128K` (131,072 bytes) before capacity
-/// existed, which is above what the same input charges with ample memory
-/// (118,384 bytes at its peak), so that figure could not force a spill on
-/// its own. 118,000 bytes lies below that peak and above what cannot spill:
-/// `agg_large`'s input materialization projects 117,680 bytes (8,880
-/// charged plus 108,800 temporary), and a capacity below that fails with
-/// E310 naming `agg_large` instead of completing.
-const PRESSURE_CAPACITY: u64 = 118_000;
+/// It lies between the two figures that would make the pressure runs prove
+/// nothing: with ample memory the same input charges about 116,000 bytes at
+/// its peak, and at 40,000 bytes the run is refused instead of completing.
+const PRESSURE_CAPACITY: u64 = 80_000;
 
 // The capacity never exceeds the limit the test ran under before capacity
 // existed.

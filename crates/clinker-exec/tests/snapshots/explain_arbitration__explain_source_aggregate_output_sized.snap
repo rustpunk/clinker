@@ -21,7 +21,7 @@ source.orders:
   ordering_provenance: NoOrdering
   partitioning: Single
   partitioning_provenance: SingleStream
-  buffer: materialized
+  buffer: streaming
   arbitration: spill_priority=N/A, can_back_pressure=true, predicted_peak=1K, predicted_freed=0B, predicted_subtree_reclaim=1K
 
 aggregation.dept_totals:
@@ -41,10 +41,6 @@ sink.out:
   arbitration: spill_priority=N/A, can_back_pressure=false, predicted_peak=1K, predicted_freed=0B, predicted_subtree_reclaim=0B
 
 === Buffer Edges ===
-
-edge source.orders -> aggregation.dept_totals:
-  buffer: node_buffer (slot=0)
-  arbitration: spill_priority=0, can_back_pressure=false, predicted_peak=1K, predicted_freed=1K (producer: source)
 
 edge aggregation.dept_totals -> sink.out:
   buffer: node_buffer (slot=1)

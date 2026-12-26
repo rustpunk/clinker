@@ -454,21 +454,18 @@ fn ill_conditioned_line(g: i64) -> String {
     format!("{g},1,0.3333333333333333,0.3333333333333333,0.01")
 }
 
-/// Ledger capacity of the spilling ill-conditioned run: 6 MiB (6,291,456
+/// Ledger capacity of the spilling ill-conditioned run: 2 MiB (2,097,152
 /// bytes).
 ///
-/// With ample memory the fixture charges P = 9,437,784 bytes at its peak, of
-/// which the Aggregate's own state is 4,915,200 and the Source's buffer
-/// feeding it 4,521,984. It completes at M = 4,523,000 bytes and is refused
-/// at 4,520,000, where the Source buffer's materialization (4,522,584 bytes
-/// projected) no longer fits. 6 MiB lies between M and P. At it the hash
-/// table spills at rows 2,098, 4,096, 6,194, 8,192, 10,290 and 12,288: its
-/// periodic memory check spills it at 4,096 and 8,192, where the first and
-/// second passes end, so no spill run holds rows of two passes and each
-/// group's three addends reach the finalize merge from three different runs.
-/// The fixture is new, so there is no earlier limit L; every run's
-/// `memory.limit` is 512M.
-const ILL_SPILL_CAPACITY: u64 = 6 * 1024 * 1024;
+/// With ample memory the fixture charges P = 5,964,664 bytes at its peak,
+/// nearly all of it the state of the Aggregate's groups: the Source streams
+/// its rows into the Aggregate instead of holding them in a buffer. Each pass
+/// over the input visits every group once, so 2 MiB, under half of P, fills
+/// up within one pass. The hash table therefore spills between any two
+/// addends of a group, and its three addends reach the finalize merge from
+/// three different runs. The fixture still completes, with the same result,
+/// at 1,500,000 bytes. Every run's `memory.limit` is 512M.
+const ILL_SPILL_CAPACITY: u64 = 2 * 1024 * 1024;
 
 /// `sum`, `avg` and `weighted_avg` of an ill-conditioned float column, and
 /// `sum` of a decimal column, are exact whether the Aggregate holds every

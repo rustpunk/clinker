@@ -45,9 +45,10 @@ use memory_pressure::{assert_capacity_below_ample_peak, assert_spill_engaged};
 /// Tight ledger capacity of the group-by run: 80 KiB, small enough that the
 /// hash aggregate's group-count threshold trips. The run completes at 80,000
 /// bytes (at 70,000 the CSV reader's 16 KiB admission falls short), and the
-/// same input with ample memory charges 84,632 bytes at its peak. The 1M limit
-/// the test ran under before capacity existed lies above that peak, so the
-/// capacity is taken inside the window.
+/// same input with ample memory, held whole because the Aggregate reads
+/// `$source.count`, charges more than that at its peak. The 1M limit the test
+/// ran under before capacity existed lies above that peak, so the capacity is
+/// taken inside the window.
 const TIGHT_CAPACITY: u64 = 80 * 1024;
 /// Roomy budget: far above the working set, so nothing spills — the resident
 /// half of every across-budget pair, and the `memory.limit` of every run.
@@ -433,7 +434,7 @@ nodes:
         - ts
       cxl: |
         emit ts = ts
-        emit n = count(*)
+        emit n = if max($source.count) > 0 then count(*) else 0
   - type: sink
     name: out
     input: by_ts

@@ -577,10 +577,6 @@ nodes:
             "xml-ordinary" => b"<row><id>1</id></row>",
             _ => b"<Root><items><row><id>1</id></row></items><manifest><batch>7</batch></manifest></Root>",
         };
-        // Only this layout streams its rows into the Sink as they are read
-        // (Source -> Transform -> Sink); every other layout's Sink runs only
-        // after a complete read.
-        let streams_into_sink = *mode == "xml-prescan";
         let accepted: &[u8] = if *mode == "xml-prescan" {
             b"{\"id\":1,\"batch\":7}\n"
         } else {
@@ -652,16 +648,10 @@ nodes:
                 "{mode}: {error:?}"
             );
             assert_eq!(progress.sample().records_read, count, "{mode}/{variant}");
-            // The walk stops at the reader's failure, so a Sink fed from the
-            // Source's buffered arm writes nothing, and a streaming Sink holds
-            // the rows delivered to it before the failure, unclosed.
+            // Rows stream into the Sink as they are read, so it holds the
+            // rows read before the reader's failure, unclosed.
             let output = std::fs::read(&path).unwrap();
-            let delivered: &[u8] = if streams_into_sink && !late {
-                accepted
-            } else {
-                b""
-            };
-            assert_eq!(output, delivered, "{mode}/{variant}");
+            assert_eq!(output, accepted, "{mode}/{variant}");
             let mut records = 0;
             let mut bytes = 0;
             let mut source_failed = 0;
@@ -685,13 +675,10 @@ nodes:
             // A streaming Sink whose input stopped without its end records a
             // failure with one error, never a completion.
             assert_eq!(
-                sink_errors,
-                u64::from(streams_into_sink),
+                (sink_errors, sink_failed, sink_completed),
+                (1, 1, 0),
                 "{mode}/{variant}"
             );
-            if streams_into_sink {
-                assert_eq!((sink_failed, sink_completed), (1, 0), "{mode}/{variant}");
-            }
         }
         assert!(executed.insert(*mode));
     }
@@ -699,7 +686,7 @@ nodes:
 }
 
 #[test]
-fn physical_failed_files_keep_source_population_and_lifecycle_and_write_no_rows() {
+fn physical_failed_files_keep_source_population_lifecycle_and_the_rows_read_first() {
     use clinker_exec::progress::RunProgress;
     use clinker_exec::telemetry::{MetricKey, TelemetryArena};
     use clinker_plan::config::ClinkerToml;
@@ -850,24 +837,28 @@ nodes:
                 "{format}/{variant}: {error:?}"
             );
             assert_eq!(progress.sample().records_read, count, "{format}/{variant}");
-            // The walk stops at the reader's failure, so the Sink writes none
-            // of the rows read before it.
-            assert_eq!(std::fs::read(&output).unwrap(), b"", "{format}/{variant}");
+            // Rows stream into the Sink as they are read, so it holds the
+            // rows read before the reader's failure.
+            let output = std::fs::read(&output).unwrap();
+            assert_eq!(output, accepted, "{format}/{variant}");
             let (mut records, mut bytes, mut started, mut failed, mut completed) = (0, 0, 0, 0, 0);
+            let mut sink_errors = 0;
             while let Some(batch) = receiver.try_recv_batch() {
                 records += batch.metric(MetricKey::SinkRecords);
                 bytes += batch.metric(MetricKey::SinkBytes);
                 started += batch.metric(MetricKey::SourceStarted);
                 failed += batch.metric(MetricKey::SourceFailed);
                 completed += batch.metric(MetricKey::SourceCompleted);
-                assert_eq!(batch.metric(MetricKey::SinkErrors), 0);
+                sink_errors += batch.metric(MetricKey::SinkErrors);
                 assert_eq!(batch.metric(MetricKey::SourceInterrupted), 0);
             }
             assert_eq!(
                 (records, bytes, started, failed, completed),
-                (0, 0, 1, 1, 0),
+                (count, accepted.len() as u64, 1, 1, 0),
                 "{format}/{variant}"
             );
+            // The Sink's input stopped without its end, which is its one error.
+            assert_eq!(sink_errors, 1, "{format}/{variant}");
         }
     }
 }

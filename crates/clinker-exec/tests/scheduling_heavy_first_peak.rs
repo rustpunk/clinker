@@ -42,7 +42,8 @@ const HUGE_LIMIT: &str = "100G";
 /// ONE tiny output row but must first materialize its whole source input as
 /// the `node_buffer` slot feeding it — the large reclaimable footprint the
 /// scheduler front-loads, released the moment the Aggregate drains that
-/// slot. Light chain: many groups reduced with `collect`, so its output is
+/// slot. Both Aggregates read `$source.count`, which is known only once the
+/// Source has ended, so neither streams its input. Light chain: many groups reduced with `collect`, so its output is
 /// a non-trivial materialized buffer that the `Combine` holds.
 ///
 /// The two chains converge on a `Combine` so both outputs are live when the
@@ -88,6 +89,7 @@ nodes:
       cxl: |
         emit k = k
         emit total = sum(v)
+        emit rows = max($source.count)
   - type: aggregate
     name: light_agg
     input: light_src
@@ -96,6 +98,7 @@ nodes:
       cxl: |
         emit k = k
         emit items = collect(v)
+        emit rows = max($source.count)
   - type: combine
     name: joined
     input:

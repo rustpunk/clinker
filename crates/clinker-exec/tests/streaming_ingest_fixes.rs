@@ -692,9 +692,8 @@ fn streaming_no_document_single_table_byte_identical() {
 /// An Aggregate whose `sum` argument is a decimal on some rows and a float on
 /// others. `amount.clamp(0, 100)` is typed `numeric`, so the typechecker cannot
 /// see that one branch is a decimal and the other a float; the run-time rule
-/// catches the group that holds both. A direct `Source → Aggregate` edge keeps
-/// the materialized per-document flush (a bare Source is not a certified
-/// streaming producer), so each file's groups are finalized on their own.
+/// catches the group that holds both. Each file is its own document, so each
+/// file's groups are finalized on their own.
 const MIXED_DECIMAL_FLOAT_YAML: &str = r#"
 pipeline:
   name: mixed_decimal_float
@@ -735,8 +734,35 @@ nodes:
       include_unmapped: true
 "#;
 
+/// A second reader of the Source, which keeps its rows in a materialized slot
+/// instead of streaming them into the Aggregate.
+const SECOND_READER: &str = r#"  - type: sink
+    name: copy
+    input: events
+    config:
+      name: copy
+      type: csv
+      path: copy.csv
+"#;
+
+#[test]
+fn mixed_decimal_float_group_is_dead_lettered_streamed() {
+    assert_streaming_ingest(
+        MIXED_DECIMAL_FLOAT_YAML,
+        "source.events",
+        "aggregation.by_category",
+    );
+    assert_mixed_decimal_float_group_is_dead_lettered(MIXED_DECIMAL_FLOAT_YAML);
+}
+
 #[test]
 fn mixed_decimal_float_group_is_dead_lettered_materialized() {
+    assert_mixed_decimal_float_group_is_dead_lettered(&format!(
+        "{MIXED_DECIMAL_FLOAT_YAML}{SECOND_READER}"
+    ));
+}
+
+fn assert_mixed_decimal_float_group_is_dead_lettered(yaml: &str) {
     // Three documents, one group each: `a` adds a decimal and a float, `b`
     // only floats, `c` only decimals. Each failing group sits alone in its
     // document, so the test does not depend on which sibling groups a
@@ -755,7 +781,7 @@ fn mixed_decimal_float_group_is_dead_lettered_materialized() {
             "category,kind,amount,price\nc,d,1.50,9.5\nc,d,2.25,9.5\n",
         ),
     ];
-    let config = parse_config(MIXED_DECIMAL_FLOAT_YAML).expect("parse mixed pipeline");
+    let config = parse_config(yaml).expect("parse mixed pipeline");
     let plan = config
         .compile(&CompileContext::default())
         .expect("a numeric-typed branch compiles; the run-time rule is its backstop");
@@ -766,10 +792,13 @@ fn mixed_decimal_float_group_is_dead_lettered_materialized() {
             .collect::<Vec<_>>(),
     );
     let buf = SharedBuffer::new();
-    let writers: HashMap<String, Box<dyn std::io::Write + Send>> = HashMap::from([(
+    let mut writers: HashMap<String, Box<dyn std::io::Write + Send>> = HashMap::from([(
         "out".to_string(),
         Box::new(buf.clone()) as Box<dyn std::io::Write + Send>,
     )]);
+    if yaml.contains("name: copy") {
+        writers.insert("copy".to_string(), Box::new(SharedBuffer::new()));
+    }
     let sink = dlq_sink::CollectingDlqSink::new();
     let report = PipelineExecutor::run_plan_with_readers_writers(
         &plan,

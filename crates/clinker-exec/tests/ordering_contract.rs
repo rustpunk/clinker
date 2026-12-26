@@ -129,9 +129,40 @@ nodes:
 
 #[test]
 fn writer_boundary_planning_mode_matrix() {
+    let grouped = compile(
+        r#"
+pipeline:
+  name: writer_boundary_grouped
+nodes:
+  - type: source
+    name: rows
+    config:
+      name: rows
+      type: csv
+      path: rows.csv
+      schema: [{ name: key, type: int }]
+  - type: aggregate
+    name: keys
+    input: rows
+    config:
+      group_by: [key]
+      cxl: "emit key = key"
+  - type: sink
+    name: out
+    input: keys
+    config:
+      name: out
+      type: csv
+      path: out.csv
+"#,
+    );
+    let grouped_boundary = writer_boundary(&grouped, "out");
+    assert_eq!(grouped_boundary.mode, WriterBoundaryMode::RecordsOnly);
+    assert_eq!(grouped_boundary.partition.key, WriterPartitionKey::Single);
+
     let records = compile(&writer_boundary_base("", ""));
     let records_boundary = writer_boundary(&records, "out");
-    assert_eq!(records_boundary.mode, WriterBoundaryMode::RecordsOnly);
+    assert_eq!(records_boundary.mode, WriterBoundaryMode::Streaming);
     assert_eq!(records_boundary.partition.key, WriterPartitionKey::Single);
     assert_eq!(records_boundary.guarantee, OrderGuarantee::StableArrival);
     assert_eq!(
@@ -261,6 +292,7 @@ nodes:
     assert_eq!(streaming_boundary.guarantee, OrderGuarantee::StableArrival);
 
     for plan in [
+        &grouped,
         &records,
         &fanout,
         &envelope,
