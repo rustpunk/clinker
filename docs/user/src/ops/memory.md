@@ -208,11 +208,13 @@ run before it produces a large DLQ, set a breaker: `dlq.max_rate` and
 [Bounding how much can dead-letter](../pipelines/error-handling.md#bounding-how-much-can-dead-letter)
 and [How the DLQ columns are chosen](../pipelines/error-handling.md#how-the-dlq-columns-are-chosen).
 
-Some failures are held in memory, uncharged, until the stage that found them
-finishes, and are written then: `join_values` collisions at a Sink that writes
-on its own thread, Aggregate `add_record` failures found on the Aggregate's
-input thread, and Combine output-row failures found on the Combine's driver
-thread or inside a grace-hash, sort-merge or IEJoin join. Records a correlation key
+Some failures are held until the stage that found them finishes, and are
+written then. `join_values` collisions at a Sink that writes on its own thread
+are charged to the memory budget and move to the spill directory past 16 MiB,
+or sooner when memory is short. Aggregate `add_record` failures found on the
+Aggregate's input thread, and Combine output-row failures found on the
+Combine's driver thread or inside a grace-hash, sort-merge or IEJoin join, stay
+in memory, uncharged. Records a correlation key
 holds until their group is decided are that feature's own state, not DLQ
 output.
 

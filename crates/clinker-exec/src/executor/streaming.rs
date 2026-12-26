@@ -23,19 +23,11 @@ use clinker_plan::config::{ErrorStrategy, PipelineConfig, SinkConfig};
 use clinker_plan::error::PipelineError;
 use clinker_plan::plan::execution::certify_streaming_edge;
 
+use super::held_dead_letters::HeldDeadLetters;
 use super::sink_dispatch::OrderedWriterBoundary;
 use super::stream_event::{OutputDeliveryId, Punctuation, StreamEvent};
 use super::structured_output_guard::StructuredOutputDocumentGuard;
-use super::{DlqEntry, WriterRegistry, build_format_writer, dispatch, stage_metrics};
-
-/// Hard cap on the number of `join_values` collision DLQ entries a streaming
-/// Output thread buffers before draining them at thread-join. The thread has no
-/// live `ctx`, so it cannot enforce the run-scoped DLQ rate ceiling itself; this
-/// input-independent cap keeps the bounded-memory contract on the streaming path
-/// — a stream that collides past it aborts loudly rather than holding a cloned
-/// record per collision. Generous, so a normal continue-with-DLQ run never trips
-/// it; the authoritative rate check still runs at join for what did accumulate.
-const STREAMING_DLQ_BUFFER_CAP: u64 = 65_536;
+use super::{WriterRegistry, build_format_writer, dispatch, stage_metrics};
 
 /// Identify fused producer → single `Sink` chains eligible for
 /// streaming writes and build a [`StreamingSinkSpec`] for each.
@@ -212,9 +204,9 @@ pub(crate) struct StreamingOutputTaskOutput {
     pub(crate) errors: Vec<PipelineError>,
     pub(crate) stage_metrics: Vec<stage_metrics::StageMetrics>,
     /// Collision DLQ entries gathered on the streaming thread (which has no
-    /// live `ctx`), drained through `push_dlq` in [`Self::fold_into`] once the
-    /// thread is joined and the dispatcher's `ctx` is available again.
-    pub(crate) dlq_pending: Vec<DlqEntry>,
+    /// live `ctx`), written in [`Self::fold_into`] once the thread is joined
+    /// and the dispatcher's `ctx` is available again.
+    pub(crate) dlq_pending: HeldDeadLetters,
     /// This Output's `mapping:` resolution evidence, accumulated on the
     /// streaming thread and merged into the run-wide map in [`Self::fold_into`].
     /// Merged rather than replaced: an Output can also receive records through
@@ -264,15 +256,12 @@ impl StreamingOutputTaskOutput {
         ctx.write_timer.add(self.write_timer);
         ctx.projection_timer.add(self.projection_timer);
         ctx.output_errors.extend(self.errors);
-        // Drain the collision DLQ entries gathered on the thread. `push_dlq`
+        // Write the collision DLQ entries gathered on the thread. `push_dlq`
         // enforces the DLQ rate ceiling (E315/E316); a breach is itself a fatal
         // run error, so it lands in `output_errors` (aborting at run end)
         // rather than changing this fold's signature.
-        for entry in self.dlq_pending {
-            if let Err(e) = dispatch::push_dlq(ctx, entry) {
-                ctx.output_errors.push(e);
-                break;
-            }
+        if let Err(e) = self.dlq_pending.write(ctx) {
+            ctx.output_errors.push(e);
         }
         for sm in self.stage_metrics {
             ctx.collector.record(sm);
@@ -508,6 +497,7 @@ impl SinkStreamConsumer {
         sink_byte_counter: Option<clinker_format::SharedByteCounter>,
         writer_resources: clinker_format::preparation::WriterResources,
         truncation_ledger: super::truncation_report::TruncationLedger,
+        dlq_pending: HeldDeadLetters,
     ) -> Self {
         debug_assert!(spec.writer_boundary.is_incremental_streaming());
         let structured_guard = StructuredOutputDocumentGuard::new(&spec.out_cfg.format);
@@ -527,7 +517,7 @@ impl SinkStreamConsumer {
                 projection_timer: stage_metrics::CumulativeTimer::new(),
                 errors: Vec::new(),
                 stage_metrics: Vec::new(),
-                dlq_pending: Vec::new(),
+                dlq_pending,
                 input_end: None,
                 mapping_probe,
                 output_name,
@@ -699,27 +689,11 @@ impl StreamingConsumer for SinkStreamConsumer {
                         &e,
                     )
                 {
-                    self.out.dlq_pending.push(entry);
-                    // The authoritative DLQ rate ceiling (E315/E316) is enforced
-                    // at thread-join, where the run-scoped per-source totals live;
-                    // this thread cannot see them. A hard cap on the pending
-                    // buffer keeps the streaming path bounded-memory: a stream
-                    // that collides past the cap fails loud here rather than
-                    // buffering a cloned record per collision until it exhausts
-                    // memory. The cap is independent of input size, so it does not
-                    // scale with the stream.
-                    if self.out.dlq_pending.len() as u64 >= STREAMING_DLQ_BUFFER_CAP {
-                        self.out.errors.push(PipelineError::Internal {
-                            op: "streaming_sink",
-                            node: self.spec.output_name.clone(),
-                            detail: format!(
-                                "more than {STREAMING_DLQ_BUFFER_CAP} `join_values` collisions \
-                                 buffered on the streaming output path; lower the collision rate \
-                                 (a lossless `on_conflict: escape` / `encode_json`), set a DLQ \
-                                 `max_rate` to abort earlier, or route this stream to a buffered \
-                                 output",
-                            ),
-                        });
+                    // The DLQ rate ceiling (E315/E316) is enforced at
+                    // thread-join, where the run-scoped per-source totals
+                    // live; this thread cannot see them.
+                    if let Err(e) = self.out.dlq_pending.push(entry) {
+                        self.out.errors.push(e);
                         return ControlFlow::Break(());
                     }
                     return ControlFlow::Continue(());
@@ -780,6 +754,8 @@ pub(super) struct StreamingSinkResources {
     pub(super) allocation_resources: clinker_record::owned_storage::AllocationResources,
     pub(super) truncation_ledger: super::truncation_report::TruncationLedger,
     pub(super) failure_stop: crate::pipeline::shutdown::FailureStop,
+    /// Where the Sink keeps the rows it cannot write until the walk joins it.
+    pub(super) dead_letters: HeldDeadLetters,
 }
 
 /// Streaming-output writer thread body — the `Sink` instantiation of the
@@ -802,6 +778,7 @@ pub(super) fn streaming_sink(
         allocation_resources,
         truncation_ledger,
         failure_stop,
+        dead_letters,
     } = resources;
     let truncation_key = spec.out_cfg.name.clone();
     let truncations_before = truncation_ledger.truncated_cells(&truncation_key);
@@ -816,6 +793,7 @@ pub(super) fn streaming_sink(
         sink_byte_counter.clone(),
         writer_resources,
         truncation_ledger.clone(),
+        dead_letters,
     );
     consumer.shutdown_token = shutdown_token.clone();
     let input_end = drain_streaming_channel(

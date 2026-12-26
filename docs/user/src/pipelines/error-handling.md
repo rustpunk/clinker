@@ -233,16 +233,17 @@ DLQ files use does not grow with the number of failures.
   no DLQ file.
 - The failures that are counted but have no destination (see `path` above)
   are never formatted or written.
-- Three kinds of dead letter are held in memory until the stage that found
-  them finishes, and written then:
+- Three kinds of dead letter are held until the stage that found them
+  finishes, and written then:
   - a `join_values` collision at a Sink that writes on its own thread;
   - an Aggregate `add_record` failure found while the Aggregate reads its
     input on its own thread;
   - a Combine output-row failure found while the Combine streams its driver
     on its own thread, or inside a grace-hash, sort-merge or IEJoin join.
 
-  A Sink that writes on its own thread stops the run with an internal error
-  once 65,536 collisions are waiting this way.
+  The first kind is charged to the memory budget and moves to the spill
+  directory past 16 MiB, or sooner when memory is short. The other two stay
+  in memory.
 - Under a [correlation key](#correlation-key) or
   [`dlq_granularity: document`](#document-level-dlq), records are held until
   their group or document is decided. That is those features' own state,

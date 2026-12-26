@@ -304,6 +304,73 @@ nodes:
     assert_eq!(report.counters.dlq_count, 1, "row 1 collided");
 }
 
+/// A streaming Sink holds its collisions until the walk joins it. However many
+/// there are, the run finishes and every one is dead-lettered in input order;
+/// past what the Sink keeps in memory they wait on disk.
+#[test]
+fn csv_join_values_collisions_past_the_memory_bound_all_dead_letter_in_order() {
+    const PIPELINE: &str = r#"
+pipeline:
+  name: csv_join_values_many
+error_handling:
+  strategy: continue
+  dlq:
+    path: rejected.csv
+nodes:
+  - type: source
+    name: orders
+    config:
+      name: orders
+      type: json
+      path: ./in.json
+      on_unmapped: { mode: drop }
+      options: { format: ndjson }
+      schema:
+        - { name: order_id, type: string }
+        - { name: tags, type: string, multiple: true }
+  - type: sink
+    name: out
+    input: orders
+    config:
+      name: out
+      type: csv
+      path: ./out.csv
+"#;
+    // Over 65,536 collisions, and over the bytes kept in memory.
+    const ROWS: usize = 70_000;
+    let filler = "x".repeat(300);
+    let mut input = String::new();
+    for id in 0..ROWS {
+        input.push_str(&format!(
+            "{{\"order_id\":\"{id}\",\"tags\":[\"a;{id}\",\"{filler}\"]}}\n"
+        ));
+    }
+    let (result, buf) = run_input(PIPELINE, "orders", "in.json", input.as_bytes());
+    let (report, rows) = result.expect("collisions dead-letter, they do not abort");
+
+    assert_eq!(buf.contents(), b"", "no row could be written");
+    assert_eq!(report.counters.dlq_count, ROWS as u64);
+    assert!(
+        report.per_stage_spill_bytes_written.contains_key("out"),
+        "the collisions passed the memory bound"
+    );
+    assert_eq!(rows.len(), ROWS);
+    let mut ids = std::collections::HashSet::new();
+    for (id, row) in rows.iter().enumerate() {
+        assert_eq!(
+            row.category(),
+            Some(DlqErrorCategory::MultiValueJoinCollision.as_str())
+        );
+        assert_eq!(row.stage(), Some("output:out"));
+        assert_eq!(row.field("order_id"), Some(id.to_string().as_str()));
+        assert_eq!(row.triggering_field(), Some("tags"));
+        assert_eq!(row.triggering_value(), Some(format!("a;{id}").as_str()));
+        let row_id = row.field("_cxl_dlq_id").expect("every row has an id");
+        assert_eq!(row.field("_cxl_dlq_trigger_id"), Some(row_id));
+        assert!(ids.insert(row_id.to_string()), "row {id} repeats an id");
+    }
+}
+
 /// The colliding row is the only one carrying `optional` and the passthrough
 /// `displaced`. Because it was dead-lettered, it neither resolves the empty
 /// mapped column nor creates a displaced-column warning for the written file.

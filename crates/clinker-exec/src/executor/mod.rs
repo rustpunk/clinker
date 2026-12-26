@@ -20,6 +20,7 @@ pub(crate) mod document_dlq;
 pub(crate) mod envelope;
 pub(crate) mod envelope_dispatch;
 pub(crate) mod extent_log;
+pub(crate) mod held_dead_letters;
 pub(crate) mod held_failure;
 mod ingest;
 pub(crate) mod invariant;
@@ -1855,6 +1856,17 @@ impl PipelineExecutor {
                 Arc<crate::pipeline::memory::ConsumerHandle>,
             ),
         > = HashMap::new();
+        let batch_size = config
+            .pipeline
+            .batch_size
+            .unwrap_or(crate::executor::batch_handoff::DEFAULT_BATCH_SIZE);
+        let dead_letter_run = held_dead_letters::HeldDeadLetterRun {
+            arbitrator: Arc::clone(&memory_budget),
+            resources: allocation_resources.clone(),
+            spill_root_path: Arc::clone(&spill_root_path),
+            spill_compress: params.spill_compress,
+            batch_size,
+        };
         for spec in streaming_specs {
             let raw_writer = writers
                 .single
@@ -1905,6 +1917,13 @@ impl PipelineExecutor {
                 allocation_resources: allocation_resources.clone(),
                 truncation_ledger: truncation_ledger.clone(),
                 failure_stop: failure_stop.clone(),
+                dead_letters: held_dead_letters::HeldDeadLetters::new(
+                    &output_name,
+                    clinker_core_types::dlq::DlqErrorCategory::MultiValueJoinCollision,
+                    DlqEntry::stage_output(&output_name),
+                    Arc::clone(&charge_handle),
+                    dead_letter_run.clone(),
+                ),
             };
             let writer_node = output_name.clone();
             let writer_end_name = output_name.clone();
@@ -1959,10 +1978,6 @@ impl PipelineExecutor {
             streaming_charge_consumers.insert(producer_idx, (charge_consumer_id, charge_handle));
         }
 
-        let batch_size = config
-            .pipeline
-            .batch_size
-            .unwrap_or(crate::executor::batch_handoff::DEFAULT_BATCH_SIZE);
         let parked_generations = std::rc::Rc::new(std::cell::RefCell::new(
             parked_generations::ParkedGenerations::new(
                 Arc::clone(&memory_budget),

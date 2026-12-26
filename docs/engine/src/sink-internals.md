@@ -408,8 +408,8 @@ Counter behavior under the streaming path matches the buffered Sink arm **exactl
   funnel: it is counted, written into its bucket's staged DLQ file through
   the walk's DLQ writer, and checked against the rate ceilings (E315/E316)
   before the next record. The streaming arm's writer thread cannot reach the
-  run-scoped counters, so it keeps its collisions in a pending list, capped
-  at 65,536 entries (the cap fails the run with an internal error), and the
+  run-scoped counters, so it keeps its collisions in a `HeldDeadLetters`
+  store (up to 16 MiB in memory, the rest in spill files), and the
   walk pushes them through the same funnel, in arrival order, when it joins
   the thread at the end of its producer's turn.
 
@@ -442,7 +442,7 @@ beside a producer that finished is an engine defect (`PipelineError::Internal`).
 
 A Sink does not retain an unbounded private collection. Incremental paths hold
 at most the bounded handoff channel described above, plus, on the streaming
-arm, the capped collision list described under Counter semantics. Dead-letter
+arm, the held collisions described under Counter semantics. Dead-letter
 rows the Sink pushes are written through the run's DLQ writer, one fixed
 buffer per open DLQ file, and are not Sink state. Materialized producers
 charge their node buffer to the run-scoped memory authority, and an authored
