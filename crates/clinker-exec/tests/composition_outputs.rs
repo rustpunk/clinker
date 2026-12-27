@@ -25,6 +25,8 @@ struct Case<'a> {
     /// The steps behind the Sources and the Sinks, by name with their input.
     nodes: &'a str,
     sinks: &'a [(&'a str, &'a str)],
+    /// More of every Sink's `config`.
+    sink_config: &'a str,
     compositions: &'a [(&'a str, &'a str)],
     error_handling: &'a str,
     row_key: &'a str,
@@ -49,7 +51,8 @@ impl Case<'_> {
         for (name, input) in self.sinks {
             yaml += &format!(
                 "- {{ type: sink, name: {name}, input: {input}, config: {{ name: {name}, \
-                 type: csv, path: {name}.csv }} }}\n"
+                 type: csv, path: {name}.csv{} }} }}\n",
+                self.sink_config
             );
         }
         yaml
@@ -131,6 +134,7 @@ impl Case<'_> {
 const PLAIN: Case<'static> = Case {
     nodes: "",
     sinks: &[],
+    sink_config: "",
     compositions: &[],
     error_handling: "",
     row_key: "",
@@ -302,6 +306,7 @@ fn check_behind(output: &str, nodes: &str, behind: &str, settled: bool) {
                 compositions,
                 error_handling,
                 row_key,
+                ..PLAIN
             };
             let mut first = None;
             for (limit, capacity) in budgets {
@@ -425,6 +430,40 @@ fn steps_that_choose_rows_at_the_commit_get_the_columns_they_choose_by() {
     check("last", &format!("{least}{reshape}{last}"), true);
     let also = "- { type: transform, name: also, input: last, config: { cxl: 'emit z = 1' } }\n";
     check("last", &format!("{SUMS}{LATE}{LAST}{also}"), true);
+}
+
+/// The same without a composition, where the Sink leaves out the column the step
+/// chooses by: there is no other run to compare with, so the rows are spelled
+/// out. Group `gN` has the ids N to 2,950 + N.
+#[test]
+fn steps_in_the_pipeline_choose_rows_by_a_column_the_sink_leaves_out() {
+    let sums = format!("{SUMS}      emit least = min(id)\n");
+    let reshape = "- type: reshape\n  name: keep\n  input: sums\n  config:\n    \
+                   partition_by: [g]\n    order_by: [{ field: g }]\n    rules:\n      \
+                   - { name: r, when: 'most >= 2975', mutate: { set: { least: '0' } } }\n";
+    let late: Vec<String> = (25..50).map(|group| format!("g{group}")).collect();
+    let least: Vec<String> = (0..50)
+        .map(|group| if group < 25 { group } else { 0 }.to_string())
+        .collect();
+    for (step, read, mut expected) in [(LATE, "g", late), (reshape, "least", least)] {
+        expected.push("q".to_string());
+        expected.sort();
+        let last = format!(
+            "- {{ type: transform, name: last, input: keep, config: {{ cxl: 'emit q = {read}' }} }}\n"
+        );
+        for strategy in ["continue", "fail_fast"] {
+            let (_, written) = Case {
+                nodes: &format!("{sums}{step}{last}"),
+                sinks: &[("out", "last")],
+                sink_config: ", include_unmapped: false, mapping: [q]",
+                error_handling: &format!("error_handling: {{ strategy: {strategy} }}\n"),
+                row_key: "    correlation_key: id\n",
+                ..PLAIN
+            }
+            .run("512M", None);
+            assert_eq!(sorted(&written), expected, "{step} under {strategy}");
+        }
+    }
 }
 
 /// The same when such a step comes behind the call.

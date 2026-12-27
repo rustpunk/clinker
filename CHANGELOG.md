@@ -24,13 +24,15 @@ A Cull may be the output too, which also stopped every run: `out: keep` hands on
 the rows it keeps and `out: keep.gone` the ones it removes, where `gone` is its
 `removed_to`.
 
-### Fixed — a composition that lost rows with a `correlation_key`
+### Fixed — lost and wrong rows behind an Aggregate with a `correlation_key`
 
-A composition with an Aggregate, fed by a source that declares a
-`correlation_key`, could finish with exit 0 and wrong rows. A Cull behind that
-Aggregate did not get the columns that only its rules read, so it dropped every
-group. A Reshape did not change the rows its `when` names. Both now get all the
-columns, inside the composition and behind the call.
+A pipeline whose source declares a `correlation_key` could finish with exit 0
+and wrong rows when a Cull or a Reshape followed an Aggregate. The Cull did not
+get the columns that only its rules read, so it dropped every group. The Reshape
+did not change the rows its `when` names. This happened inside a composition,
+behind the call of one, and also without a composition when the Sink left out
+the column in question. Both steps now get all the columns. **Check the output
+of such pipelines:** earlier runs gave no error.
 
 Other steps behind such an Aggregate stopped with `E314` or found no rows for the
 same reason: a Route, a Combine whose `where` reads a column it does not emit

@@ -104,11 +104,23 @@ composition whose output reads a Route and one with several output ports do not
 hand on their rows as they would inline
 ([#1315](https://github.com/rustpunk/clinker/issues/1315)).
 
-Where the source declares a `correlation_key`, a composition with an Aggregate
-stops the run in two cases that run inline: when its output does not come from
-that Aggregate, also if the Aggregate reads it, and when it calls another
-composition with an Aggregate and its output is a step behind that call. Put the
-Aggregate, or the step behind the inner call, in the pipeline instead.
+Where the source declares a `correlation_key`, some pipelines with an Aggregate
+in a composition do not work, although the same steps inline do:
+
+- The composition's output does not come from that Aggregate, also if the
+  Aggregate reads it. The run stops.
+- The composition calls another one with an Aggregate, and its output is a step
+  behind that call. The run stops.
+- A Transform with an `analytic_window` reads the call. Every row is rejected.
+- The composition's output is the Aggregate itself, and another composition reads
+  the call. The run stops with `E314` when that composition reads a column that
+  nothing else behind the call does.
+
+In the first three cases, put the Aggregate, or the step behind the inner call,
+in the pipeline instead. In the last one, end the first composition in a
+Transform that names every column, or write the steps of the second one in the
+pipeline. A composition cannot read an Aggregate in the pipeline there either:
+that run stops too.
 
 An output port names the node whose rows it hands on. Other nodes of the
 composition may read that node too, unless the composition has several output

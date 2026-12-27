@@ -1701,9 +1701,10 @@ nodes:
       type: csv
       path: out_b.csv
       include_unmapped: true
+      exclude: [dept]
 "#;
-    // `total` passes through `parent_a`, so `out_a` would read it too if it did
-    // not exclude it.
+    // Each Sink excludes the column that only passes through its Transform and
+    // that it would read too, so each call site asks for one column.
     // The slim plan supplies the post-compile parent continuations and the
     // real parent graph; `bind_schema` supplies a `CompileArtifacts` for the
     // `continuation_support` signature. The walk's members here are plain
