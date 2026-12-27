@@ -96,6 +96,8 @@ distinct by field_name
 
 In a pipeline, `distinct` tracks values seen so far and drops records that have already been emitted with the same key.
 
+`distinct` works in a Transform. The `cxl:` of a Combine or an Aggregate cannot use it, and the plan is refused. After a Combine, put it in a Transform that reads the Combine; for an Aggregate, put it in a Transform before it.
+
 ## emit to a scoped namespace
 
 An `emit` whose target is a `$pipeline.*`, `$source.*`, or `$record.*` name writes a producer-declared scoped variable instead of an output column. The variable must be listed in the writing Transform's `config.declares:` block. `$record.*` is the per-record store that travels with the record but never serializes as an output column.

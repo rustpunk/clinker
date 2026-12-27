@@ -39,6 +39,13 @@ in that order, which the Aggregate page now states. The error for input that
 really is out of order names the declared order and the fields and values of the
 two rows; it showed encoded key bytes.
 
+### Fixed — `distinct` in a Combine is refused before the run
+
+A `distinct` or `distinct by` statement in a Combine's `cxl:` aborted the
+process with exit code 134 at the first match, whichever join strategy ran. The
+pipeline is now refused at compile time, by `run` and `--explain`, with a
+message that shows the Transform to add after the Combine.
+
 ### Added — a program running Clinker can follow each step
 
 `PipelineRunParams::step_observer` takes a `StepObserver`. It is told when each

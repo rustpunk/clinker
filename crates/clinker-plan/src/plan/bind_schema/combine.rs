@@ -15,7 +15,7 @@ use crate::plan::PlanNodeId;
 use crate::plan::combine::{CombineInput, decompose_predicate, select_driving_input};
 use crate::plan::types::JoinSide;
 use clinker_core_types::span::Span;
-use clinker_core_types::{Diagnostic, LabeledSpan};
+use clinker_core_types::{Diagnostic, LabeledSpan, QuoteName};
 use cxl::ast::{Expr, Statement};
 use cxl::typecheck::{
     AggregateMode, ColumnLookup, ColumnMark, QualifiedField, Row, Type, TypedProgram,
@@ -425,6 +425,15 @@ pub(super) fn bind_combine(
     };
     for stmt in &body_typed.program.statements {
         walk_statement_exprs(stmt, body_walk_cx, diags);
+    }
+
+    if let Some(Statement::Distinct { field, .. }) = body_typed
+        .program
+        .statements
+        .iter()
+        .find(|stmt| matches!(stmt, Statement::Distinct { .. }))
+    {
+        diags.push(combine_distinct_in_body(name, field.as_deref(), span));
     }
 
     // E309: combine must produce at least one non-meta emit. Unlike
@@ -1225,6 +1234,29 @@ fn combine_e311_collect_with_body(combine_name: &str, span: Span) -> Diagnostic 
         "remove the `cxl:` body, or change `match:` to `first` / `all` to evaluate per-match \
          emit statements",
     )
+}
+
+/// E200 — `distinct` in a combine's cxl body. The body runs once per matched
+/// pair, and a join strategy may evaluate it in several partitions, so no
+/// evaluator sees every row a `distinct` would have to compare.
+fn combine_distinct_in_body(combine_name: &str, field: Option<&str>, span: Span) -> Diagnostic {
+    let statement = match field {
+        Some(field) => format!("distinct by {field}"),
+        None => "distinct".to_string(),
+    };
+    Diagnostic::error(
+        "E200",
+        format!(
+            "combine {} uses `{statement}` in its `cxl:`, which shapes one matched pair at a \
+             time and cannot compare rows with each other",
+            combine_name.quoted_name()
+        ),
+        LabeledSpan::primary(span, String::new()),
+    )
+    .with_help(format!(
+        "remove it, and add a Transform that reads this Combine with \
+         `config: {{ cxl: \"{statement}\" }}`"
+    ))
 }
 
 /// E309 — combine cxl body has no non-meta emit statements. Unlike

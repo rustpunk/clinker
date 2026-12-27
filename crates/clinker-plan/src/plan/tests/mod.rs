@@ -2,6 +2,7 @@ mod body_node_config_validation;
 mod bound_schemas;
 mod ck_aligned_partition;
 mod ck_lattice;
+mod combine_body_distinct;
 mod combine_body_typed_on_node;
 mod combine_where_scoped_key;
 mod composition_binding_fatal;
