@@ -1,10 +1,7 @@
 //! Detect retract scope (orchestrator step 1 of 3).
 //!
-//! Walks `ctx.correlation_buffers` for groups carrying at least one
-//! `error_rows` entry (the trigger set), then expands each to a set of
-//! affected `(aggregate_node, group_key)` pairs by intersecting the
-//! trigger group's CK fields with each downstream Aggregate's
-//! `group_by`.
+//! Expand failures in the correlation buffers to the source rows
+//! each deferred region must retract.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -23,9 +20,6 @@ pub(crate) type RetractRow = SourceRowId;
 /// Output of the detect phase. Consumed by `recompute_agg` and `flush`.
 #[derive(Debug, Default)]
 pub(crate) struct RetractScope {
-    /// Affected aggregate node plus typed input-row identities to retract
-    /// from that aggregate's per-group state.
-    pub(crate) aggregates: Vec<(NodeIndex, Vec<RetractRow>)>,
     /// Trigger group keys (correlation-buffer keys) that drove the
     /// scope expansion. Used by `flush` to format DLQ trigger messages
     /// against the same group identifier the strict path emits. `Vec`
@@ -48,8 +42,7 @@ pub(crate) struct RetractScope {
     pub(crate) seen_source_rows: BTreeSet<RetractRow>,
 }
 
-/// Compute the retract scope from `ctx.correlation_buffers` plus the
-/// per-node `ck_set` lattice on `current_dag.node_properties`.
+/// Resolve buffered failures through source and aggregate lineage.
 pub(crate) fn detect_retract_scope(
     ctx: &mut ExecutorContext<'_>,
     current_dag: &ExecutionPlanDag,
@@ -243,37 +236,6 @@ pub(crate) fn detect_retract_scope(
         }
     }
 
-    // Aggregates: every relaxed-CK aggregate in the DAG, populated
-    // eagerly so the orchestrator's cascading-retraction loop can route
-    // a source-row id discovered by deferred dispatch through every
-    // aggregator's `retract_row` regardless of whether the initial
-    // detect pass surfaced any triggers. `retract_row` returns
-    // `HashAggError::RowNotFound` for ids absent from an aggregator's
-    // retained groups, which `recompute_agg::retract_and_refinalize`
-    // tolerates as a wide-fanout no-op. The lattice on
-    // `node_properties` already encodes the per-source CK identity per
-    // node, so the classification below stays consistent with the
-    // planner's assignment of relaxed-mode flags.
-    for idx in current_dag.graph.node_indices() {
-        if let PlanNode::Aggregation { config, .. } = &current_dag.graph[idx] {
-            let parent_ck = current_dag
-                .graph
-                .neighbors_directed(idx, petgraph::Direction::Incoming)
-                .next()
-                .and_then(|p| current_dag.node_properties.get(&p))
-                .map(|p| p.ck_set.clone())
-                .unwrap_or_default();
-            if clinker_plan::plan::execution::group_by_omits_any_ck_field(
-                &config.group_by,
-                &parent_ck,
-            ) {
-                scope
-                    .aggregates
-                    .push((idx, affected_rows.iter().copied().collect()));
-            }
-        }
-    }
-
     // Seed the cumulative source-row set with the initial trigger fan-in.
     // The orchestrator's commit loop folds each iteration's deferred-DLQ
     // events into this set via [`RetractScope::expand_with_dlq_events`];
@@ -289,8 +251,7 @@ impl RetractScope {
     /// return the entries whose `source_row` was not already covered.
     ///
     /// The orchestrator drives one extra commit-loop iteration per
-    /// non-empty return value: the new triggers widen
-    /// `aggregates[*].1` so the next `recompute_aggregates` call
+    /// non-empty return value. The next `recompute_aggregates` call
     /// retracts the additional source rows from each relaxed-CK
     /// aggregator. Empty return signals convergence — every deferred
     /// failure observed on this iteration was already accounted for by
@@ -309,11 +270,6 @@ impl RetractScope {
                 continue;
             }
             new_rows.push(event.source_row);
-        }
-        if !new_rows.is_empty() {
-            for (_, retract_ids) in &mut self.aggregates {
-                retract_ids.extend(new_rows.iter().cloned());
-            }
         }
         new_rows
     }

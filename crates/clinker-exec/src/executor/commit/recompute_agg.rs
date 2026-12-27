@@ -14,7 +14,6 @@
 //! arm in `dispatch.rs` parks the aggregator instance there before
 //! finalize-into-buffer; this phase drains and re-uses it.
 
-use super::detect::RetractScope;
 use crate::aggregation::HashAggError;
 use crate::executor::dispatch::{
     ExecutorContext, admit_node_buffer, drain_node_buffer_slot, finalize_node_rooted_windows,
@@ -44,18 +43,21 @@ use clinker_plan::plan::execution::ExecutionPlanDag;
 pub(crate) fn recompute_aggregates(
     ctx: &mut ExecutorContext<'_>,
     current_dag: &ExecutionPlanDag,
-    scope: &RetractScope,
     new_retract_rows: &[super::detect::RetractRow],
 ) -> Result<(), PipelineError> {
-    if scope.aggregates.is_empty() || new_retract_rows.is_empty() {
+    if current_dag.deferred_regions.is_empty() || new_retract_rows.is_empty() {
         return Ok(());
     }
 
     let mut degraded: Vec<petgraph::graph::NodeIndex> = Vec::new();
 
-    let pending: Vec<petgraph::graph::NodeIndex> =
-        scope.aggregates.iter().map(|(idx, _)| *idx).collect();
-    for agg_idx in pending {
+    // The planner identifies the producers in each scope. Body DAGs
+    // have no top-level correlation-key lattice to rediscover them from.
+    for agg_idx in current_dag
+        .graph
+        .node_indices()
+        .filter(|&idx| current_dag.deferred_region_at_producer(idx).is_some())
+    {
         // Apply the per-iteration retract delta in a borrow scope
         // that releases `&mut ctx.relaxed_aggregator_states` before
         // the emit pass needs `&mut ctx` for both the aggregator and

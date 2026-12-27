@@ -296,9 +296,7 @@ where
     };
     signals.fire_before_transform();
 
-    let expected_input = current_dag.graph[node_idx]
-        .expected_input_schema_in(current_dag)
-        .cloned();
+    let expected_input = super::schema_check::expected_input_schema(ctx, current_dag, node_idx);
     let mut layout = super::EmittedLayout::default();
     let upstream_name = current_dag
         .graph

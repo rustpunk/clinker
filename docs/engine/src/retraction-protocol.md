@@ -90,6 +90,32 @@ The deferred region downstream of each relaxed aggregate (its producer) does not
 
 The loop is bounded by plan nodes (composition-body nodes included) + source rows + 1 iterations, since every iteration must add at least one source row; reaching the bound is currently a `panic!` rather than a typed error ([#1378](https://github.com/rustpunk/clinker/issues/1378)).
 
+## Composition outputs during replay
+
+The commit passes the same set of newly rejected source rows into each
+composition. Each graph uses its own planned deferred producers. A body's
+transient DAG has no top-level correlation-key properties, and the restored
+forward buffer no longer holds a rejection from the previous iteration.
+
+A deferred Aggregate keeps the fields a caller's window needs, including
+grouping and ordering fields absent from the CXL program and Sink mapping.
+The planner resolves the window index in the graph containing the Transform.
+For a pruned emit, Transform and Sink readers check the exact projected column
+list, including fields added by intervening Transforms.
+
+A call reads its selected body output alongside any internal readers. A
+directly forwarded call has a harvest reader even when it has no outgoing
+edges. An empty result still publishes that reader's slot. A missing port
+still fails. If a body exports a step deferred until an inner call finishes,
+the forward pass leaves its collection to the commit.
+
+After restoring the caller's scope, the commit rebuilds windows rooted at the
+call from the final row vector, in publication order, before transferring
+the reservation or admitting the slot. The continuation skips the call
+itself. Rebuilding also replaces a previous nonempty index with an empty one.
+A Cull's port identifies the rows inside the body. The caller's window
+reads the call's single output.
+
 ## Window interaction
 
 When the pipeline has any relaxed aggregate, the planner marks every windowed Transform whose `partition_by` does not cover the window's correlation-key set as needing a buffered recompute (`requires_buffer_recompute`), and `--explain` counts those windows as buffer-mode windows. What happens at run time: windows rooted at a relaxed aggregate are rebuilt from the re-emitted rows on every iteration of the commit loop, so a window after the aggregate sees the post-retract groups. Windows upstream of the aggregate are never re-evaluated, yet the mark still lifts the E150 check for Source-anchored windows that are never rerun ([#1376](https://github.com/rustpunk/clinker/issues/1376)).

@@ -44,6 +44,8 @@ impl Write for Full {
 #[derive(Default)]
 struct Seen {
     rows: Mutex<BTreeMap<String, Vec<String>>>,
+    /// The preceding report, when a commit replaced it.
+    replaced: Mutex<BTreeMap<String, Vec<String>>>,
     states: Mutex<Vec<(String, StepState)>>,
     /// Cancels the run when the named step starts.
     cancel: Option<(&'static str, ShutdownToken)>,
@@ -89,7 +91,10 @@ impl StepObserver for Seen {
             .lock()
             .unwrap()
             .insert(name.clone(), ids.collect());
-        assert!(before.is_none() || emit.again, "{name} was reported twice");
+        if let Some(previous) = before {
+            assert!(emit.again, "{name} was reported twice");
+            self.replaced.lock().unwrap().insert(name, previous);
+        }
     }
 }
 
@@ -494,12 +499,18 @@ nodes:
 fn a_step_that_runs_again_in_the_commit_replaces_what_it_reported() {
     let out = Buffer::default();
     let (seen, result) = observe_commit("1,red,5\n2,blue,0\n3,red,20\n", Box::new(out.clone()));
-    result.expect("the failing team is rejected and the run goes on");
+    let report = result.expect("the failing team is rejected and the run goes on");
+    assert_eq!(report.counters.retraction.iterations, 2);
     let written = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
     assert_eq!(written, "team,total,part\nred,25,4\n");
 
     let rows = seen.rows.lock().unwrap();
-    assert_eq!(rows["totals.total"], ["blue", "red"]);
+    // Both teams reached the first commit. Once share rejected blue,
+    // the Aggregate itself had only red left to hand on.
+    let replaced = seen.replaced.lock().unwrap();
+    assert_eq!(replaced["totals.total"], ["blue", "red"]);
+    assert_eq!(replaced["totals.share"], ["red"]);
+    assert_eq!(rows["totals.total"], ["red"]);
     assert_eq!(rows["totals.share"], ["red"], "blue failed here");
     let ends = seen.ends();
     assert!(

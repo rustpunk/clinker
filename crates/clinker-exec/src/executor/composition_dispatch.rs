@@ -256,6 +256,9 @@ fn discard_deferred_body_residue(ctx: &mut ExecutorContext<'_>, body_dag: &Execu
         deferred_nodes.extend(region.members.iter().copied());
         deferred_nodes.extend(region.outputs.iter().copied());
     }
+    // The nested call also left a placeholder for the continuation
+    // skipped on this walk. The commit will publish its own seed.
+    deferred_nodes.extend(body_dag.parent_continuations.keys().copied());
     let stale_keys: Vec<NodeBufferKey> = ctx
         .walk_reclaim
         .borrow()
@@ -451,10 +454,12 @@ fn execute_composition_body(
     // are legal (sink-only / side-effect bodies) and produce no
     // record stream back to the parent.
     let output_slot = harvested_slot(bound_body, &body_dag);
-    // The commit pass collects an output that is part of a deferred region.
-    let output_deferred = output_slot
-        .as_ref()
-        .is_some_and(|slot| body_dag.deferred_region_at(slot.node).is_some());
+    // The commit pass also owns a terminal step behind a nested call
+    // with deferred work. That step has no forward slot to harvest.
+    let output_deferred = output_slot.as_ref().is_some_and(|slot| {
+        body_dag.deferred_region_at_producer(slot.node).is_some()
+            || body_dag.is_deferred_consumer(slot.node)
+    });
 
     // Push the body's node-buffer slots as a body-local frame so body
     // NodeIndices don't collide with the parent's. The buffers, their

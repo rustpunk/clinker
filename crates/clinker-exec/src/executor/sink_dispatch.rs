@@ -290,11 +290,17 @@ impl crate::executor::dispatch::DispatchFaultGuard {
 /// Derive the [`SinkInputs`] for `node_idx` from the plan. Shared by the
 /// records-only, document-DLQ, and envelope Sink arms so the input-binding
 /// preamble lives in one place.
-fn resolve_sink_inputs(current_dag: &ExecutionPlanDag, node_idx: NodeIndex) -> SinkInputs {
+fn resolve_sink_inputs(
+    ctx: &ExecutorContext<'_>,
+    current_dag: &ExecutionPlanDag,
+    node_idx: NodeIndex,
+) -> SinkInputs {
     SinkInputs {
-        expected_input_schema: current_dag.graph[node_idx]
-            .expected_input_schema_in(current_dag)
-            .cloned(),
+        expected_input_schema: super::schema_check::expected_input_schema(
+            ctx,
+            current_dag,
+            node_idx,
+        ),
         upstream_name: current_dag
             .graph
             .neighbors_directed(node_idx, Direction::Incoming)
@@ -520,7 +526,7 @@ fn dispatch_sink_work(
         expected_input_schema,
         upstream_name,
         cxl_emit_names,
-    } = resolve_sink_inputs(current_dag, node_idx);
+    } = resolve_sink_inputs(ctx, current_dag, node_idx);
     if let Some(expected) = expected_input_schema.as_ref() {
         for (record, _) in &input_records {
             check_input_schema(expected, record.schema(), name, "sink", &upstream_name)?;
@@ -895,7 +901,7 @@ fn dispatch_sink_document_dlq(
         expected_input_schema,
         upstream_name,
         cxl_emit_names,
-    } = resolve_sink_inputs(current_dag, node_idx);
+    } = resolve_sink_inputs(ctx, current_dag, node_idx);
     if let Some(expected) = expected_input_schema.as_ref() {
         for event in &events {
             if let crate::executor::stream_event::StreamEvent::Record(record, _) = event {
@@ -1002,7 +1008,7 @@ fn dispatch_sink_envelope(
         expected_input_schema,
         upstream_name,
         cxl_emit_names,
-    } = resolve_sink_inputs(current_dag, node_idx);
+    } = resolve_sink_inputs(ctx, current_dag, node_idx);
     // Owned clone: the writer-factory closure and the projection both borrow
     // `out_cfg` across the loop's `&mut ctx` phases, so it cannot stay a
     // borrow of `ctx.sink_configs`.

@@ -4,6 +4,16 @@ All notable changes to Clinker are tracked here.
 
 ## Unreleased
 
+### Fixed — windows over a composition's recalculated totals
+
+With a `correlation_key`, a window reading a composition's Aggregate or a
+Cull after it could reject every row or stop with E314. It now ranks the rows
+the composition returns after rejected contributions are taken out. The
+window can use fields for grouping and sorting even when the Sink omits them.
+
+A nested composition can now pass on an empty kept or removed Cull output
+without stopping the run.
+
 ### Fixed — totals by part of a correlation key, and grand totals with one
 
 An Aggregate that groups by only some fields of a `correlation_key` of several

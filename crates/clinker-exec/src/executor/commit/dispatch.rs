@@ -41,13 +41,13 @@ use petgraph::graph::{EdgeIndex, NodeIndex};
 use petgraph::visit::{EdgeRef, Topo};
 
 use super::DlqEvent;
-use super::detect::RetractScope;
+use super::detect::RetractRow;
 use crate::executor::dispatch::{
     DlqCaptureMark, ExecutorContext, NodeBufferKey, admit_node_buffer,
     admit_node_buffer_transferred, crosses_into_deferred_consumer, dispatch_plan_node,
-    drain_node_buffer_slot, estimate_node_buffer_unaccounted_bytes, harvested_slot,
-    node_buffer_spill_allowed, planned_body_reader_counts, publish_node_buffer_view,
-    require_node_buffer_input, validate_completed_node_buffer_scope,
+    drain_node_buffer_slot, estimate_node_buffer_unaccounted_bytes, finalize_node_rooted_windows,
+    harvested_slot, node_buffer_spill_allowed, planned_body_reader_counts,
+    publish_node_buffer_view, require_node_buffer_input, validate_completed_node_buffer_scope,
 };
 use crate::executor::step_observer;
 use crate::pipeline::memory::walk::{NodeBufferSlots, WalkReclaimSet};
@@ -81,15 +81,8 @@ use clinker_plan::plan::execution::{ExecutionPlanDag, PlanNode};
 pub(crate) fn dispatch_deferred_subdag(
     ctx: &mut ExecutorContext<'_>,
     current_dag: &ExecutionPlanDag,
-    scope: &RetractScope,
+    iteration_rows: &[RetractRow],
 ) -> Result<Vec<DlqEvent>, PipelineError> {
-    // `scope` is currently consulted only by the orchestrator's outer
-    // loop (which feeds it to `recompute_aggregates` BEFORE this
-    // dispatcher runs); the regions to walk are read directly off
-    // `current_dag.deferred_regions`. Held in the signature so future
-    // refinements (per-scope filtering, partial-replay) can hook in
-    // without an API break.
-    let _ = scope;
     let mut events: Vec<DlqEvent> = Vec::new();
 
     // Flip the deferred-dispatch guard interpretation for the duration
@@ -101,7 +94,7 @@ pub(crate) fn dispatch_deferred_subdag(
     let saved_in_deferred = ctx.in_deferred_dispatch;
     ctx.in_deferred_dispatch = true;
 
-    let result = dispatch_deferred_inner(ctx, current_dag, &mut events);
+    let result = dispatch_deferred_inner(ctx, current_dag, iteration_rows, &mut events);
 
     ctx.in_deferred_dispatch = saved_in_deferred;
     result.map(|()| events)
@@ -115,6 +108,7 @@ pub(crate) fn dispatch_deferred_subdag(
 fn dispatch_deferred_inner(
     ctx: &mut ExecutorContext<'_>,
     current_dag: &ExecutionPlanDag,
+    iteration_rows: &[RetractRow],
     events: &mut Vec<DlqEvent>,
 ) -> Result<(), PipelineError> {
     for producer in region_walk_order(current_dag) {
@@ -169,7 +163,14 @@ fn dispatch_deferred_inner(
         // run now, so the call is reported as running again around them.
         let call = &current_dag.graph[composition_idx];
         step_observer::begin(ctx, call.name(), call.kind_name());
-        let recursed = recurse_into_body(ctx, current_dag, composition_idx, body_id, events);
+        let recursed = recurse_into_body(
+            ctx,
+            current_dag,
+            composition_idx,
+            body_id,
+            iteration_rows,
+            events,
+        );
         let state = step_observer::ending(ctx, &recursed);
         step_observer::end(ctx, call.name(), state);
         recursed?;
@@ -423,7 +424,7 @@ fn seed_cross_region_inputs_for(
 
 /// Set up body-context (window-runtime overlay, body-local
 /// `node_buffers` namespace, body input-ref table) the way
-/// `execute_composition_body` does, run a body-scoped detect +
+/// `execute_composition_body` does, run a body-scoped
 /// recompute against the body's relaxed-CK aggregates, recursively
 /// dispatch the body's deferred regions on the body's transient DAG,
 /// harvest the body's output-port records back to the parent's
@@ -432,15 +433,10 @@ fn seed_cross_region_inputs_for(
 /// recorded plan-time in `parent_dag.parent_continuations`) through
 /// the same `dispatch_plan_node` arms with `in_deferred_dispatch=true`.
 ///
-/// Scope is per-DAG: the body's recompute fires only on body-internal
-/// relaxed-CK aggregates (those whose `node_idx` lives in the body's
-/// graph index space), and only against the source rows the body's
-/// own [`detect_retract_scope`] folded in from the shared
-/// `correlation_buffers`. The parent's retract scope does not flow
-/// in — body and parent operate in disjoint NodeIndex namespaces, so
-/// a parent-rooted aggregate's retract row id has no addressable
-/// effect inside the body's `relaxed_aggregator_states` keyed by
-/// body-local indices, and vice versa.
+/// Producer indices are local to the body. Source row identities are
+/// run-wide, so every body applies the same delta exactly once. Re-reading
+/// the live correlation buffers here would miss failures discovered on the
+/// previous iteration, since the orchestrator has restored the baseline.
 ///
 /// Harvest order: the body's commit-pass output-port records are
 /// drained from `node_buffers` BEFORE the parent-scope swap restores
@@ -458,6 +454,7 @@ fn recurse_into_body(
     parent_dag: &ExecutionPlanDag,
     composition_idx: NodeIndex,
     body_id: CompositionBodyId,
+    iteration_rows: &[RetractRow],
     events: &mut Vec<DlqEvent>,
 ) -> Result<(), PipelineError> {
     let bound_body = match ctx.composition_bodies.get(&body_id) {
@@ -509,20 +506,6 @@ fn recurse_into_body(
     ctx.composition_call_sites
         .push(parent_dag.graph[composition_idx].name().to_string());
 
-    // Body-scoped detect + recompute: detect against the body's
-    // own DAG so the producer/region walk uses body-local
-    // NodeIndices; recompute against that body scope so each
-    // body-internal relaxed-CK aggregate's
-    // `relaxed_aggregator_states[body_local_idx]` is retracted
-    // and its `node_buffers[body_local_idx]` is re-seeded with
-    // the post-recompute narrow rows. The body's iteration
-    // structure mirrors the parent's: the parent orchestrator
-    // already drives the cascading-retract loop one level up;
-    // for body-internal cascades that stay inside the body, the
-    // outer loop's next iteration re-enters this recurse and
-    // re-runs the body detect against the updated
-    // `correlation_buffers`.
-    //
     // Wrapped in an immediately-invoked closure so the parent-scope
     // context fields can be restored explicitly on every exit path below
     // regardless of whether the inner walk succeeds: the harvest result
@@ -536,15 +519,7 @@ fn recurse_into_body(
         Vec<crate::executor::node_buffer::TransientNodeBufferReservation>,
     );
     let walk_and_harvest: Result<CommitHarvest, PipelineError> = (|| {
-        let body_scope = super::detect::detect_retract_scope(ctx, &body_dag);
-        let body_initial_rows: Vec<super::detect::RetractRow> =
-            body_scope.seen_source_rows.iter().copied().collect();
-        super::recompute_agg::recompute_aggregates(
-            ctx,
-            &body_dag,
-            &body_scope,
-            &body_initial_rows,
-        )?;
+        super::recompute_agg::recompute_aggregates(ctx, &body_dag, iteration_rows)?;
 
         // Seed every body-region producer's `node_buffers[producer]`
         // from the retained body aggregator. Forward-pass body walks
@@ -580,7 +555,7 @@ fn recurse_into_body(
             }
         }
 
-        let inner_events = dispatch_deferred_subdag(ctx, &body_dag, &body_scope)?;
+        let inner_events = dispatch_deferred_subdag(ctx, &body_dag, iteration_rows)?;
         events.extend(inner_events);
 
         // Drain every declared output port BEFORE the parent-scope
@@ -674,7 +649,13 @@ fn recurse_into_body(
         .parent_continuations
         .get(&composition_idx)
         .cloned();
-    if !harvested.is_empty() || continuation.is_some() {
+    // Forwarding a call directly out of the enclosing body adds a reader
+    // without a graph edge. Some(None) names the call's unnamed slot.
+    let forwarded = ctx
+        .planned_node_buffer_readers
+        .harvested_port(composition_idx)
+        .is_some();
+    if !harvested.is_empty() || continuation.is_some() || forwarded {
         // Republish the commit-pass harvest through the ordinary slot boundary.
         // Any stale forward-pass value is replacement state, not a logical
         // read; discard its count/registration before combining the rows.
@@ -711,6 +692,10 @@ fn recurse_into_body(
             None => Vec::new(),
         };
         rows.extend(harvested);
+        // The continuation skips the call itself. Replace its forward or
+        // previous iteration's index in the restored scope, using the exact
+        // positions both admission paths below will publish, even if empty.
+        finalize_node_rooted_windows(ctx, parent_dag, composition_idx, &rows)?;
         let composition_name = parent_dag.graph[composition_idx].name();
         if let Some(primary) = harvest_reservations.pop() {
             // Consolidate already-charged harvested vectors into one live

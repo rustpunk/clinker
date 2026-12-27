@@ -104,29 +104,29 @@ composition whose output reads a Route and one with several output ports do not
 hand on their rows as they would inline
 ([#1315](https://github.com/rustpunk/clinker/issues/1315)).
 
-Where the source declares a `correlation_key`, some pipelines with an Aggregate
-in a composition do not work, although the same steps inline do:
-
-- The composition's output does not come from that Aggregate, also if the
-  Aggregate reads it. The run stops.
-- The composition calls another one with an Aggregate, and its output is a step
-  behind that call. The run stops.
-- A Transform with an `analytic_window` reads the call. Every row is rejected.
-- The composition's output is the Aggregate itself, and another composition reads
-  the call. The run stops with `E314` when that composition reads a column that
-  nothing else behind the call does.
-
-In the first three cases, put the Aggregate, or the step behind the inner call,
-in the pipeline instead. In the last one, end the first composition in a
-Transform that names every column, or write the steps of the second one in the
-pipeline. A composition cannot read an Aggregate in the pipeline there either:
-that run stops too.
-
 An output port names the node whose rows it hands on. Other nodes of the
 composition may read that node too, unless the composition has several output
-ports. A Cull has two such ports: `out: keep`, with
-`keep` the Cull, hands on the rows it keeps, and `out: keep.gone`, with `gone` its
-`removed_to`, the rows it removes.
+ports. For a Cull named `keep` with `removed_to: gone`, use `out: keep` or
+`out: keep.main` for the rows it keeps and `out: keep.gone` for the rows it
+removes. Either result can be empty, even when another composition passes
+it on.
+
+A Transform with an `analytic_window` can read the call directly, including
+inside an enclosing composition. If a rejection changes an Aggregate's
+totals, a Cull after it uses the corrected totals. The window then ranks
+only the rows returned through the selected port. You can use the totals
+to sort the window without writing them to the file.
+
+Where the source declares a `correlation_key`, two limitations remain:
+
+- If the composition's output does not come from its Aggregate, the run
+  stops, even if the Aggregate reads that output. Put the Aggregate in the
+  pipeline instead.
+- If a composition returns its Aggregate directly and a second composition
+  reads a column nothing else behind the call uses, the run stops with
+  `E314`. End the first composition in a Transform that names every column,
+  or write the steps of the second one in the pipeline. A composition
+  cannot read an Aggregate in the pipeline there either.
 
 A port's types are what the composition's nodes are checked against; what a
 call outputs follows what the caller passed. Each node is checked with every
