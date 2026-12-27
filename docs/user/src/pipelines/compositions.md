@@ -100,8 +100,8 @@ A Sink with `include_unmapped: false` reading the call writes only the columns
 the node behind the composition's first output port emits, as it would after
 the same nodes written inline. Some shapes do not yet match the inline nodes:
 a call carries only the rows of its composition's first output port, so a
-composition whose output reads a Route, one with several output ports, and a
-Cull's `removed_to` rows do not reach the pipeline as they would inline
+composition whose output reads a Route and one with several output ports do not
+hand on their rows as they would inline
 ([#1315](https://github.com/rustpunk/clinker/issues/1315)).
 
 Where the source declares a `correlation_key`, a composition with an Aggregate
@@ -109,6 +109,12 @@ stops the run in two cases that run inline: when its output does not come from
 that Aggregate, also if the Aggregate reads it, and when it calls another
 composition with an Aggregate and its output is a step behind that call. Put the
 Aggregate, or the step behind the inner call, in the pipeline instead.
+
+An output port names the node whose rows it hands on. Other nodes of the
+composition may read that node too, unless the composition has several output
+ports. A Cull has two such ports: `out: keep`, with
+`keep` the Cull, hands on the rows it keeps, and `out: keep.gone`, with `gone` its
+`removed_to`, the rows it removes.
 
 A port's types are what the composition's nodes are checked against; what a
 call outputs follows what the caller passed. Each node is checked with every

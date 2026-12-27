@@ -450,7 +450,7 @@ fn execute_composition_body(
     // the first declared output port wins. Zero-output-port bodies
     // are legal (sink-only / side-effect bodies) and produce no
     // record stream back to the parent.
-    let output_slot = harvested_slot(bound_body);
+    let output_slot = harvested_slot(bound_body, &body_dag);
     // The commit pass collects an output that is part of a deferred region.
     let output_deferred = output_slot
         .as_ref()

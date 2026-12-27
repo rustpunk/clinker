@@ -1171,6 +1171,9 @@ pub(crate) struct PlannedNodeBufferReaders {
     /// One entry per reading edge, so the length is the slot's reader count.
     readers: HashMap<NodeBufferKey, Vec<Box<str>>>,
     node_names: HashMap<NodeIndex, Box<str>>,
+    /// The slot the running composition call collects its output from, when
+    /// the call is among that slot's `readers`.
+    harvest: Option<NodeBufferKey>,
 }
 
 impl PlannedNodeBufferReaders {
@@ -1182,7 +1185,20 @@ impl PlannedNodeBufferReaders {
     /// comes from. No edge of the body's DAG stands for that read, so without
     /// it the last reader inside the body takes the slot away.
     pub(crate) fn add_harvest(&mut self, key: NodeBufferKey, call: &str) {
-        self.readers.entry(key).or_default().push(Box::from(call));
+        self.readers
+            .entry(key.clone())
+            .or_default()
+            .push(Box::from(call));
+        self.harvest = Some(key);
+    }
+
+    /// The output port of `node` that [`Self::add_harvest`] named, `None`
+    /// inside for the node's main output.
+    pub(crate) fn harvested_port(&self, node: NodeIndex) -> Option<Option<Box<str>>> {
+        self.harvest
+            .as_ref()
+            .filter(|key| key.node == node)
+            .map(|key| key.producer_port.clone())
     }
 
     /// What a spill of `key`'s slot needs from this scope's DAG: whether it
@@ -1302,9 +1318,21 @@ pub(crate) fn planned_materialized_reader_counts(
 /// the body has no output port. Only the first output port carries rows.
 pub(crate) fn harvested_slot(
     body: &clinker_plan::plan::composition_body::BoundBody,
+    body_dag: &ExecutionPlanDag,
 ) -> Option<NodeBufferKey> {
-    let (_, &node) = body.output_port_to_node_idx.first()?;
-    Some(node.into())
+    let (port, &node) = body.output_port_to_node_idx.first()?;
+    // A Cull's main output is named by the node alone, or as `<cull>.main`. A
+    // name it has no rows for stays, so that the call finds none.
+    let cull_port = match &body_dag.graph[node] {
+        PlanNode::Cull { config, .. } => body
+            .output_port_refs
+            .get(port)
+            .and_then(|reference| reference.split_once('.'))
+            .map(|(_, port)| port)
+            .filter(|port| *port != "main" || config.removed_to == "main"),
+        _ => None,
+    };
+    Some(NodeBufferKey::with_port(node, cull_port))
 }
 
 /// [`planned_materialized_reader_counts`] for the body of the call `call`,
@@ -1323,7 +1351,7 @@ pub(crate) fn planned_body_reader_counts(
     let mut planned = planned_materialized_reader_counts(body_dag);
     if harvests
         && body.output_port_to_node_idx.len() == 1
-        && let Some(slot) = harvested_slot(body)
+        && let Some(slot) = harvested_slot(body, body_dag)
     {
         planned.add_harvest(slot, call);
     }

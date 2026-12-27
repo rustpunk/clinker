@@ -749,6 +749,20 @@ fn emit_ports(
             )?;
         }
     }
+    // A composition whose output this is reads it like a predecessor-slot
+    // reader. A port with neither name has no rows.
+    if let Some(port) = ctx.planned_node_buffer_readers.harvested_port(node_idx)
+        && (port.is_none() || is_removed_port(port.as_deref()))
+    {
+        if port.is_some() {
+            removed_connected = true;
+        } else {
+            kept_connected = true;
+        }
+        if !pred_ports.contains(&port) {
+            pred_ports.push(port);
+        }
+    }
     let emitted = (if kept_connected { kept.len() } else { 0 }
         + if removed_connected { removed.len() } else { 0 }) as u64;
     let spill_allowed = node_buffer_spill_allowed(current_dag, node_idx);

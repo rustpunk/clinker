@@ -360,6 +360,34 @@ fn an_output_made_at_the_commit_may_be_read_inside_the_composition_too() {
     check("kept", &format!("{SUMS}{kept}{ALSO}"), true);
 }
 
+const CULL: &str = "- type: cull\n  name: keep\n  input: rows\n  config:\n    \
+                    partition_by: [g]\n    removed_to: gone\n    rules:\n      \
+                    - { name: r, drop_group_when: 'min(id) < 25' }\n";
+
+/// Either port of a Cull may be the output, alone and beside a reader of it or
+/// of the other one.
+#[test]
+fn either_port_of_a_cull_may_be_the_output() {
+    for output in ["keep", "keep.main", "keep.gone"] {
+        check(output, CULL, false);
+        for read in ["keep", "keep.gone"] {
+            let also = format!(
+                "- {{ type: transform, name: also, input: {read}, \
+                 config: {{ cxl: 'emit z = x + 1' }} }}\n"
+            );
+            check(output, &format!("{CULL}{also}"), false);
+        }
+    }
+}
+
+/// The same where correlation groups are settled at the end.
+#[test]
+fn either_port_of_a_cull_may_be_the_output_of_settled_groups() {
+    for output in ["keep", "keep.gone"] {
+        check(output, CULL, true);
+    }
+}
+
 /// The groups of `sums` with an id from 2,975 on.
 const LATE: &str = "- type: cull\n  name: keep\n  input: sums\n  config:\n    \
                     partition_by: [g]\n    removed_to: gone\n    rules:\n      \
@@ -411,5 +439,32 @@ fn steps_behind_a_call_get_the_columns_they_choose_by() {
         &format!("{SUMS}{named}"),
         &format!("{keep}{LAST}"),
         true,
+    );
+}
+
+/// The output of a call may be the Cull that chooses its rows at the commit.
+#[test]
+fn either_port_of_a_cull_at_the_commit_may_be_the_output() {
+    check("keep", &format!("{SUMS}{LATE}"), true);
+    let early = LATE.replace("< 2975", ">= 2975");
+    check("keep.gone", &format!("{SUMS}{early}"), true);
+}
+
+/// A Cull has two ports. An output that names another one stops the run rather
+/// than handing on the rows of one of them.
+#[test]
+fn a_cull_port_that_does_not_exist_is_no_output() {
+    let part = body("keep.other", CULL);
+    let composed = Case {
+        nodes: CALL,
+        sinks: &[("out", "call")],
+        compositions: &[("part.comp.yaml", &part)],
+        ..PLAIN
+    };
+    let (ended, _) = composed.try_run("512M", None);
+    let error = ended.expect_err("no such port").to_string();
+    assert!(
+        error.contains("'keep'") && error.contains("other"),
+        "{error}"
     );
 }

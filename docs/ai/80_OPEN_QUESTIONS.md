@@ -194,17 +194,17 @@ stale-user-docs sweep.)
 ### 96. How should a composition deliver rows directly from a Cull terminal?
 
 - Filed: 2026-12-21.
-- Status: Open. A local two-row execution with `partition_by: [k]`,
-  `removed_to: excluded` and a rule dropping groups with amount above five
-  compiled all three aliases `screen`, `screen.main` and `screen.excluded`.
-  Each run stopped because the planned producer input was unavailable.
-  A Transform consuming the selected branch inside the composition returned
-  only the expected kept or removed row.
-- Evidence: `clinker-exec/src/executor/cull_dispatch.rs` materializes
-  outgoing edges. `composition_dispatch.rs` requests an unqualified
-  terminal buffer. Retaining the selector in `BoundBody` for static
-  lineage does not reserve a runtime reader. Qualify buffer ownership,
-  spill and deferred execution before promising delivery of either group.
+- Status: Resolved
+- Decision: The call is planned as a reader of the port its reference names
+  (`planned_body_reader_counts` in `dispatch/node_buffer.rs`), and the Cull
+  publishes that port for it. A name the Cull has no port for stops the run.
+- Limits: this holds for a composition with one output port. A call of one with
+  several carries only the rows of the first (#1315), and a Route branch as an
+  output still stops the run.
+- Evidence: `clinker-exec/tests/composition_outputs.rs` compares both ports with
+  the same steps written in the pipeline: nested, spilled and settled at the
+  correlation commit.
+- Verified: 2026-12-26
 
 ## Medium Priority
 

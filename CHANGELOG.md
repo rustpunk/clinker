@@ -4,6 +4,14 @@ All notable changes to Clinker are tracked here.
 
 ## Unreleased
 
+### Added — a program running Clinker can follow each step
+
+`PipelineRunParams::step_observer` takes a `StepObserver`. It is told when each
+step starts and whether it finished, failed or was stopped, so a step the run
+never reached can be told apart from one that handed on no rows. It is also shown
+the records each step inside a composition hands on, one Route branch at a time,
+with the names of the calls around it. Runs from the command line are unchanged.
+
 ### Fixed — a composition hands on its output
 
 An inequality join as the last step of a composition stopped the run once its
@@ -11,6 +19,10 @@ rows went to disk. The run now finishes with the same rows as in memory.
 
 A step that is the output of a composition and that another step inside it reads
 too stopped every run. Both now get its rows.
+
+A Cull may be the output too, which also stopped every run: `out: keep` hands on
+the rows it keeps and `out: keep.gone` the ones it removes, where `gone` is its
+`removed_to`.
 
 ### Fixed — a composition that lost rows with a `correlation_key`
 
@@ -26,14 +38,6 @@ same reason: a Route, a Combine whose `where` reads a column it does not emit
 Aggregate followed only by Transforms still stops with `E314` when the Sink
 leaves out a column that passes through them, in a composition or not; name that
 column in the Transform's `cxl`, for example `emit least = least`.
-
-### Added — a program running Clinker can follow each step
-
-`PipelineRunParams::step_observer` takes a `StepObserver`. It is told when each
-step starts and whether it finished, failed or was stopped, so a step the run
-never reached can be told apart from one that handed on no rows. It is also shown
-the records each step inside a composition hands on, one Route branch at a time,
-with the names of the calls around it. Runs from the command line are unchanged.
 
 ### Changed — rejected rows name the composition call
 
@@ -71,8 +75,8 @@ now writes only the columns the node behind the composition's first output
 port emits, as it does after the same nodes written inline; before, it wrote
 every column the call passed on. Some shapes are still not equivalent: a call
 carries only the rows of its composition's first output port, so a composition
-whose output reads a Route, one with several output ports, and a Cull's
-`removed_to` rows differ from the same nodes inline
+whose output reads a Route and one with several output ports differ from the
+same nodes inline
 ([#1315](https://github.com/rustpunk/clinker/issues/1315)). Columns the port does not declare pass through the composition in the
 caller's position, so a call fed by a Transform that adds a column runs and
 writes that column.

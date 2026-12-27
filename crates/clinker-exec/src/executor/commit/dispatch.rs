@@ -591,7 +591,7 @@ fn recurse_into_body(
         let mut harvested: Vec<(Record, crate::executor::stream_event::SourceRowId)> = Vec::new();
         let mut harvest_reservations = Vec::new();
         let single = (bound_body.output_port_to_node_idx.len() == 1)
-            .then(|| harvested_slot(bound_body))
+            .then(|| harvested_slot(bound_body, &body_dag))
             .flatten();
         for body_out_idx in bound_body.output_port_to_node_idx.values() {
             let slot = single.clone().unwrap_or_else(|| (*body_out_idx).into());
