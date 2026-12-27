@@ -7,13 +7,12 @@
 
 #![cfg(feature = "test-utils")]
 
-use std::collections::{BTreeMap, HashMap};
-use std::io::{Cursor, Write};
+#[path = "common/spilling_runs.rs"]
+mod spilling_runs;
+
 use std::path::Path;
 
-use clinker_bench_support::io::SharedBuffer;
-use clinker_exec::executor::{MemoryTestOverrides, PipelineExecutor, PipelineRunParams};
-use clinker_plan::config::{CompileContext, parse_config};
+use spilling_runs::Run;
 
 /// Every `$window` function, over an ordered window.
 const EVERY_FUNCTION: &str = r#"        emit row_number = $window.row_number()
@@ -69,15 +68,16 @@ fn rows(count: usize) -> String {
     csv
 }
 
-struct Run {
-    outputs: BTreeMap<String, String>,
-    spilled: u64,
-}
-
 /// Run `nodes` behind a CSV Source `rows` in the workspace `root`, holding
 /// the run to `capacity` bytes when one is given.
 fn run(root: &Path, nodes: &str, csv: &str, sinks: &[&str], capacity: Option<u64>) -> Run {
     run_from(root, "", nodes, csv, sinks, capacity)
+}
+
+fn pipeline(source_extra: &str, nodes: &str) -> String {
+    format!(
+        "pipeline:\n  name: window_input\n  memory: {{ limit: \"512M\", backpressure: spill }}\nnodes:\n  - type: source\n    name: rows\n    config:\n      name: rows\n      type: csv\n      path: rows.csv\n{source_extra}      schema: {SCHEMA}\n{nodes}"
+    )
 }
 
 /// [`run`], with `source_extra` lines in the Source's `config:`.
@@ -89,56 +89,8 @@ fn run_from(
     sinks: &[&str],
     capacity: Option<u64>,
 ) -> Run {
-    let yaml = format!(
-        "pipeline:\n  name: window_input\n  memory: {{ limit: \"512M\", backpressure: spill }}\nnodes:\n  - type: source\n    name: rows\n    config:\n      name: rows\n      type: csv\n      path: rows.csv\n{source_extra}      schema: {SCHEMA}\n{nodes}"
-    );
-    let context = || CompileContext::with_pipeline_dir(root, "pipelines");
-    let config = parse_config(&yaml).expect("parse");
-    let plan = config
-        .compile(&context())
-        .unwrap_or_else(|errors| panic!("{errors:?}\n{yaml}"));
-    let readers = HashMap::from([(
-        "rows".to_string(),
-        clinker_exec::executor::single_file_reader(
-            "rows.csv",
-            Box::new(Cursor::new(csv.as_bytes().to_vec())),
-        ),
-    )]);
-    let held: Vec<(String, SharedBuffer)> = sinks
-        .iter()
-        .map(|name| (name.to_string(), SharedBuffer::new()))
-        .collect();
-    let writers = held
-        .iter()
-        .map(|(name, buffer)| {
-            let writer: Box<dyn Write + Send> = Box::new(buffer.clone());
-            (name.clone(), writer)
-        })
-        .collect::<HashMap<_, _>>();
-    // Only what the run charges counts: the test process holds other tests'
-    // memory too.
-    let mut memory_test = MemoryTestOverrides::default().with_no_process_memory();
-    if let Some(bytes) = capacity {
-        memory_test = memory_test.with_ledger_capacity(bytes);
-    }
-    let report = PipelineExecutor::run_plan_with_readers_writers_in_context(
-        &plan,
-        readers,
-        writers,
-        &PipelineRunParams {
-            memory_test,
-            ..Default::default()
-        },
-        context(),
-    )
-    .unwrap_or_else(|error| panic!("{error}\n{yaml}"));
-    Run {
-        outputs: held
-            .into_iter()
-            .map(|(name, buffer)| (name, buffer.as_string()))
-            .collect(),
-        spilled: report.cumulative_spill_bytes,
-    }
+    let yaml = pipeline(source_extra, nodes);
+    spilling_runs::run(root, &yaml, &[("rows", csv)], sinks, capacity)
 }
 
 /// Check a window over the rows `port` hands on.
@@ -176,22 +128,15 @@ fn assert_window_reads(root: &Path, nodes: &str, port: &str, windowed: &str) {
             first_difference(&behind.outputs["out"], expected)
         );
     };
+    let nodes_yaml = pipeline("", &nodes);
     for _ in 0..2 {
         let behind = run(root, &nodes, &csv, &["out"], None);
         assert_eq!(behind.spilled, 0, "ample memory writes nothing to disk");
         check(&behind, None);
     }
 
-    // The largest capacity, in steps of a thirtieth, that makes the run spill.
-    let mut capacity = 6 << 20;
-    loop {
-        let behind = run(root, &nodes, &csv, &["out"], Some(capacity));
-        check(&behind, Some(capacity));
-        if behind.spilled > 0 {
-            break;
-        }
-        capacity -= capacity / 30;
-    }
+    let (capacity, spilled) = spilling_runs::spill(root, &nodes_yaml, &[("rows", &csv)], &["out"]);
+    check(&spilled, Some(capacity));
     check(
         &run(root, &nodes, &csv, &["out"], Some(capacity)),
         Some(capacity),

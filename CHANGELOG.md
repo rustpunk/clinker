@@ -28,6 +28,17 @@ every run with an internal error about `window_index`. It now computes its
 window over the rows that step wrote
 ([#1473](https://github.com/rustpunk/clinker/issues/1473)).
 
+### Fixed — an Aggregate accepts every input order it is planned to stream
+
+An Aggregate whose Source declares a descending `sort_order`, or one that lists
+the `group_by` fields in another order, is planned as a streaming Aggregate, and
+then failed on input sorted exactly as declared. It now checks its input against
+the declared fields, directions and null placement
+([#1466](https://github.com/rustpunk/clinker/issues/1466)). It writes its groups
+in that order, which the Aggregate page now states. The error for input that
+really is out of order names the declared order and the fields and values of the
+two rows; it showed encoded key bytes.
+
 ### Added — a program running Clinker can follow each step
 
 `PipelineRunParams::step_observer` takes a `StepObserver`. It is told when each

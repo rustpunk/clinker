@@ -30,7 +30,7 @@ use crate::executor::{DlqEntry, DlqFailureStamp, operator_memory_limit, stage_me
 use crate::pipeline::memory::walk::{
     OwnedSpillResult, WalkOwnedRegistration, WalkOwnedSpill, register_walk_owned,
 };
-use clinker_plan::config::ErrorStrategy;
+use clinker_plan::config::{ErrorStrategy, SortField};
 use clinker_plan::error::PipelineError;
 use clinker_plan::plan::execution::{ExecutionPlanDag, PlanNode};
 use clinker_plan::plan::types::AggregateStrategy;
@@ -56,8 +56,8 @@ fn aggregate_spill_schema(compiled: &cxl::plan::CompiledAggregate) -> SharedStor
 }
 
 /// Compiled identity of an `aggregate:` node — its name plus the typed and
-/// compiled programs, output schema, strategy, and distinct-ness the dispatch
-/// arm reads off [`PlanNode::Aggregation`]. Bundling the six fields lets
+/// compiled programs, output schema, strategy, input order and distinct-ness the dispatch
+/// arm reads off [`PlanNode::Aggregation`]. Bundling the fields lets
 /// [`dispatch_aggregation`] thread one value into both the per-document
 /// factory ([`DocAggregatorFactory::from_ctx`]) and the streaming-ingest
 /// helper ([`run_streaming_aggregate_ingest`]) instead of re-passing the same
@@ -68,6 +68,9 @@ pub(crate) struct AggregateSpec<'a> {
     pub(crate) compiled: &'a Arc<cxl::plan::CompiledAggregate>,
     pub(crate) output_schema: &'a SharedStorage<Schema>,
     pub(crate) strategy: AggregateStrategy,
+    /// The order the plan proved for a streaming node's input, over its
+    /// `group_by` fields; empty under the hash strategy.
+    pub(crate) input_order: &'a [SortField],
     pub(crate) has_distinct: bool,
 }
 
@@ -124,6 +127,7 @@ where
         ref typed,
         has_distinct,
         strategy: agg_strategy,
+        ref qualified_sort_order,
         ref output_schema,
         ref config,
         ..
@@ -156,12 +160,14 @@ where
         !is_time_windowed && (compiled.requires_lineage || compiled.requires_buffer_mode);
     let op_signal = ctx.start_operator_signal(crate::telemetry::OperatorKind::Aggregate, name);
     let result: Result<u64, PipelineError> = (|| {
+        let input_order = qualified_sort_order.as_deref().unwrap_or_default();
         let spec = AggregateSpec {
             name: name.as_str(),
             typed,
             compiled,
             output_schema,
             strategy: agg_strategy,
+            input_order,
             has_distinct,
         };
         // Hash-aggregation dispatch arm.
@@ -266,6 +272,7 @@ where
                 name,
                 compiled,
                 strategy: agg_strategy,
+                input_order,
                 output_schema: output_schema.clone(),
                 spill_schema,
                 mem_limit,
@@ -597,6 +604,7 @@ fn finalize_aggregate_emit(
 /// registers the consumer before the table exists (#1403).
 pub(crate) struct DocAggregatorFactory {
     strategy: AggregateStrategy,
+    input_order: Vec<SortField>,
     compiled: Arc<cxl::plan::CompiledAggregate>,
     typed: Arc<cxl::typecheck::TypedProgram>,
     has_distinct: bool,
@@ -652,6 +660,7 @@ impl DocAggregatorFactory {
     ) -> Self {
         Self {
             strategy: spec.strategy,
+            input_order: spec.input_order.to_vec(),
             compiled: Arc::clone(spec.compiled),
             typed: Arc::clone(spec.typed),
             has_distinct: spec.has_distinct,
@@ -695,6 +704,7 @@ impl DocAggregatorFactory {
         // accounts for a real table.
         let stream = crate::aggregation::AggregateStream::for_node(
             self.strategy,
+            &self.input_order,
             crate::aggregation::AggregatorConfig {
                 compiled: Arc::clone(&self.compiled),
                 evaluator,
@@ -2180,6 +2190,7 @@ struct WindowedAggContext<'a> {
     name: &'a str,
     compiled: &'a Arc<cxl::plan::CompiledAggregate>,
     strategy: AggregateStrategy,
+    input_order: &'a [SortField],
     output_schema: SharedStorage<Schema>,
     spill_schema: SharedStorage<Schema>,
     mem_limit: usize,
@@ -2235,6 +2246,7 @@ impl WindowedAggContext<'_> {
             .resolve_for_schema(self.output_schema.column_count(), ctx.batch_size as u64);
         let stream = crate::aggregation::AggregateStream::for_node(
             self.strategy,
+            self.input_order,
             crate::aggregation::AggregatorConfig {
                 compiled: Arc::clone(self.compiled),
                 evaluator,
@@ -2958,6 +2970,7 @@ mod tests {
         let is_global_fold = compiled.group_by_fields.is_empty();
         DocAggregatorFactory {
             strategy: AggregateStrategy::Hash,
+            input_order: Vec::new(),
             compiled,
             typed: Arc::new(typed),
             has_distinct: false,

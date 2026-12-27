@@ -445,6 +445,7 @@ nodes:
         let run = |strategy: AggregateStrategy| {
             let mut stream = AggregateStream::for_node(
                 strategy,
+                &ascending(&group_by),
                 stream_config(&fields, &group_by, cxl_src, "by_position"),
             )
             .expect("an aggregate stream");
@@ -531,7 +532,14 @@ nodes:
             evaluator,
             output_schema,
             transform_name.to_string(),
+            ascending(group_by),
         )
+    }
+
+    /// The order an input sorted by `group_by`, nulls first, declares.
+    fn ascending(group_by: &[&str]) -> Vec<clinker_plan::config::SortField> {
+        let names: Vec<String> = group_by.iter().map(|name| (*name).to_string()).collect();
+        crate::aggregation::group_by_sort_fields(&names, &make_schema(group_by))
     }
 
     #[test]
@@ -609,11 +617,11 @@ nodes:
         let pe: PipelineError = err.into();
         match pe {
             PipelineError::SortOrderViolation { message } => {
-                assert!(
-                    message.contains("requires sorted input")
-                        || message.contains("prev=")
-                        || message.contains("next="),
-                    "msg = {message}"
+                assert_eq!(
+                    message,
+                    "streaming aggregation requires input sorted by `k` ascending nulls first, \
+                     but a row with `k` = \"a\" came after a row with `k` = \"b\"; set `strategy: \
+                     hash` on the Aggregate, which reads its input in any order"
                 );
             }
             other => panic!("expected SortOrderViolation, got {other:?}"),
@@ -1577,11 +1585,13 @@ mod two_phase_bytes_encoder {
             .unwrap_err();
         match err {
             HashAggError::SortOrderViolation {
-                prev_key_debug,
-                next_key_debug,
+                order,
+                prev_key,
+                next_key,
             } => {
-                assert!(!prev_key_debug.is_empty());
-                assert!(!next_key_debug.is_empty());
+                assert_eq!(order, "`k` ascending nulls first");
+                assert_eq!(prev_key, "`k` = \"b\"");
+                assert_eq!(next_key, "`k` = \"a\"");
             }
             other => panic!("expected SortOrderViolation, got {other:?}"),
         }
@@ -1626,12 +1636,15 @@ mod two_phase_bytes_encoder {
     #[test]
     fn test_hash_agg_error_sort_order_violation_has_debug_fields() {
         let e = HashAggError::SortOrderViolation {
-            prev_key_debug: "a".to_string(),
-            next_key_debug: "b".to_string(),
+            order: "`k` ascending".to_string(),
+            prev_key: "`k` = 2".to_string(),
+            next_key: "`k` = 1".to_string(),
         };
         let s = format!("{e}");
-        assert!(s.contains("prev=a"), "{s}");
-        assert!(s.contains("next=b"), "{s}");
+        assert!(
+            s.contains("`k` = 1 after `k` = 2 in the order `k` ascending"),
+            "{s}"
+        );
     }
 
     #[test]
@@ -2310,6 +2323,7 @@ mod walk_owned_tables {
                 compiled: &program.compiled,
                 output_schema: &program.output_schema,
                 strategy: AggregateStrategy::Hash,
+                input_order: &[],
                 has_distinct: false,
             },
             Arc::clone(arbitrator),

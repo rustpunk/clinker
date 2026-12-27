@@ -9,6 +9,7 @@ use clinker_exec::aggregation::{
 use clinker_exec::executor::SourceRowId;
 use clinker_exec::pipeline::memory::{ConsumerHandle, MemoryArbitrator};
 use clinker_exec::pipeline::spill::SpillWriter;
+use clinker_plan::config::{NullOrder, SortField, SortOrder};
 use clinker_plan::plan::{EntityRef, PlanNodeId};
 use clinker_record::{Record, Schema, Value};
 use cxl::eval::{EvalContext, ProgramEvaluator, StableEvalContext};
@@ -19,6 +20,15 @@ use cxl::typecheck::pass::{AggregateMode, type_check_with_mode};
 use cxl::typecheck::types::Type;
 use cxl::typecheck::{Row, TypedProgram};
 use indexmap::IndexMap;
+
+/// Input sorted by `k`, nulls first.
+fn sorted_by_key() -> Vec<SortField> {
+    vec![SortField {
+        field: "k".to_string(),
+        order: SortOrder::Asc,
+        null_order: Some(NullOrder::First),
+    }]
+}
 
 struct AggregateFixture {
     compiled: Arc<CompiledAggregate>,
@@ -147,6 +157,7 @@ fn aggregate_representative_resident_and_streaming_keep_typed_minimum() {
         ProgramEvaluator::new(Arc::clone(&fixture.typed), false),
         fixture.output_schema.clone(),
         "identity_aggregate",
+        sorted_by_key(),
     );
     let mut streaming_rows = Vec::new();
     streaming
@@ -201,6 +212,7 @@ fn aggregate_representative_maximum_identity_survives_resident_streaming_and_spi
         ProgramEvaluator::new(Arc::clone(&fixture.typed), false),
         fixture.output_schema.clone(),
         "identity_aggregate",
+        sorted_by_key(),
     );
     let mut streaming_rows = Vec::new();
     streaming
