@@ -56,8 +56,8 @@ use cxl::eval::{EvalContext, EvalResult, ProgramEvaluator};
 use petgraph::graph::NodeIndex;
 
 use crate::executor::dispatch::{
-    ExecutorContext, admit_node_buffer, node_buffer_spill_allowed, push_dlq,
-    require_single_input_node_buffer_slot, source_file_arc_of, source_name_arc_of,
+    ExecutorContext, admit_node_buffer, finalize_node_rooted_windows, node_buffer_spill_allowed,
+    push_dlq, require_single_input_node_buffer_slot, source_file_arc_of, source_name_arc_of,
     tee_emit_to_region_input_buffers,
 };
 use crate::executor::giant_group_error;
@@ -292,6 +292,7 @@ where
             // Empty-input fast path returns BEFORE any consumer registers, so
             // there is nothing to deregister: a `ConsumerId` left registered on
             // an early return inflates the run's peak for every downstream stage.
+            finalize_node_rooted_windows(ctx, current_dag, node_idx, &[])?;
             tee_emit_to_region_input_buffers(ctx, current_dag, node_idx, &[])?;
             admit_node_buffer(
                 ctx,
@@ -460,6 +461,7 @@ fn run_reshape_grouped(
     drop(groups);
 
     let records_out = out.len() as u64;
+    finalize_node_rooted_windows(ctx, current_dag, node_idx, &out)?;
     tee_emit_to_region_input_buffers(ctx, current_dag, node_idx, &out)?;
     admit_node_buffer(
         ctx,

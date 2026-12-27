@@ -52,6 +52,7 @@ A window covers the rows of its Transform's `input:` and no others:
 
 - Behind a Route branch (`input: split.low`), it covers the rows of that branch, whether the Route is `exclusive` or `inclusive`.
 - Behind a Cull, it covers the rows the Cull kept; behind the Cull's `removed_to` port, the rows it removed.
+- Behind a Reshape, it covers the rows the Reshape wrote: changed and added rows included.
 
 The same holds inside a composition. A window cannot read a Merge: the plan is refused with [`E150d`](https://github.com/rustpunk/clinker/blob/main/docs/explain/E150d.md), or `E166` inside a composition.
 

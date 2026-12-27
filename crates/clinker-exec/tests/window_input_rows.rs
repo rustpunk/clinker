@@ -298,6 +298,34 @@ fn a_window_behind_a_cull_reads_the_kept_or_the_removed_rows() {
     }
 }
 
+/// The rule rewrites one row in ten and adds a row for it, so the rows and
+/// their order differ from what the Reshape was given.
+#[test]
+fn a_window_behind_a_reshape_reads_the_reshaped_rows() {
+    let root = tempfile::tempdir().expect("workspace");
+    let reshape = r#"  - type: reshape
+    name: split
+    input: rows
+    config:
+      partition_by: [g]
+      order_by: [{ field: id, order: desc }]
+      rules:
+        - name: high
+          when: "(x ?? 0) > 90"
+          mutate: { set: { x: "0" } }
+          synthesize: { copy_from: trigger, overrides: { id: "id + 100000" } }
+"#;
+    assert_window_reads(root.path(), reshape, "split", &window("w", "split"));
+}
+
+#[test]
+fn a_window_behind_an_envelope_reads_its_rows() {
+    let root = tempfile::tempdir().expect("workspace");
+    let envelope =
+        "  - type: envelope\n    name: split\n    body: rows\n    config: { strategy: preserve }\n";
+    assert_window_reads(root.path(), envelope, "split", &window("w", "split"));
+}
+
 #[test]
 fn a_window_inside_a_composition_reads_its_port_only() {
     let root = tempfile::tempdir().expect("workspace");

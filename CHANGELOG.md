@@ -21,6 +21,13 @@ could give a row another row's `row_number()` or `lag()`; it now finds its own.
 `--explain` names the branch a window index is built from, as in
 `Root: node(1).low`.
 
+### Fixed — a window can read a Reshape or an Envelope
+
+A Transform with an `analytic_window` that read a Reshape or an Envelope stopped
+every run with an internal error about `window_index`. It now computes its
+window over the rows that step wrote
+([#1473](https://github.com/rustpunk/clinker/issues/1473)).
+
 ### Added — a program running Clinker can follow each step
 
 `PipelineRunParams::step_observer` takes a `StepObserver`. It is told when each
