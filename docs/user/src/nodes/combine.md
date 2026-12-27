@@ -53,7 +53,7 @@ Iteration order in the `input:` map is preserved and used as the default driver-
 | `where` | Yes | -- | CXL boolean expression matching records across inputs. Must contain at least one cross-input equality **or** range conjunct (a predicate with neither is rejected at plan time — see [Predicate requirements](#the-where-predicate)). |
 | `match` | No | `first` | Match cardinality: `first`, `all`, or `collect`. |
 | `on_miss` | No | `null_fields` | Driver-record handling on zero predicate matches: `null_fields`, `skip`, or `error`. |
-| `cxl` | Yes (except under `match: collect`) | -- | Emit statements defining the output row. Empty under `match: collect`. |
+| `cxl` | Yes (except under `match: collect`) | -- | Emit statements defining the output row. Empty under `match: collect`. `distinct` is not allowed here; put it in a Transform that reads the Combine. |
 | `drive` | No | first input | Explicit driver-input qualifier. Overrides the iteration-order default. |
 | `strategy` | No | `auto` | Execution strategy hint: `auto` or `grace_hash`. |
 | `propagate_ck` | Yes | -- | Selects which correlation-key columns ride onto the output. `driver` keeps the driver's CK only; `all` unions every input's CK columns; `{ named: [<field>, ...] }` carries an explicit subset. See [Correlation-key propagation](#correlation-key-propagation) below. |

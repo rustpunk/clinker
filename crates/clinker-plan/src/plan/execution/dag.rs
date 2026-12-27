@@ -1092,15 +1092,16 @@ pub fn primary_input_source_for_transform(
     }
 }
 
-/// Walk one incoming edge per step from `start` past pass-through nodes
-/// ([`PlanNode::Sort`], [`PlanNode::Route`]) and return the first ancestor
-/// that actually changes the row stream's schema or row count.
+/// Walk one incoming edge per step from `start` past the nodes that hand
+/// rows on without making new ones ([`PlanNode::Sort`], [`PlanNode::Route`])
+/// and return the operator that made those rows.
 ///
-/// Sort and Route are pass-through with respect to a windowed Transform's
-/// rooting decision: a Sort merely reorders, a Route merely partitions a
-/// shared row stream. The window's arena+index pair must root at whatever
-/// upstream operator is actually producing the rows the window will see —
-/// the Sort/Route is just an in-flight transform of those same rows.
+/// That operator decides what a windowed Transform may read: which columns
+/// the rows have, whether they come from a Merge, and whether they are a
+/// correlated Source's own rows. It is not where the window's index is
+/// built: a Route branch holds some of the rows and a Sort another order of
+/// them, so the index is rooted at the edge the Transform reads (see
+/// [`window_input_root`]).
 ///
 /// Returns `start` itself if `start` has zero incoming edges (a Source
 /// with no upstream, or a disconnected node). Returns the first
@@ -1132,6 +1133,33 @@ pub fn first_non_passthrough_ancestor(
             return current;
         }
         current = parent;
+    }
+}
+
+/// Root a windowed Transform's index at the edge it reads: the operator
+/// directly upstream and, where that operator has several outputs, the port.
+///
+/// The Transform finds each of its rows in the index by the row's position
+/// in its input, so the index must hold exactly the rows of that edge, in
+/// their order. Rooting any higher gives the window rows that a Route or a
+/// Cull sent elsewhere.
+///
+/// `upstream` is the Transform's one input and `anchor_schema` the schema of
+/// the rows it hands on, taken from the operator
+/// [`first_non_passthrough_ancestor`] finds.
+pub(crate) fn window_input_root(
+    graph: &DiGraph<PlanNode, PlanEdge>,
+    transform: NodeIndex,
+    upstream: NodeIndex,
+    anchor_schema: SharedStorage<Schema>,
+) -> crate::plan::index::PlanIndexRoot {
+    let port = graph
+        .find_edge(upstream, transform)
+        .and_then(|edge| graph[edge].producer_port.clone());
+    crate::plan::index::PlanIndexRoot::Node {
+        upstream,
+        port,
+        anchor_schema,
     }
 }
 

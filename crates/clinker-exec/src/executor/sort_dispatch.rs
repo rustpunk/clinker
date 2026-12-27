@@ -13,7 +13,7 @@ use clinker_record::owned_storage::SharedStorage;
 use petgraph::graph::NodeIndex;
 
 use crate::executor::dispatch::{
-    ExecutorContext, admit_node_buffer, node_buffer_spill_allowed,
+    ExecutorContext, admit_node_buffer, finalize_node_rooted_windows, node_buffer_spill_allowed,
     require_single_input_node_buffer_slot, tee_emit_to_region_input_buffers,
 };
 use crate::executor::{operator_memory_limit, stage_metrics};
@@ -149,6 +149,7 @@ where
         ) = input_buffer.drain_split()?;
 
         if input_records.is_empty() {
+            finalize_node_rooted_windows(ctx, current_dag, node_idx, &[])?;
             tee_emit_to_region_input_buffers(ctx, current_dag, node_idx, &[])?;
             // An empty input still registers a (zero-byte) consumer
             // via `admit_node_buffer` for symmetry with the non-empty
@@ -168,6 +169,7 @@ where
 
         let out = sort_records_by_authored_fields(ctx, name, sort_fields, input_records)?;
         let records_out = out.len() as u64;
+        finalize_node_rooted_windows(ctx, current_dag, node_idx, &out)?;
         tee_emit_to_region_input_buffers(ctx, current_dag, node_idx, &out)?;
         admit_node_buffer(
             ctx,

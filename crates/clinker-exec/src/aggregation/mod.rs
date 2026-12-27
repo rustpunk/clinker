@@ -62,6 +62,7 @@ use cxl::ast::{BinOp, Expr, LiteralValue, MapKey, UnaryOp};
 use cxl::eval::{CompiledScalar, EvalContext, EvalError, ProgramEvaluator, compare_values};
 use cxl::plan::{AggregateBinding, BindingArg, CompiledAggregate};
 
+use clinker_plan::config::SortField;
 use clinker_plan::error::PipelineError;
 use clinker_plan::plan::types::AggregateStrategy;
 
@@ -716,8 +717,13 @@ impl AggregateStream {
     /// `PipelineError::Internal` (NOT `todo!()` / `unreachable!()`) per
     /// the DataFusion #12086 lesson on unreachable arms in long-lived
     /// executor dispatch tables.
+    ///
+    /// `input_order` is the order the plan proved for the input of a
+    /// streaming node, over exactly its `group_by` fields; the hash strategy
+    /// reads its input in any order.
     pub fn for_node(
         strategy: AggregateStrategy,
+        input_order: &[SortField],
         config: AggregatorConfig,
     ) -> Result<Self, PipelineError> {
         match strategy {
@@ -740,6 +746,7 @@ impl AggregateStream {
                     evaluator,
                     output_schema,
                     transform_name,
+                    input_order.to_vec(),
                 ))))
             }
         }
@@ -1207,11 +1214,17 @@ impl StreamingAggregator<AddRaw> {
     /// Accepts the same knobs as `HashAggregator::new` minus the spill
     /// plumbing (`StreamingAggregator<AddRaw>` never materializes a
     /// hash table, so no budget / spill-dir / spill schema is needed).
+    ///
+    /// `input_order` covers the group-by fields in the order, directions and
+    /// null placement the input is sorted by. A group ends where that key
+    /// changes, and a key that sorts before the open group's is an error, so
+    /// groups leave in this order too.
     pub fn new_for_raw(
         compiled: Arc<CompiledAggregate>,
         evaluator: ProgramEvaluator,
         output_schema: SharedStorage<Schema>,
         transform_name: impl Into<String>,
+        input_order: Vec<SortField>,
     ) -> Self {
         let group_by_indices = compiled.group_by_indices.clone();
         let group_by_fields = compiled.group_by_fields.clone();
@@ -1221,8 +1234,7 @@ impl StreamingAggregator<AddRaw> {
             .map(|f| evaluator.compile_scalar(f));
         let compiled_bindings = compile_binding_args(&compiled.bindings, &evaluator);
         let factory = AccumulatorFactory::new(compiled);
-        let sort_fields = group_by_sort_fields(&group_by_fields, &output_schema);
-        let encoder = crate::pipeline::sort_key::SortKeyEncoder::new(sort_fields);
+        let encoder = crate::pipeline::sort_key::SortKeyEncoder::new(input_order);
         let boundary = crate::pipeline::streaming_merge::GroupBoundary::new(
             encoder,
             crate::pipeline::streaming_merge::StreamingErrorMode::UserInput,

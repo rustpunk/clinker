@@ -60,8 +60,8 @@ use petgraph::graph::NodeIndex;
 
 use crate::aggregation::{AggregateEvalScope, eval_expr_in_agg_scope};
 use crate::executor::dispatch::{
-    ExecutorContext, NodeBufferKey, admit_node_buffer, node_buffer_spill_allowed,
-    require_node_buffer_input, single_input_node_buffer_key,
+    ExecutorContext, NodeBufferKey, admit_node_buffer, finalize_node_rooted_windows,
+    node_buffer_spill_allowed, require_node_buffer_input, single_input_node_buffer_key,
 };
 use crate::executor::envelope::{distinct_body_headers, first_body_representative};
 use crate::executor::node_buffer::DrainedEvents;
@@ -262,6 +262,7 @@ where
 
         let records_out = records.len() as u64;
         crate::executor::step_observer::report(ctx, &current_dag.graph[node_idx], None, &records);
+        finalize_node_rooted_windows(ctx, current_dag, node_idx, &records)?;
         admit_node_buffer(
             ctx,
             current_dag,

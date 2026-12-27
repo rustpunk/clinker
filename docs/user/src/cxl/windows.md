@@ -46,6 +46,16 @@ There is no frame option. A window function reads one of three things:
 - **The partition up to the current record.** `cumulative_sum` is the running total, from the partition's first record (in `sort_by` order) through the current one.
 - **A position.** `row_number`, `rank` and `dense_rank` give the current record's place in `sort_by` order; `lag(n)` and `lead(n)` read the record `n` places before or after it.
 
+### Which rows a window covers
+
+A window covers the rows of its Transform's `input:` and no others:
+
+- Behind a Route branch (`input: split.low`), it covers the rows of that branch, whether the Route is `exclusive` or `inclusive`.
+- Behind a Cull, it covers the rows the Cull kept; behind the Cull's `removed_to` port, the rows it removed.
+- Behind a Reshape, it covers the rows the Reshape wrote: changed and added rows included.
+
+The same holds inside a composition. A window cannot read a Merge: the plan is refused with [`E150d`](https://github.com/rustpunk/clinker/blob/main/docs/explain/E150d.md), or `E166` inside a composition.
+
 ### Nulls in `sort_by`
 
 `sort_by` only orders the rows of a partition; every row of the partition is

@@ -1055,6 +1055,7 @@ impl PipelineConfig {
                 };
                 crate::plan::index::PlanIndexRoot::Node {
                     upstream: other_idx,
+                    port: None,
                     anchor_schema,
                 }
             } else {
@@ -1176,10 +1177,12 @@ impl PipelineConfig {
                                 }
                             }
                         }
-                        crate::plan::index::PlanIndexRoot::Node {
-                            upstream: rooted_idx,
+                        crate::plan::execution::window_input_root(
+                            &graph,
+                            transform_idx,
+                            pred_idx,
                             anchor_schema,
-                        }
+                        )
                     }
                 }
             };
@@ -1239,6 +1242,7 @@ impl PipelineConfig {
                 };
                 crate::plan::index::PlanIndexRoot::Node {
                     upstream: other_idx,
+                    port: None,
                     anchor_schema,
                 }
             } else {
@@ -1254,10 +1258,12 @@ impl PipelineConfig {
                 let Some(anchor_schema) = graph[rooted_idx].stored_output_schema().cloned() else {
                     continue;
                 };
-                crate::plan::index::PlanIndexRoot::Node {
-                    upstream: rooted_idx,
+                crate::plan::execution::window_input_root(
+                    &graph,
+                    transform_idx,
+                    pred_idx,
                     anchor_schema,
-                }
+                )
             };
             // Present for every transform the request pass above planned.
             let Some(sort_by) = artifacts.window_sort_by.get(&graph[transform_idx].id()) else {
@@ -1370,6 +1376,7 @@ impl PipelineConfig {
             ));
             return Err(diags);
         }
+        dag.reroot_windows_at_inputs();
         // Enforcer insertion may have grown the graph; re-derive topo
         // + tiers before property derivation walks it.
         dag.topo_order = match petgraph::algo::toposort(&dag.graph, None) {
@@ -1781,7 +1788,14 @@ impl PipelineConfig {
                         .map(|s| {
                             let upstream_is_correlated_source = match &s.root {
                                 crate::plan::index::PlanIndexRoot::Node { upstream, .. } => {
-                                    let upstream_node = &dag.graph[*upstream];
+                                    // A Route branch or a sorted stream of
+                                    // a correlated Source is still that
+                                    // Source's rows.
+                                    let row_producer =
+                                        crate::plan::execution::first_non_passthrough_ancestor(
+                                            &dag.graph, *upstream,
+                                        );
+                                    let upstream_node = &dag.graph[row_producer];
                                     if let crate::plan::execution::PlanNode::Source {
                                         name: source_name,
                                         ..

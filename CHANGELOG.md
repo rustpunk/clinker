@@ -4,6 +4,55 @@ All notable changes to Clinker are tracked here.
 
 ## Unreleased
 
+### Fixed — a window reads only the rows of its Transform's input
+
+**Breaking:** the output of a pipeline with a window behind a Route branch
+changes, and so can that of one with a window directly behind a Source with a
+`correlation_key`. `$window.sum(x)` in a Transform reading `split.low` also counted the
+rows the Route sent to its other branches, and `row_number()`, `lag()` and
+`cumulative_sum()` read another row's place. The run gave no error. Every
+`$window` function now covers the rows of the branch the Transform reads, for an
+`exclusive` and an `inclusive` Route, also inside a composition
+([#1475](https://github.com/rustpunk/clinker/issues/1475)).
+
+A window behind a Cull, on the kept or the removed rows, stopped every run with
+an internal error and now works. A window directly behind a Source with a
+`correlation_key`, in a pipeline with an Aggregate that groups by other fields,
+could give a row another row's `row_number()` or `lag()`; it now finds its own.
+`--explain` names the branch a window index is built from, as in
+`Root: node(1).low`.
+
+Windows on several branches of an `inclusive` Route, or before a Route and behind
+one of its branches, each keep their own rows in memory, where they shared one
+set. Such a pipeline can need a higher `memory.limit` and stops with E310 below
+it.
+
+### Fixed — a window can read a Reshape or an Envelope
+
+A Transform with an `analytic_window` that read a Reshape or an Envelope stopped
+every run with an internal error about `window_index`. It now computes its
+window over the rows that step wrote
+([#1473](https://github.com/rustpunk/clinker/issues/1473)).
+
+### Fixed — an Aggregate accepts every input order it is planned to stream
+
+An Aggregate whose Source declares a descending `sort_order`, or one that lists
+the `group_by` fields in another order, is planned as a streaming Aggregate, and
+then failed on input sorted exactly as declared. It now checks its input against
+the declared fields, directions and null placement
+([#1466](https://github.com/rustpunk/clinker/issues/1466)). It writes its groups
+in that order, which the Aggregate page now states. The error for input that
+really is out of order names the declared order and the fields and values of the
+two rows; it showed encoded key bytes.
+
+### Fixed — `distinct` in a Combine is refused before the run
+
+A `distinct` or `distinct by` statement in a Combine's `cxl:` aborted the
+process with exit code 134 at the first match, whichever join strategy ran. The
+pipeline is now refused at compile time, by `run` and `--explain`, with a
+message that shows the Transform to add after the Combine. This includes a
+pipeline that ran because none of its rows got as far as the `distinct`.
+
 ### Added — a program running Clinker can follow each step
 
 `PipelineRunParams::step_observer` takes a `StepObserver`. It is told when each

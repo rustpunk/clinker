@@ -43,7 +43,7 @@ use clinker_exec::aggregation::{AddRaw, SortRow, StreamingAggregator};
 use clinker_exec::executor::{
     ExecutionReport, MemoryTestOverrides, PipelineExecutor, PipelineRunParams, SourceRowId,
 };
-use clinker_plan::config::{CompileContext, parse_config};
+use clinker_plan::config::{CompileContext, NullOrder, SortField, SortOrder, parse_config};
 use clinker_plan::error::PipelineError;
 use clinker_plan::plan::{EntityRef, PlanNodeId};
 use clinker_record::owned_storage::SharedStorage;
@@ -434,6 +434,11 @@ fn stream_groups(k_type: Type, keys: &[Value]) -> Vec<(String, i64)> {
         ProgramEvaluator::new(typed, false),
         output_schema,
         "grouped",
+        vec![SortField {
+            field: "k".to_string(),
+            order: SortOrder::Asc,
+            null_order: Some(NullOrder::First),
+        }],
     );
     let stable = StableEvalContext::test_default();
     let file: Arc<str> = Arc::from("in.csv");

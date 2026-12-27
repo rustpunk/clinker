@@ -1859,14 +1859,16 @@ impl ExecutionPlanDag {
 }
 
 /// Render a [`PlanIndexRoot`] for `--explain` output. Node-rooted
-/// indices show as `node(<idx>)`. Windows whose upstream is a Source render
+/// indices show as `node(<idx>)`, and a window over one output port of a Route
+/// or Cull as `node(<idx>).<port>`. Windows whose upstream is a Source render
 /// as `node(<source_node_idx>)` — there is no separate
 /// source-rooted category at runtime.
 fn format_index_root(root: &crate::plan::index::PlanIndexRoot) -> String {
     match root {
-        crate::plan::index::PlanIndexRoot::Node { upstream, .. } => {
-            format!("node({})", upstream.index())
-        }
+        crate::plan::index::PlanIndexRoot::Node { upstream, port, .. } => match port {
+            Some(port) => format!("node({}).{port}", upstream.index()),
+            None => format!("node({})", upstream.index()),
+        },
     }
 }
 

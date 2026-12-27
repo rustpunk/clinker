@@ -120,6 +120,7 @@ mod tests {
         let spec = IndexSpec {
             root: PlanIndexRoot::Node {
                 upstream: NodeIndex::new(0),
+                port: None,
                 anchor_schema: schema,
             },
             group_by: Vec::new(),

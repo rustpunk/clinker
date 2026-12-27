@@ -9,6 +9,7 @@
 use clinker_record::accumulator::AccumulatorError;
 use cxl::eval::EvalError;
 
+use clinker_core_types::QuoteName;
 use clinker_plan::SpillError;
 use clinker_plan::error::PipelineError;
 
@@ -107,11 +108,15 @@ pub enum HashAggError {
     /// captured in two separate variants because the two cases route
     /// differently through `From<HashAggError> for PipelineError`.
     #[error(
-        "streaming aggregate sort-order violation: prev={prev_key_debug} next={next_key_debug}"
+        "streaming aggregate sort-order violation: {next_key} after {prev_key} in the order {order}"
     )]
     SortOrderViolation {
-        prev_key_debug: String,
-        next_key_debug: String,
+        /// The declared order that groups the input, as the author reads it.
+        order: String,
+        /// The open group's fields and values.
+        prev_key: String,
+        /// The fields and values of the row that should have come before it.
+        next_key: String,
     },
     /// Spill-merge produced an out-of-order key — Clinker bug, not a
     /// user data error. Always hard-aborts.
@@ -200,6 +205,11 @@ impl HashAggError {
                     node: node.to_owned(),
                     detail,
                 },
+                PipelineError::SortOrderViolation { message } => {
+                    PipelineError::SortOrderViolation {
+                        message: format!("aggregate {}: {message}", node.quoted_name()),
+                    }
+                }
                 mapped => mapped,
             },
         }
@@ -254,11 +264,14 @@ impl From<HashAggError> for PipelineError {
                 detail: format!("aggregate residual eval failed: {r}"),
             },
             HashAggError::SortOrderViolation {
-                prev_key_debug,
-                next_key_debug,
+                order,
+                prev_key,
+                next_key,
             } => PipelineError::SortOrderViolation {
                 message: format!(
-                    "streaming aggregation requires sorted input; prev={prev_key_debug} next={next_key_debug}"
+                    "streaming aggregation requires input sorted by {order}, but a row with \
+                     {next_key} came after a row with {prev_key}; set `strategy: hash` on the \
+                     Aggregate, which reads its input in any order"
                 ),
             },
             HashAggError::MergeSortOrderViolation {

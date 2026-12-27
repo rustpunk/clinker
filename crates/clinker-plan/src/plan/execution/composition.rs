@@ -94,7 +94,7 @@ pub(crate) fn resolve_composition_body_windows(
             let mut arena_fields_vec: Vec<String> = arena_fields.into_iter().collect();
             arena_fields_vec.sort();
 
-            // Body-internal first non-pass-through ancestor.
+            // The one operator this body Transform reads.
             let predecessors: Vec<NodeIndex> = body
                 .graph
                 .neighbors_directed(transform_idx, petgraph::Direction::Incoming)
@@ -169,10 +169,7 @@ pub(crate) fn resolve_composition_body_windows(
                         ));
                         continue;
                     };
-                    PlanIndexRoot::Node {
-                        upstream: rooted_idx,
-                        anchor_schema,
-                    }
+                    window_input_root(&body.graph, transform_idx, pred_idx, anchor_schema)
                 }
                 PlanNode::Merge { .. } => {
                     diags.push(body_window_diag(
@@ -218,10 +215,7 @@ pub(crate) fn resolve_composition_body_windows(
                     if schema_error {
                         continue;
                     }
-                    PlanIndexRoot::Node {
-                        upstream: rooted_idx,
-                        anchor_schema,
-                    }
+                    window_input_root(&body.graph, transform_idx, pred_idx, anchor_schema)
                 }
             };
 

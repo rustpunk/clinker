@@ -21,7 +21,8 @@
 //! without copying. This is the DataFusion `GroupValuesFullyOrdered`
 //! (PR #9662) + Polars streaming sorted group-by pattern.
 
-use clinker_record::{Record, accumulator::AccumulatorEnum};
+use clinker_plan::config::{NullOrder, SortField, SortOrder};
+use clinker_record::{Record, Value, accumulator::AccumulatorEnum};
 
 use crate::aggregation::{AggregatorGroupState, HashAggError, SortRow};
 use crate::pipeline::sort_key::SortKeyEncoder;
@@ -174,21 +175,27 @@ impl GroupBoundary {
                 self.current.clear();
                 Ok(())
             }
-            Ordering::Less => {
-                let msg = self.encoder.debug_decode_pair(&self.last, &self.current);
-                let prev = format!("0x{}", hex(&self.last));
-                let next = format!("0x{}", hex(&self.current));
-                match self.mode {
-                    StreamingErrorMode::UserInput => Err(HashAggError::SortOrderViolation {
-                        prev_key_debug: prev,
-                        next_key_debug: format!("{next} ({msg})"),
-                    }),
-                    StreamingErrorMode::SpillMerge => Err(HashAggError::MergeSortOrderViolation {
-                        prev_key_debug: prev,
-                        next_key_debug: format!("{next} ({msg})"),
-                    }),
+            Ordering::Less => match self.mode {
+                StreamingErrorMode::UserInput => {
+                    let fields = self.encoder.sort_fields();
+                    Err(HashAggError::SortOrderViolation {
+                        order: described_order(fields),
+                        prev_key: self
+                            .open_record
+                            .as_ref()
+                            .map(|open| described_key(fields, open))
+                            .unwrap_or_default(),
+                        next_key: described_key(fields, &record),
+                    })
                 }
-            }
+                StreamingErrorMode::SpillMerge => {
+                    let msg = self.encoder.debug_decode_pair(&self.last, &self.current);
+                    Err(HashAggError::MergeSortOrderViolation {
+                        prev_key_debug: format!("0x{}", hex(&self.last)),
+                        next_key_debug: format!("0x{} ({msg})", hex(&self.current)),
+                    })
+                }
+            },
         }
     }
 
@@ -214,6 +221,34 @@ impl GroupBoundary {
         }
         Ok(())
     }
+}
+
+/// `fields` as an author reads them: `day descending nulls last, k ascending
+/// nulls last`.
+fn described_order(fields: &[SortField]) -> String {
+    let field = |field: &SortField| {
+        let direction = match field.order {
+            SortOrder::Asc => "ascending",
+            SortOrder::Desc => "descending",
+        };
+        let nulls = match field.null_order.unwrap_or(NullOrder::Last) {
+            NullOrder::First => " nulls first",
+            NullOrder::Last => " nulls last",
+            NullOrder::Drop => "",
+        };
+        format!("`{}` {direction}{nulls}", field.field)
+    };
+    fields.iter().map(field).collect::<Vec<_>>().join(", ")
+}
+
+/// The values `record` holds in `fields`: `day = 2, k = "b"`.
+fn described_key(fields: &[SortField], record: &Record) -> String {
+    let value = |field: &SortField| match record.get(&field.field) {
+        Some(Value::String(text)) => format!("`{}` = {:?}", field.field, text.as_ref()),
+        Some(value) => format!("`{}` = {value}", field.field),
+        None => format!("`{}` = null", field.field),
+    };
+    fields.iter().map(value).collect::<Vec<_>>().join(", ")
 }
 
 fn hex(bytes: &[u8]) -> String {
