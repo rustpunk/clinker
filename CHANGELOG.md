@@ -4,6 +4,11 @@ All notable changes to Clinker are tracked here.
 
 ## Unreleased
 
+### Fixed — a composition hands on its output
+
+An inequality join as the last step of a composition stopped the run once its
+rows went to disk. The run now finishes with the same rows as in memory.
+
 ### Added — a program running Clinker can follow each step
 
 `PipelineRunParams::step_observer` takes a `StepObserver`. It is told when each

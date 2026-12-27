@@ -914,7 +914,7 @@ pub(crate) fn declare_node_buffer_readers(
     key: impl Into<NodeBufferKey>,
 ) -> Result<(), PipelineError> {
     let key = key.into();
-    let readers = planned_materialized_reader_count(ctx, current_dag, &key)?;
+    let readers = published_reader_count(ctx, current_dag, &key)?;
     ctx.walk_reclaim
         .borrow_mut()
         .slots_mut()
