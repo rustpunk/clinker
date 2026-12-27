@@ -333,8 +333,32 @@ fn check_behind(output: &str, nodes: &str, behind: &str, settled: bool) {
     }
 }
 
+const KEPT: &str =
+    "- { type: transform, name: kept, input: rows, config: { cxl: 'emit y = x + 1' } }\n";
+const ALSO: &str =
+    "- { type: transform, name: also, input: kept, config: { cxl: 'emit z = y + 1' } }\n";
+
+/// The call reads its output beside the steps that read it inside.
+#[test]
+fn an_output_may_be_read_inside_the_composition_too() {
+    let again =
+        "- { type: transform, name: again, input: kept, config: { cxl: 'emit y = y + 1' } }\n";
+    let both = "- { type: merge, name: both, inputs: [kept, again] }\n";
+    check("kept", &format!("{KEPT}{ALSO}"), false);
+    check("kept", &format!("{KEPT}{again}{both}"), false);
+}
+
 const SUMS: &str = "- type: aggregate\n  name: sums\n  input: rows\n  config:\n    group_by: [g]\n    \
                     cxl: |\n      emit g = g\n      emit most = max(id)\n";
+
+/// The commit runs the steps behind such an Aggregate again, and collects the
+/// output itself.
+#[test]
+fn an_output_made_at_the_commit_may_be_read_inside_the_composition_too() {
+    let kept = "- type: transform\n  name: kept\n  input: sums\n  config:\n    cxl: |\n      \
+                emit g = g\n      emit most = most\n      emit y = most + 1\n";
+    check("kept", &format!("{SUMS}{kept}{ALSO}"), true);
+}
 
 /// The groups of `sums` with an id from 2,975 on.
 const LATE: &str = "- type: cull\n  name: keep\n  input: sums\n  config:\n    \
@@ -371,6 +395,8 @@ fn steps_that_choose_rows_at_the_commit_get_the_columns_they_choose_by() {
     let least = format!("{SUMS}      emit least = min(id)\n");
     let last = LAST.replace("name = g", "name = least");
     check("last", &format!("{least}{reshape}{last}"), true);
+    let also = "- { type: transform, name: also, input: last, config: { cxl: 'emit z = 1' } }\n";
+    check("last", &format!("{SUMS}{LATE}{LAST}{also}"), true);
 }
 
 /// The same when such a step comes behind the call.

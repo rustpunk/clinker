@@ -9,6 +9,9 @@ All notable changes to Clinker are tracked here.
 An inequality join as the last step of a composition stopped the run once its
 rows went to disk. The run now finishes with the same rows as in memory.
 
+A step that is the output of a composition and that another step inside it reads
+too stopped every run. Both now get its rows.
+
 ### Fixed — a composition that lost rows with a `correlation_key`
 
 A composition with an Aggregate, fed by a source that declares a

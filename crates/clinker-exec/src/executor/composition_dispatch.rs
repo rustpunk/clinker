@@ -18,8 +18,8 @@ use petgraph::graph::NodeIndex;
 
 use crate::executor::dispatch::{
     ExecutorContext, NodeBufferKey, admit_node_buffer, admit_node_buffer_transferred,
-    dispatch_plan_node, drain_node_buffer_slot, finalize_node_rooted_windows,
-    node_buffer_spill_allowed, planned_materialized_reader_counts, require_node_buffer_input,
+    dispatch_plan_node, drain_node_buffer_slot, finalize_node_rooted_windows, harvested_slot,
+    node_buffer_spill_allowed, planned_body_reader_counts, require_node_buffer_input,
     require_node_buffer_input_transferred, tee_emit_to_region_input_buffers,
     validate_completed_node_buffer_scope,
 };
@@ -450,7 +450,11 @@ fn execute_composition_body(
     // the first declared output port wins. Zero-output-port bodies
     // are legal (sink-only / side-effect bodies) and produce no
     // record stream back to the parent.
-    let output_idx = bound_body.output_port_to_node_idx.values().next().copied();
+    let output_slot = harvested_slot(bound_body);
+    // The commit pass collects an output that is part of a deferred region.
+    let output_deferred = output_slot
+        .as_ref()
+        .is_some_and(|slot| body_dag.deferred_region_at(slot.node).is_some());
 
     // Push the body's node-buffer slots as a body-local frame so body
     // NodeIndices don't collide with the parent's. The buffers, their
@@ -467,7 +471,7 @@ fn execute_composition_body(
     let body_frame = WalkReclaimSet::push_frame(&ctx.walk_reclaim, body_slots, &ctx.memory_budget);
     let saved_planned_readers = std::mem::replace(
         &mut ctx.planned_node_buffer_readers,
-        planned_materialized_reader_counts(&body_dag),
+        planned_body_reader_counts(bound_body, &body_dag, composition_name, !output_deferred),
     );
     let saved_source_records = std::mem::take(&mut ctx.source_records);
     let saved_source_consumers = std::mem::take(&mut ctx.source_consumers);
@@ -528,17 +532,17 @@ fn execute_composition_body(
         // participates in a deferred region, the commit pass is the sole
         // source of parent records, so the optional forward slot is cleanup
         // only.
-        let output = match output_idx {
-            Some(idx) => {
+        let output = match output_slot {
+            Some(slot) => {
                 // Composition body output harvest — punctuations on the
                 // body's output port belong to the composition's parent
                 // pipeline scope; they re-emit when the parent's call
                 // site re-introduces document context. The body harvest
                 // takes records only.
-                if body_dag.deferred_region_at(idx).is_some() {
+                if output_deferred {
                     // A deferred body terminal is harvested by the commit pass. Its
                     // forward slot is optional and is drained only as cleanup.
-                    drain_node_buffer_slot(ctx, idx);
+                    drain_node_buffer_slot(ctx, slot);
                     ReservedPortRecords {
                         records: Vec::new(),
                         reservation: None,
@@ -546,10 +550,10 @@ fn execute_composition_body(
                 } else {
                     let input = require_node_buffer_input(
                         ctx,
-                        idx,
+                        slot.clone(),
                         composition_name,
-                        body_dag.graph[idx].name(),
-                        None,
+                        body_dag.graph[slot.node].name(),
+                        slot.producer_port.as_deref(),
                     )?;
                     let (input, reservation) =
                         input.into_materialized_parts(&ctx.memory_budget, composition_name)?;

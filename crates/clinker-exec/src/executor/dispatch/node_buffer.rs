@@ -1178,6 +1178,13 @@ impl PlannedNodeBufferReaders {
         self.readers.get(key).map_or(0, Vec::len)
     }
 
+    /// Add the composition call `call` to the readers of the slot its output
+    /// comes from. No edge of the body's DAG stands for that read, so without
+    /// it the last reader inside the body takes the slot away.
+    pub(crate) fn add_harvest(&mut self, key: NodeBufferKey, call: &str) {
+        self.readers.entry(key).or_default().push(Box::from(call));
+    }
+
     /// What a spill of `key`'s slot needs from this scope's DAG: whether it
     /// may spill, and the keyed node's name its file bytes are reported
     /// under. `producer` names the node for the error when `key` is not in
@@ -1287,6 +1294,38 @@ pub(crate) fn planned_materialized_reader_counts(
                 .or_default()
                 .push(Box::from(current_dag.graph[target].name()));
         }
+    }
+    planned
+}
+
+/// The slot a call of `body` collects the body's output from, or `None` when
+/// the body has no output port. Only the first output port carries rows.
+pub(crate) fn harvested_slot(
+    body: &clinker_plan::plan::composition_body::BoundBody,
+) -> Option<NodeBufferKey> {
+    let (_, &node) = body.output_port_to_node_idx.first()?;
+    Some(node.into())
+}
+
+/// [`planned_materialized_reader_counts`] for the body of the call `call`,
+/// with the read of the call itself when `harvests`.
+///
+/// Of a body with several output ports only the first carries rows, to the
+/// readers of every port alike. Its call is not counted, so that a node which
+/// another one reads too still fails such a run instead of handing the wrong
+/// rows on.
+pub(crate) fn planned_body_reader_counts(
+    body: &clinker_plan::plan::composition_body::BoundBody,
+    body_dag: &ExecutionPlanDag,
+    call: &str,
+    harvests: bool,
+) -> PlannedNodeBufferReaders {
+    let mut planned = planned_materialized_reader_counts(body_dag);
+    if harvests
+        && body.output_port_to_node_idx.len() == 1
+        && let Some(slot) = harvested_slot(body)
+    {
+        planned.add_harvest(slot, call);
     }
     planned
 }

@@ -85,11 +85,13 @@ pub(crate) use node_buffer::drain_node_buffer_slot;
 #[cfg(test)]
 pub(crate) use node_buffer::estimate_node_buffer_bytes;
 pub(crate) use node_buffer::estimate_node_buffer_unaccounted_bytes;
+pub(crate) use node_buffer::harvested_slot;
 pub(crate) use node_buffer::missing_node_buffer_input_error;
 pub(crate) use node_buffer::node_buffer_spill_allowed;
 #[cfg(test)]
 pub(crate) use node_buffer::pair_streaming_hop;
 pub(crate) use node_buffer::park_cross_region;
+pub(crate) use node_buffer::planned_body_reader_counts;
 pub(crate) use node_buffer::planned_materialized_reader_counts;
 pub(crate) use node_buffer::project_rows_to_buffer_schema;
 pub(crate) use node_buffer::publish_node_buffer_view;

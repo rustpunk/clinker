@@ -45,9 +45,9 @@ use super::detect::RetractScope;
 use crate::executor::dispatch::{
     DlqCaptureMark, ExecutorContext, NodeBufferKey, admit_node_buffer,
     admit_node_buffer_transferred, crosses_into_deferred_consumer, dispatch_plan_node,
-    drain_node_buffer_slot, estimate_node_buffer_unaccounted_bytes, node_buffer_spill_allowed,
-    planned_materialized_reader_counts, publish_node_buffer_view, require_node_buffer_input,
-    validate_completed_node_buffer_scope,
+    drain_node_buffer_slot, estimate_node_buffer_unaccounted_bytes, harvested_slot,
+    node_buffer_spill_allowed, planned_body_reader_counts, publish_node_buffer_view,
+    require_node_buffer_input, validate_completed_node_buffer_scope,
 };
 use crate::executor::step_observer;
 use crate::pipeline::memory::walk::{NodeBufferSlots, WalkReclaimSet};
@@ -482,7 +482,12 @@ fn recurse_into_body(
     );
     let saved_planned_readers = std::mem::replace(
         &mut ctx.planned_node_buffer_readers,
-        planned_materialized_reader_counts(&body_dag),
+        planned_body_reader_counts(
+            bound_body,
+            &body_dag,
+            parent_dag.graph[composition_idx].name(),
+            true,
+        ),
     );
     // Window-arena consumer ids are keyed by slot index, which the body
     // re-uses from zero just like its window-runtime overlay. Swap to a
@@ -585,13 +590,18 @@ fn recurse_into_body(
         // body covered without an extra code path.
         let mut harvested: Vec<(Record, crate::executor::stream_event::SourceRowId)> = Vec::new();
         let mut harvest_reservations = Vec::new();
+        let single = (bound_body.output_port_to_node_idx.len() == 1)
+            .then(|| harvested_slot(bound_body))
+            .flatten();
         for body_out_idx in bound_body.output_port_to_node_idx.values() {
+            let slot = single.clone().unwrap_or_else(|| (*body_out_idx).into());
+            let port = slot.producer_port.clone();
             let input = require_node_buffer_input(
                 ctx,
-                *body_out_idx,
+                slot,
                 parent_dag.graph[composition_idx].name(),
                 body_dag.graph[*body_out_idx].name(),
-                None,
+                port.as_deref(),
             )?;
             let (input, reservation) = input.into_materialized_parts(
                 &ctx.memory_budget,
