@@ -924,20 +924,28 @@ fn project_in_producer_order(
 ) -> Vec<String> {
     if let Some(schema) = producer_schema {
         let mut out: Vec<String> = Vec::with_capacity(consumed.len());
+        let every = consumed.contains(EVERY_COLUMN);
         for col in schema.columns() {
             let s = col.as_ref();
-            if consumed.contains(s) {
+            if every || consumed.contains(s) {
                 out.push(s.to_string());
             }
         }
         return out;
     }
     let mut sorted: BTreeSet<String> = BTreeSet::new();
-    for col in consumed {
+    for col in consumed.iter().filter(|col| *col != EVERY_COLUMN) {
         sorted.insert(col.clone());
     }
     sorted.into_iter().collect()
 }
+
+/// In a set of consumed columns: every column of the producer. Only a Transform
+/// and a Sink say exactly which columns they read. Any other step also reads
+/// some that no set here names, such as those in a Cull's rules or a Combine's
+/// `where`, and one it does not get is empty to it rather than missing: it
+/// would go on with the wrong rows. No column has this name.
+const EVERY_COLUMN: &str = "\0every column";
 
 // ─── Per-operator propagation rules ────────────────────────────────────
 
@@ -977,13 +985,9 @@ fn propagate_through_node(
     propagate_through_node_for_body(node, set);
 }
 
-/// Operator-by-operator column-propagation rules. The per-input split
-/// through Combine and predicate-aware narrowing through Route are
-/// conservative here — the downstream-consumed union flows back onto
-/// every incoming edge, so the buffer schema is at worst slightly
-/// wider than the per-edge minimum. Wider is sound (correctness is
-/// preserved); narrower lands once the dispatcher consumer makes the
-/// payoff observable.
+/// Operator-by-operator column-propagation rules. A Transform is the one step
+/// that says what it reads and writes; every other one keeps all columns of
+/// what it reads.
 fn propagate_through_node_for_body(node: &PlanNode, set: &mut HashSet<String>) {
     match node {
         PlanNode::Transform {
@@ -1001,120 +1005,29 @@ fn propagate_through_node_for_body(node: &PlanNode, set: &mut HashSet<String>) {
                 cxl::ast::program_support_into(&payload.typed.program, set);
             }
         }
-        PlanNode::Route { .. } => {
-            // Route does not produce schema columns; predicates run
-            // against the upstream row. The downstream-union flows
-            // upstream unchanged — predicate-specific column reads
-            // could narrow the buffer further, but the wider superset
-            // is sound and the narrowing only pays off once a
-            // dispatcher consumer reads the buffer schema.
-        }
-        PlanNode::Combine { .. } => {
-            // Combine merges multiple inputs into a unified row. The
-            // downstream-union flows backwards onto every input edge;
-            // per-input narrowing via `resolved_column_map` would
-            // tighten this but only matters once a runtime consumer
-            // exists.
-        }
-        PlanNode::Merge { .. }
-        | PlanNode::Sort { .. }
-        | PlanNode::Envelope { .. }
-        | PlanNode::CorrelationCommit { .. } => {
-            // Passthrough — body columns flow through unchanged.
-        }
-        PlanNode::Aggregation {
-            config, compiled, ..
-        } => {
-            // Inner aggregate inside the deferred region: needs its
-            // group_by + every binding's input field.
-            for g in &config.group_by {
-                set.insert(g.clone());
-            }
-            for binding in &compiled.bindings {
-                accumulate_binding_arg(&binding.arg, set);
-            }
-        }
-        PlanNode::Composition { .. } => {
-            // Composition body internals are walked separately by the
-            // body-region pass; at the parent boundary the composition
-            // node itself is treated as a passthrough for the buffer
-            // schema.
-        }
-        PlanNode::Reshape { config, .. } => {
-            // Reshape observes the whole correlation group: it needs its
-            // partition_by and order_by columns retained in the buffer.
-            // Per-rule predicate/assignment column reads narrow further
-            // but the partition/order superset is sound.
-            for p in &config.partition_by {
-                set.insert(p.clone());
-            }
-            for sf in &config.order_by {
-                set.insert(sf.field.clone());
-            }
-        }
-        PlanNode::Cull { config, .. } => {
-            // Cull observes the whole correlation group to evaluate its
-            // group-level removal predicate: it needs its partition_by and
-            // order_by columns retained in the buffer. The per-rule
-            // predicate column reads narrow further, but the partition/order
-            // superset is sound.
-            for p in &config.partition_by {
-                set.insert(p.clone());
-            }
-            for sf in &config.order_by {
-                set.insert(sf.field.clone());
-            }
-        }
         PlanNode::Source { .. } | PlanNode::Sink { .. } => {
             // Sources and Outputs are region boundaries; never visited
             // as upstream in the propagation walk.
         }
-    }
-}
-
-/// Pull column references out of an aggregate binding argument (the
-/// runtime accumulator's input expression).
-fn accumulate_binding_arg(arg: &cxl::plan::BindingArg, set: &mut HashSet<String>) {
-    use cxl::plan::BindingArg;
-    match arg {
-        BindingArg::Field(_) | BindingArg::Wildcard => {
-            // Field path goes by index into the upstream schema and is
-            // not exposed as a name here. The aggregate's
-            // `group_by_fields` plus the typed program's emit support
-            // already cover the column set; leaving this branch silent
-            // is correct because the seed for `pass_b_body` (the leaf
-            // case) already pulls Aggregation columns from the
-            // CompiledAggregate.
-        }
-        BindingArg::Expr(e) => e.support_into(set),
-        BindingArg::Pair(a, b) => {
-            accumulate_binding_arg(a, set);
-            accumulate_binding_arg(b, set);
+        PlanNode::Route { .. }
+        | PlanNode::Combine { .. }
+        | PlanNode::Merge { .. }
+        | PlanNode::Sort { .. }
+        | PlanNode::Envelope { .. }
+        | PlanNode::CorrelationCommit { .. }
+        | PlanNode::Aggregation { .. }
+        | PlanNode::Composition { .. }
+        | PlanNode::Reshape { .. }
+        | PlanNode::Cull { .. } => {
+            set.insert(EVERY_COLUMN.to_string());
         }
     }
 }
 
-/// Seed a node's own consumed-column set from its expressions. Used
-/// by body Pass B to seed every leaf member.
+/// Seed a node's own consumed-column set. Used by body Pass B to seed every
+/// leaf member, and for the steps behind a composition call.
 fn seed_from_node(node: &PlanNode, set: &mut HashSet<String>) {
-    match node {
-        PlanNode::Transform { resolved, .. } => {
-            if let Some(payload) = resolved.as_deref() {
-                cxl::ast::program_support_into(&payload.typed.program, set);
-            }
-        }
-        PlanNode::Aggregation {
-            config, compiled, ..
-        } => {
-            for g in &config.group_by {
-                set.insert(g.clone());
-            }
-            for binding in &compiled.bindings {
-                accumulate_binding_arg(&binding.arg, set);
-            }
-        }
-        _ => {}
-    }
+    propagate_through_node_for_body(node, set);
 }
 
 /// Union of column reads demanded by every parent operator that
@@ -1213,17 +1126,29 @@ pub(crate) fn continuation_support(
                     seed_from_node(member_node, &mut acc);
                 }
             }
-        } else if let Some(s) = call_site.scope {
-            // No continuation registered at this call site: composition
-            // is at the outer body's output port (every Composition with
-            // no in-scope downstream must alias one of the body's output
-            // ports — the bind pass enforces that body topologies have
-            // no orphan operators). Chase up to the outer body's call
-            // sites at the matching output port so the demand chains
-            // across the boundary instead of dead-ending here.
+            // A Sink reads the columns that pass through those steps, or
+            // comes right behind the call.
+            for &sink in &cont.outputs {
+                acc.extend(output_consumed_columns(containing_graph, sink));
+            }
+            // The walk to those steps ends at an Aggregate and leaves it out.
+            let read_by_aggregate = std::iter::once(&call_site.composition_idx)
+                .chain(&cont.members)
+                .flat_map(|&node| containing_graph.neighbors(node))
+                .any(|next| matches!(containing_graph[next], PlanNode::Aggregation { .. }));
+            if read_by_aggregate {
+                acc.insert(EVERY_COLUMN.to_string());
+            }
+        }
+        if let Some(s) = call_site.scope {
+            // The call, or a step behind it, may be the outer body's output.
+            // Then the steps behind the outer body's own calls read its
+            // columns too, so follow those.
             if let Some(outer_body) = artifacts.body_of(s) {
                 for (outer_port, outer_port_node) in &outer_body.output_port_to_node_idx {
-                    if *outer_port_node == call_site.composition_idx {
+                    if *outer_port_node == call_site.composition_idx
+                        || cont.is_some_and(|cont| cont.members.contains(outer_port_node))
+                    {
                         let chained = continuation_support(
                             s,
                             outer_port.as_str(),

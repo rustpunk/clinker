@@ -102,9 +102,13 @@ the same nodes written inline. Some shapes do not yet match the inline nodes:
 a call carries only the rows of its composition's first output port, so a
 composition whose output reads a Route, one with several output ports, and a
 Cull's `removed_to` rows do not reach the pipeline as they would inline
-([#1315](https://github.com/rustpunk/clinker/issues/1315)); and an Aggregate
-inside a composition fed by a source that declares a `correlation_key` stops
-with `E314` where the inline Aggregate runs.
+([#1315](https://github.com/rustpunk/clinker/issues/1315)).
+
+Where the source declares a `correlation_key`, a composition with an Aggregate
+stops the run in two cases that run inline: when its output does not come from
+that Aggregate, also if the Aggregate reads it, and when it calls another
+composition with an Aggregate and its output is a step behind that call. Put the
+Aggregate, or the step behind the inner call, in the pipeline instead.
 
 A port's types are what the composition's nodes are checked against; what a
 call outputs follows what the caller passed. Each node is checked with every

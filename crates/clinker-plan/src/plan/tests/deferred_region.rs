@@ -1680,6 +1680,7 @@ nodes:
       type: csv
       path: out_a.csv
       include_unmapped: true
+      exclude: [total]
   - type: composition
     name: body_b
     input: src
@@ -1701,6 +1702,8 @@ nodes:
       path: out_b.csv
       include_unmapped: true
 "#;
+    // `total` passes through `parent_a`, so `out_a` would read it too if it did
+    // not exclude it.
     // The slim plan supplies the post-compile parent continuations and the
     // real parent graph; `bind_schema` supplies a `CompileArtifacts` for the
     // `continuation_support` signature. The walk's members here are plain

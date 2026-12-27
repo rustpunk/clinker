@@ -9,6 +9,21 @@ All notable changes to Clinker are tracked here.
 An inequality join as the last step of a composition stopped the run once its
 rows went to disk. The run now finishes with the same rows as in memory.
 
+### Fixed — a composition that lost rows with a `correlation_key`
+
+A composition with an Aggregate, fed by a source that declares a
+`correlation_key`, could finish with exit 0 and wrong rows. A Cull behind that
+Aggregate did not get the columns that only its rules read, so it dropped every
+group. A Reshape did not change the rows its `when` names. Both now get all the
+columns, inside the composition and behind the call.
+
+Other steps behind such an Aggregate stopped with `E314` or found no rows for the
+same reason: a Route, a Combine whose `where` reads a column it does not emit
+(written in the pipeline too), or a Sink reading the call. They now run. An
+Aggregate followed only by Transforms still stops with `E314` when the Sink
+leaves out a column that passes through them, in a composition or not; name that
+column in the Transform's `cxl`, for example `emit least = least`.
+
 ### Added — a program running Clinker can follow each step
 
 `PipelineRunParams::step_observer` takes a `StepObserver`. It is told when each
@@ -55,9 +70,7 @@ every column the call passed on. Some shapes are still not equivalent: a call
 carries only the rows of its composition's first output port, so a composition
 whose output reads a Route, one with several output ports, and a Cull's
 `removed_to` rows differ from the same nodes inline
-([#1315](https://github.com/rustpunk/clinker/issues/1315)); and an Aggregate
-inside a composition fed by a source that declares a `correlation_key` stops
-with `E314` where the inline Aggregate runs. Columns the port does not declare pass through the composition in the
+([#1315](https://github.com/rustpunk/clinker/issues/1315)). Columns the port does not declare pass through the composition in the
 caller's position, so a call fed by a Transform that adds a column runs and
 writes that column.
 

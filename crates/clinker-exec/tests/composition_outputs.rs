@@ -215,3 +215,175 @@ fn rows_of_an_inequality_join_wait_for_the_commit_when_only_it_reads_them() {
         assert!(on_disk.is_some_and(|&bytes| bytes > 0));
     }
 }
+
+/// A composition with one input port, `rows`, and one output, `output`.
+fn body(output: &str, nodes: &str) -> String {
+    format!(
+        "_compose:\n  name: part\n  inputs:\n    rows:\n      schema:\n        \
+         - {{ name: id, type: int }}\n        - {{ name: g, type: string }}\n        \
+         - {{ name: x, type: int }}\n  outputs: {{ out: {output} }}\n  config_schema: {{}}\n\
+         nodes:\n{nodes}"
+    )
+}
+
+const CALL: &str = "- { type: composition, name: call, input: rows, use: ./part.comp.yaml, \
+                    inputs: { rows: rows } }\n";
+const INNER: &str = "- { type: composition, name: inner, input: rows, use: ./inner.comp.yaml, \
+                     inputs: { rows: rows } }\n";
+
+fn sorted(written: &Written) -> Vec<&str> {
+    let mut lines: Vec<&str> = written[0].1.lines().collect();
+    lines.sort_unstable();
+    lines
+}
+
+/// Check that a call of the composition of `nodes` with the output `output`
+/// writes what `nodes` write in the pipeline, also from inside another
+/// composition, in memory and from disk. `settled` pipelines settle whole
+/// correlation groups at their end, and then the order of the groups may be
+/// another one inside a composition, though it is the same in every run.
+fn check(output: &str, nodes: &str, settled: bool) {
+    check_behind(output, nodes, "", settled);
+}
+
+/// The same with the steps `behind` between the call and the Sink. The first of
+/// them reads `OUTPUT` and the last one is named `last`.
+fn check_behind(output: &str, nodes: &str, behind: &str, settled: bool) {
+    let part = body(output, nodes);
+    let outer = body("inner", INNER);
+    let made = output.split('.').next().expect("a step");
+    let (from, composed_from) = if behind.is_empty() {
+        (output, "call")
+    } else {
+        ("last", "last")
+    };
+    let steps = format!("{nodes}{}", behind.replace("OUTPUT", output));
+    let composed_steps = format!("{CALL}{}", behind.replace("OUTPUT", "call"));
+    let strategies: &[&str] = if settled {
+        &[
+            "error_handling: { strategy: continue }\n",
+            "error_handling: { strategy: fail_fast }\n",
+        ]
+    } else {
+        &[""]
+    };
+    // A join at the commit also stops when the whole test process is over the
+    // limit, so these runs get little room for rows rather than a low limit.
+    let budgets = if settled {
+        [("512M", None), ("512M", Some(2_400_000))]
+    } else {
+        [("512M", None), ("3M", None)]
+    };
+    for error_handling in strategies {
+        let row_key = if settled {
+            "    correlation_key: id\n"
+        } else {
+            ""
+        };
+        let sinks = [("out", from)];
+        let inline = Case {
+            nodes: &steps,
+            sinks: &sinks,
+            error_handling,
+            row_key,
+            ..PLAIN
+        };
+        let (_, wanted) = inline.run("512M", None);
+        assert!(wanted[0].1.lines().count() > 20, "{output}: enough rows");
+        for compositions in [
+            &[("part.comp.yaml", part.as_str())][..],
+            &[("part.comp.yaml", &outer), ("inner.comp.yaml", &part)],
+        ] {
+            let depth = compositions.len();
+            let sinks = [("out", composed_from)];
+            let composed = Case {
+                nodes: &composed_steps,
+                sinks: &sinks,
+                compositions,
+                error_handling,
+                row_key,
+            };
+            let mut first = None;
+            for (limit, capacity) in budgets {
+                for _ in 0..3 {
+                    let (report, written) = composed.run(limit, capacity);
+                    let case = format!(
+                        "{output}, {error_handling:?}, {limit}, {capacity:?}, depth {depth}"
+                    );
+                    let spilled = &report.per_stage_spill_bytes_written;
+                    let on_disk = if settled {
+                        assert!(
+                            sorted(&written) == sorted(&wanted),
+                            "{case}: other rows\n{}\ninstead of\n{}",
+                            written[0].1,
+                            wanted[0].1
+                        );
+                        let first = first.get_or_insert_with(|| written.clone());
+                        assert!(&written == first, "{case}: another order");
+                        spilled.values().any(|&bytes| bytes > 0)
+                    } else {
+                        assert!(written == wanted, "{case}");
+                        spilled.get(made).is_some_and(|&bytes| bytes > 0)
+                    };
+                    let small = budgets[1] == (limit, capacity);
+                    assert_eq!(on_disk, small, "{case}: {spilled:?}");
+                }
+            }
+        }
+    }
+}
+
+const SUMS: &str = "- type: aggregate\n  name: sums\n  input: rows\n  config:\n    group_by: [g]\n    \
+                    cxl: |\n      emit g = g\n      emit most = max(id)\n";
+
+/// The groups of `sums` with an id from 2,975 on.
+const LATE: &str = "- type: cull\n  name: keep\n  input: sums\n  config:\n    \
+                    partition_by: [g]\n    removed_to: gone\n    rules:\n      \
+                    - { name: r, drop_group_when: 'max(most) < 2975' }\n";
+
+const LAST: &str =
+    "- { type: transform, name: last, input: keep, config: { cxl: 'emit name = g' } }\n";
+
+/// The commit gives a step only the columns that something reads. A step that
+/// chooses its rows by a column nothing else reads must choose the same ones.
+#[test]
+fn steps_that_choose_rows_at_the_commit_get_the_columns_they_choose_by() {
+    let route = "- { type: route, name: keep, input: sums, config: { mode: exclusive, \
+                 conditions: { late: 'most >= 2975' }, default: early } }\n";
+    let reshape = "- type: reshape\n  name: keep\n  input: sums\n  config:\n    \
+                   partition_by: [g]\n    order_by: [{ field: g }]\n    rules:\n      \
+                   - { name: r, when: 'most >= 2975', mutate: { set: { least: '0' } } }\n";
+    let combine = "- { type: transform, name: ids, input: rows, config: { cxl: 'emit k = id' } }\n\
+                   - type: combine\n  name: keep\n  input: { s: sums, w: ids }\n  config:\n    \
+                   where: 's.most == w.k'\n    match: first\n    on_miss: skip\n    drive: s\n    \
+                   propagate_ck: driver\n    cxl: \"emit g = s.g\"\n";
+    let window = "- type: transform\n  name: keep\n  input: sums\n  config:\n    \
+                  analytic_window: { group_by: [g], sort_by: [{ field: most }] }\n    \
+                  cxl: 'emit sum = $window.sum(most)'\n";
+    for step in [LATE, route, window, combine] {
+        let last = if step == route {
+            LAST.replace("input: keep", "input: keep.late")
+        } else {
+            LAST.to_string()
+        };
+        check("last", &format!("{SUMS}{step}{last}"), true);
+    }
+    let least = format!("{SUMS}      emit least = min(id)\n");
+    let last = LAST.replace("name = g", "name = least");
+    check("last", &format!("{least}{reshape}{last}"), true);
+}
+
+/// The same when such a step comes behind the call.
+#[test]
+fn steps_behind_a_call_get_the_columns_they_choose_by() {
+    let named = "- type: transform\n  name: named\n  input: sums\n  config:\n    cxl: |\n      \
+                 emit g = g\n      emit most = most\n";
+    let keep = LATE.replace("input: sums", "input: OUTPUT");
+    check_behind("sums", SUMS, &format!("{keep}{LAST}"), true);
+    check_behind(
+        "named",
+        &format!("{SUMS}{named}"),
+        &format!("{keep}{LAST}"),
+        true,
+    );
+}
