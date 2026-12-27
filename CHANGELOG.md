@@ -7,7 +7,8 @@ All notable changes to Clinker are tracked here.
 ### Fixed — a window reads only the rows of its Transform's input
 
 **Breaking:** the output of a pipeline with a window behind a Route branch
-changes. `$window.sum(x)` in a Transform reading `split.low` also counted the
+changes, and so can that of one with a window directly behind a Source with a
+`correlation_key`. `$window.sum(x)` in a Transform reading `split.low` also counted the
 rows the Route sent to its other branches, and `row_number()`, `lag()` and
 `cumulative_sum()` read another row's place. The run gave no error. Every
 `$window` function now covers the rows of the branch the Transform reads, for an
@@ -20,6 +21,11 @@ an internal error and now works. A window directly behind a Source with a
 could give a row another row's `row_number()` or `lag()`; it now finds its own.
 `--explain` names the branch a window index is built from, as in
 `Root: node(1).low`.
+
+Windows on several branches of an `inclusive` Route, or before a Route and behind
+one of its branches, each keep their own rows in memory, where they shared one
+set. Such a pipeline can need a higher `memory.limit` and stops with E310 below
+it.
 
 ### Fixed — a window can read a Reshape or an Envelope
 
@@ -44,7 +50,8 @@ two rows; it showed encoded key bytes.
 A `distinct` or `distinct by` statement in a Combine's `cxl:` aborted the
 process with exit code 134 at the first match, whichever join strategy ran. The
 pipeline is now refused at compile time, by `run` and `--explain`, with a
-message that shows the Transform to add after the Combine.
+message that shows the Transform to add after the Combine. This includes a
+pipeline that ran because none of its rows got as far as the `distinct`.
 
 ### Added — a program running Clinker can follow each step
 
