@@ -75,8 +75,9 @@ use petgraph::visit::EdgeRef;
 
 use crate::executor::dispatch::{
     ExecutorContext, NodeBufferKey, admit_node_buffer, admit_node_buffer_with_readers,
-    crosses_into_deferred_consumer, node_buffer_spill_allowed, park_cross_region,
-    require_single_input_node_buffer_slot, source_file_arc_of, source_name_arc_of,
+    crosses_into_deferred_consumer, finalize_port_rooted_windows, node_buffer_spill_allowed,
+    park_cross_region, require_single_input_node_buffer_slot, source_file_arc_of,
+    source_name_arc_of,
 };
 use crate::executor::giant_group_error;
 use crate::executor::node_buffer::{
@@ -710,6 +711,21 @@ fn emit_ports(
             )
         })
         .collect();
+
+    // A window behind a port reads that port's rows only.
+    let mut indexed: Vec<Option<&str>> = Vec::new();
+    for (_, port, _) in &outgoing {
+        let port = port.as_deref();
+        if !indexed.contains(&port) {
+            indexed.push(port);
+            let records = if is_removed_port(port) {
+                &removed
+            } else {
+                &kept
+            };
+            finalize_port_rooted_windows(ctx, current_dag, node_idx, port, records)?;
+        }
+    }
 
     let mut kept_connected = false;
     let mut removed_connected = false;

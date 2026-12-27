@@ -24,15 +24,20 @@ use crate::config::{OrderField, SortField};
 ///
 /// The `SharedStorage<Schema>` carried by the root is the upstream
 /// operator's `output_schema` at lowering time. It is **not** part of
-/// equality / hashing — only `upstream: NodeIndex` is. Two
-/// `IndexSpec`s with the same `upstream` always carry the same
-/// `SharedStorage<Schema>` instance from that upstream node, so dedup keyed on
-/// `upstream` alone is correct.
+/// equality / hashing — only `upstream` and `port` are. Two `IndexSpec`s
+/// with the same `upstream` always carry the same `SharedStorage<Schema>`
+/// instance from that upstream node, so dedup keyed on the two is correct.
 pub enum PlanIndexRoot {
     /// Node-rooted in the current DAG: arena built at the upstream
-    /// operator's dispatch-arm exit from `node_buffers[upstream]`.
+    /// operator's dispatch-arm exit from the rows it hands on.
     Node {
+        /// The operator the windowed Transform reads.
         upstream: NodeIndex,
+        /// The output port it reads, for an operator with several: a Route
+        /// branch, or a Cull's kept or removed rows. The arena holds this
+        /// port's rows only, so row `i` of the Transform's input is row `i`
+        /// of the arena.
+        port: Option<String>,
         anchor_schema: SharedStorage<Schema>,
     },
 }
@@ -42,9 +47,11 @@ impl Clone for PlanIndexRoot {
         match self {
             Self::Node {
                 upstream,
+                port,
                 anchor_schema,
             } => Self::Node {
                 upstream: *upstream,
+                port: port.clone(),
                 anchor_schema: anchor_schema.clone(),
             },
         }
@@ -54,9 +61,10 @@ impl Clone for PlanIndexRoot {
 impl std::fmt::Debug for PlanIndexRoot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Node { upstream, .. } => f
+            Self::Node { upstream, port, .. } => f
                 .debug_struct("Node")
                 .field("upstream", upstream)
+                .field("port", port)
                 .finish_non_exhaustive(),
         }
     }
@@ -64,8 +72,13 @@ impl std::fmt::Debug for PlanIndexRoot {
 
 impl PartialEq for PlanIndexRoot {
     fn eq(&self, other: &Self) -> bool {
-        let (Self::Node { upstream: a, .. }, Self::Node { upstream: b, .. }) = (self, other);
-        a == b
+        let Self::Node { upstream, port, .. } = self;
+        let Self::Node {
+            upstream: other_upstream,
+            port: other_port,
+            ..
+        } = other;
+        upstream == other_upstream && port == other_port
     }
 }
 
@@ -73,14 +86,15 @@ impl Eq for PlanIndexRoot {}
 
 impl Hash for PlanIndexRoot {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        // Discriminant + payload: Node by upstream NodeIndex. The
+        // Discriminant + payload: Node by upstream NodeIndex and port. The
         // SharedStorage<Schema> is a side-channel — every
         // IndexSpec sharing an `upstream` carries the same Arc
         // instance (it's the upstream operator's output_schema), so
         // excluding it from the hash key keeps dedup correct.
         std::mem::discriminant(self).hash(state);
-        let Self::Node { upstream, .. } = self;
+        let Self::Node { upstream, port, .. } = self;
         upstream.hash(state);
+        port.hash(state);
     }
 }
 
@@ -254,6 +268,7 @@ mod tests {
     fn root() -> PlanIndexRoot {
         PlanIndexRoot::Node {
             upstream: NodeIndex::new(0),
+            port: None,
             anchor_schema: SharedStorage::from_arc(Arc::new(Schema::new(vec![
                 "dept".into(),
                 "amount".into(),
@@ -279,6 +294,24 @@ mod tests {
             transform_index,
             requires_buffer_recompute: false,
         }
+    }
+
+    /// Two windows over different ports of one Route read different rows, so
+    /// they never share an index.
+    #[test]
+    fn windows_over_different_ports_get_separate_indices() {
+        let on_port = |transform_index, port: &str| {
+            let mut request = request(transform_index, amount(NullPlacement::Last));
+            let PlanIndexRoot::Node { port: slot, .. } = &mut request.root;
+            *slot = Some(port.to_string());
+            request
+        };
+        let indices = deduplicate_indices(vec![
+            on_port(0, "low"),
+            on_port(1, "high"),
+            on_port(2, "low"),
+        ]);
+        assert_eq!(indices.len(), 2, "got {indices:?}");
     }
 
     /// Two windows that differ only in where nulls go need two indices:

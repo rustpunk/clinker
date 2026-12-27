@@ -15,8 +15,9 @@ use petgraph::graph::NodeIndex;
 use crate::executor::cull_dispatch::reads_predecessor_slot;
 use crate::executor::dispatch::{
     ExecutorContext, NodeBufferKey, admit_node_buffer, admit_node_buffer_with_readers,
-    advance_cursor, crosses_into_deferred_consumer, node_buffer_spill_allowed, park_cross_region,
-    require_node_buffer_input, source_file_arc_of, source_name_arc_of, stream_linear_producer_emit,
+    advance_cursor, crosses_into_deferred_consumer, finalize_port_rooted_windows,
+    node_buffer_spill_allowed, park_cross_region, require_node_buffer_input, source_file_arc_of,
+    source_name_arc_of, stream_linear_producer_emit,
 };
 use crate::executor::schema_check::check_input_schema;
 use crate::executor::{CompiledRoute, DlqEntry, DlqFailureStamp};
@@ -379,6 +380,22 @@ where
                 Some(branch),
                 records,
             );
+        }
+
+        // A window behind a branch reads that branch's rows, so its index is
+        // built from them and not from the rows the Route was given.
+        let mut indexed: Vec<&str> = Vec::new();
+        for (branch, ..) in &outgoing {
+            if !indexed.contains(&branch.as_str()) {
+                indexed.push(branch);
+                finalize_port_rooted_windows(
+                    ctx,
+                    current_dag,
+                    node_idx,
+                    Some(branch),
+                    branch_records.get(branch).map_or(&[], Vec::as_slice),
+                )?;
+            }
         }
 
         // Distinct branches whose records feed a predecessor-slot reader, admitted

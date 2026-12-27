@@ -305,11 +305,10 @@ pub(crate) fn seed_source_vars_for_record(
 
 /// Build node-rooted window runtimes for every IndexSpec rooted at
 /// `upstream_idx` in the current DAG, after that operator has finalized
-/// its emit buffer. Called from the upstream operator's dispatch arm
-/// (Aggregation, Combine, Transform-with-schema-change, Merge,
-/// Composition) — anything that may produce rows feeding a node-rooted
-/// window. `Sort` and `Route` are pass-through and do not finalize
-/// windows here; rooting walks past them at lowering time.
+/// its emit buffer. Called from the dispatch arm of every operator with one
+/// output that may feed a windowed Transform. An operator with several output
+/// ports builds each port's windows from that port's rows, through
+/// [`finalize_port_rooted_windows`].
 ///
 /// `rows` is the buffer the upstream operator just produced. The arena
 /// projects each row onto the spec's `arena_fields` against the spec's
@@ -323,6 +322,21 @@ pub(crate) fn finalize_node_rooted_windows(
     upstream_idx: NodeIndex,
     rows: &[(Record, crate::executor::stream_event::SourceRowId)],
 ) -> Result<(), PipelineError> {
+    finalize_port_rooted_windows(ctx, current_dag, upstream_idx, None, rows)
+}
+
+/// Build the window runtimes rooted at one output port of `upstream_idx` from
+/// that port's `rows`: a Route branch, or a Cull's kept or removed rows.
+///
+/// A windowed Transform finds its rows in the arena by their position in its
+/// input, so `rows` must be the port's rows in the order they are handed on.
+pub(crate) fn finalize_port_rooted_windows(
+    ctx: &mut ExecutorContext<'_>,
+    current_dag: &ExecutionPlanDag,
+    upstream_idx: NodeIndex,
+    rows_port: Option<&str>,
+    rows: &[(Record, crate::executor::stream_event::SourceRowId)],
+) -> Result<(), PipelineError> {
     use crate::executor::window_runtime::WindowRuntime;
     use crate::pipeline::arena::Arena;
     use crate::pipeline::index::SecondaryIndex;
@@ -333,8 +347,9 @@ pub(crate) fn finalize_node_rooted_windows(
         let plan_anchor = match &spec.root {
             PlanIndexRoot::Node {
                 upstream,
+                port,
                 anchor_schema,
-            } if *upstream == upstream_idx => anchor_schema,
+            } if *upstream == upstream_idx && port.as_deref() == rows_port => anchor_schema,
             _ => continue,
         };
         // The plan-time `anchor_schema` is the upstream operator's

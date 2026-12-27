@@ -107,11 +107,11 @@ pub(crate) use node_buffer::validate_completed_node_buffer_scope;
 pub(crate) use fused::FusedMergeOutput;
 pub(crate) use fused::MergeStreamHandoff;
 pub(crate) use fused::SourceCanonicalizer;
-pub(crate) use fused::finalize_node_rooted_windows;
 pub(crate) use fused::merge_fused_interleave;
 pub(crate) use fused::seed_source_vars_for_record;
 pub(crate) use fused::stream_linear_producer_emit;
 pub(crate) use fused::transform_fused_consume;
+pub(crate) use fused::{finalize_node_rooted_windows, finalize_port_rooted_windows};
 
 #[cfg(feature = "test-utils")]
 const DISPATCH_FAULT_TARGET_MAX_BYTES: usize = 256;

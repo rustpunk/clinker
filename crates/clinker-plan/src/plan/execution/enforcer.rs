@@ -370,6 +370,64 @@ impl ExecutionPlanDag {
         Ok(())
     }
 
+    /// Root every window at the edge its Transform reads now.
+    ///
+    /// Windows are planned before the enforcers splice their Sorts in. A
+    /// Transform behind a spliced Sort reads its rows in another order than
+    /// the operator above the Sort hands them on, and it finds each row in
+    /// the index by position, so the index moves to the Sort with it. A
+    /// window over another Source than the Transform's input keeps its root.
+    pub fn reroot_windows_at_inputs(&mut self) {
+        let mut windowed: Vec<(usize, NodeIndex)> = self
+            .graph
+            .node_indices()
+            .filter_map(|idx| match &self.graph[idx] {
+                PlanNode::Transform {
+                    window_index: Some(index),
+                    ..
+                } => Some((*index, idx)),
+                _ => None,
+            })
+            .collect();
+        // Indices keep the order they were planned in.
+        windowed.sort();
+
+        let mut rerooted: Vec<crate::plan::index::IndexSpec> = Vec::new();
+        for (index, transform) in windowed {
+            let mut spec = self.indices_to_build[index].clone();
+            let crate::plan::index::PlanIndexRoot::Node {
+                upstream: planned,
+                anchor_schema,
+                ..
+            } = &spec.root;
+            let input = self
+                .graph
+                .neighbors_directed(transform, petgraph::Direction::Incoming)
+                .next()
+                .filter(|input| {
+                    first_non_passthrough_ancestor(&self.graph, *input)
+                        == first_non_passthrough_ancestor(&self.graph, *planned)
+                });
+            if let Some(input) = input {
+                spec.root = window_input_root(&self.graph, transform, input, anchor_schema.clone());
+            }
+            let at = crate::plan::index::find_index_for(
+                &rerooted,
+                &spec.root,
+                &spec.group_by,
+                &spec.sort_by,
+            )
+            .unwrap_or_else(|| {
+                rerooted.push(spec);
+                rerooted.len() - 1
+            });
+            if let PlanNode::Transform { window_index, .. } = &mut self.graph[transform] {
+                *window_index = Some(at);
+            }
+        }
+        self.indices_to_build = rerooted;
+    }
+
     /// Inject one [`PlanNode::Sort`] downstream of every source whose
     /// `correlation_key:` is declared, so the per-source failure-domain
     /// grouping has the deterministic ordering the commit phase needs.

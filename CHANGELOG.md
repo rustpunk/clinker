@@ -4,6 +4,23 @@ All notable changes to Clinker are tracked here.
 
 ## Unreleased
 
+### Fixed — a window reads only the rows of its Transform's input
+
+**Breaking:** the output of a pipeline with a window behind a Route branch
+changes. `$window.sum(x)` in a Transform reading `split.low` also counted the
+rows the Route sent to its other branches, and `row_number()`, `lag()` and
+`cumulative_sum()` read another row's place. The run gave no error. Every
+`$window` function now covers the rows of the branch the Transform reads, for an
+`exclusive` and an `inclusive` Route, also inside a composition
+([#1475](https://github.com/rustpunk/clinker/issues/1475)).
+
+A window behind a Cull, on the kept or the removed rows, stopped every run with
+an internal error and now works. A window directly behind a Source with a
+`correlation_key`, in a pipeline with an Aggregate that groups by other fields,
+could give a row another row's `row_number()` or `lag()`; it now finds its own.
+`--explain` names the branch a window index is built from, as in
+`Root: node(1).low`.
+
 ### Added — a program running Clinker can follow each step
 
 `PipelineRunParams::step_observer` takes a `StepObserver`. It is told when each
