@@ -18,13 +18,15 @@ use std::collections::HashMap;
 ///   engine-stamp metadata so writers, projection, and downstream
 ///   consumers can identify it as engine-stamped.
 ///
-/// Relaxed aggregates (whose `group_by` omits a parent CK field) get
-/// their synthetic `$ck.aggregate.<name>` column added by
-/// `propagate_aggregate` at bind-schema time and lowered onto the
-/// `PlanNode::Aggregation.output_schema` via `schema_from_bound`. This
-/// pass therefore only handles the strict source-CK shadow shape;
-/// touching the relaxed path here would double-append the synthetic
-/// column.
+/// Relaxed aggregates (whose `group_by` omits a parent CK field) are left
+/// alone, also when they group by some of the fields of a compound key.
+/// Their rows hold records of several correlation groups, so no shadow
+/// column can identify them; the synthetic `$ck.aggregate.<name>` column
+/// does, added by `propagate_aggregate` at bind-schema time and lowered onto
+/// the `PlanNode::Aggregation.output_schema` via `schema_from_bound`. A
+/// shadow column would also split the author's groups wherever the grouped
+/// field was rewritten, and widen the `output_schema` after the deferred
+/// region fixed the columns its rows carry.
 ///
 /// Body mini-DAGs go through
 /// [`extend_aggregate_group_by_with_shadow_in_body`] which derives
@@ -112,6 +114,9 @@ fn extend_aggregate_group_by_with_shadow_for_graph(
         let Some(ck_fields) = parent_ck_set.get(&idx) else {
             continue;
         };
+        if crate::plan::execution::group_by_omits_any_ck_field(&group_by, ck_fields) {
+            continue;
+        }
         let mut to_append: Vec<ShadowAppend> = Vec::new();
         for ck_field in ck_fields {
             let shadow = format!("$ck.{ck_field}");

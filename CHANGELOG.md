@@ -4,6 +4,18 @@ All notable changes to Clinker are tracked here.
 
 ## Unreleased
 
+### Fixed — totals by part of a correlation key, and grand totals with one
+
+An Aggregate that groups by only some fields of a `correlation_key` of several
+stopped every run, with E314 or an "internal plan mismatch". So did one with no
+`group_by` in any pipeline with a `correlation_key`, unless it had
+`strategy: hash`. Both now write what a run over only the accepted records
+writes.
+
+An Aggregate with no `group_by` and `strategy: hash` wrote no row when a
+`correlation_key` was set and no record was left. It now writes its one row, with
+`count(*)` = 0, as it does without a key.
+
 ### Fixed — a window reads only the rows of its Transform's input
 
 **Breaking:** the output of a pipeline with a window behind a Route branch

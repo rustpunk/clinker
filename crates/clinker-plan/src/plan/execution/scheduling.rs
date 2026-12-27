@@ -1306,10 +1306,18 @@ impl ExecutionPlanDag {
             .collect();
 
         for idx in agg_indices {
-            let (name, hint, group_by) = match &self.graph[idx] {
-                PlanNode::Aggregation { name, config, .. } => {
-                    (name.clone(), config.strategy, config.group_by.clone())
-                }
+            let (name, hint, group_by, retracts) = match &self.graph[idx] {
+                PlanNode::Aggregation {
+                    name,
+                    config,
+                    compiled,
+                    ..
+                } => (
+                    name.clone(),
+                    config.strategy,
+                    config.group_by.clone(),
+                    compiled.requires_lineage || compiled.requires_buffer_mode,
+                ),
                 _ => unreachable!(),
             };
 
@@ -1325,7 +1333,19 @@ impl ExecutionPlanDag {
                     detail: "parent node has no computed NodeProperties".to_string(),
                 })?;
 
-            let eligibility = qualifies_for_streaming(&parent_props, &group_by);
+            // A retracting aggregate takes failed rows back out of its groups at
+            // the correlation commit, so every group must stay live until then.
+            // Streaming closes a group as soon as its key changes, whatever the
+            // input order allows.
+            let eligibility = if retracts {
+                StreamingEligibility::HashFallback {
+                    reason: "group_by leaves out a correlation_key field, so failed rows are \
+                             taken back out of the totals once all rows are read"
+                        .to_string(),
+                }
+            } else {
+                qualifies_for_streaming(&parent_props, &group_by)
+            };
 
             // Resolve hint → (strategy, fallback_reason, skipped_streaming_available,
             // qualified_sort_order). On explicit Streaming + ineligible, hard-error.

@@ -101,7 +101,7 @@ The `strategy:` field controls how aggregation is executed:
 
 ### When to use streaming
 
-The optimizer chooses streaming aggregation automatically when the Aggregate's input is still sorted and the first fields of that order are exactly the `group_by` fields, in any order: take as many fields from the front of the order as there are `group_by` fields, and they must be the same set. Order `[department, day]` streams `group_by: [department]` and `group_by: [day, department]`, but not `group_by: [day]`. An Aggregate with no `group_by` always streams. Use `strategy: streaming` as an explicit assertion -- it turns a silent fallback to hash aggregation into a compile error (`CXL0419`), which is useful for catching sort-order regressions.
+The optimizer chooses streaming aggregation automatically when the Aggregate's input is still sorted and the first fields of that order are exactly the `group_by` fields, in any order: take as many fields from the front of the order as there are `group_by` fields, and they must be the same set. Order `[department, day]` streams `group_by: [department]` and `group_by: [day, department]`, but not `group_by: [day]`. An Aggregate with no `group_by` always streams. An Aggregate whose `group_by` leaves out a field of a [`correlation_key`](#correlation-key-interaction) never does. Use `strategy: streaming` as an explicit assertion -- it turns a silent fallback to hash aggregation into a compile error (`CXL0419`), which is useful for catching sort-order regressions.
 
 The order has to survive every stage between the Source and the Aggregate. A Merge, a Combine, a Reshape or Cull, `distinct`, and a Transform that writes one of the sort fields all drop it. Writing a field back unchanged counts: `emit department = department` drops an order on `department`. A Transform carries every input field through, so there is no need to emit sort fields. The [sort order explainer](sort-order-explainer.html) lets you build a chain and see where the order holds.
 
@@ -122,7 +122,7 @@ This is the order in which rows leave the Aggregate, not always the order in the
 When a pipeline's sources declare `correlation_key:` fields, an aggregate behaves one of two ways depending on its `group_by`:
 
 - **`group_by` covers the correlation key** — if any record in a group fails, the whole group (including the aggregate output row) is sent to the DLQ.
-- **`group_by` omits a correlation-key field** — only the failing records are dropped and the affected groups are recomputed, so the surviving rows still produce a correct aggregate.
+- **`group_by` omits a correlation-key field**, also when it lists some fields of a key of several, or no field at all — only the failing records are dropped and the affected groups are recomputed, so the surviving rows still produce a correct aggregate.
 
 You do not configure this; the engine picks the behavior from your `group_by`. The one restriction is that the second case cannot be combined with `strategy: streaming`. See [Correlation Keys](../pipelines/correlation-keys.md#aggregate-interaction) for the full rules.
 

@@ -1400,3 +1400,161 @@ nodes:
         ),
     }
 }
+
+/// `trips`, summed by `agg`. The side branch rejects a row whose `hours` is no
+/// number after the aggregate has counted it, so the commit takes it back out.
+fn trips_pipeline(correlation_key: &str, group_by: &str, emits: &str) -> String {
+    format!(
+        r#"
+pipeline:
+  name: trips
+error_handling:
+  strategy: continue
+  dlq: {{ path: rejected.csv }}
+nodes:
+  - type: source
+    name: trips
+    config:
+      name: trips
+      type: csv
+      path: trips.csv
+      {correlation_key}
+      schema:
+        - {{ name: employee, type: string }}
+        - {{ name: site, type: string }}
+        - {{ name: hours, type: string }}
+  - type: transform
+    name: tidy
+    input: trips
+    config:
+      cxl: |
+        emit site = site.upper()
+        emit km = 5
+  - type: transform
+    name: check
+    input: tidy
+    config:
+      cxl: |
+        emit h = hours.to_int()
+  - type: aggregate
+    name: totals
+    input: tidy
+    config:
+      group_by: [{group_by}]
+      cxl: |
+{emits}
+  - type: sink
+    name: out
+    input: totals
+    config:
+      name: out
+      type: csv
+      path: out.csv
+  - type: sink
+    name: checked
+    input: check
+    config:
+      name: checked
+      type: csv
+      path: checked.csv
+"#
+    )
+}
+
+fn run_trips(yaml: &str, csv_input: &str) -> (PipelineCounters, Vec<DlqRow>, Vec<String>) {
+    let config = clinker_plan::config::parse_config(yaml).unwrap();
+    let readers: clinker_exec::executor::SourceReaders = HashMap::from([(
+        "trips".to_string(),
+        clinker_exec::executor::single_file_reader(
+            "trips.csv",
+            Box::new(std::io::Cursor::new(csv_input.as_bytes().to_vec())),
+        ),
+    )]);
+    let totals = SharedBuffer::new();
+    let writers: HashMap<String, Box<dyn std::io::Write + Send>> = config
+        .sink_configs()
+        .map(|sink| {
+            let buffer = if sink.name == "out" {
+                totals.clone()
+            } else {
+                SharedBuffer::new()
+            };
+            (
+                sink.name.clone(),
+                Box::new(buffer) as Box<dyn std::io::Write + Send>,
+            )
+        })
+        .collect();
+    let (report, rows) =
+        dlq_sink::run_config_with_dlq(&config, readers, writers, &PipelineRunParams::default())
+            .unwrap_or_else(|e| panic!("run failed: {e}\n{yaml}"));
+    let mut lines: Vec<String> = totals.as_string().lines().map(str::to_string).collect();
+    lines.sort();
+    (report.counters, rows, lines)
+}
+
+const COUNTS: &str = "        emit n = count(*)\n        emit total = sum(km)";
+/// `max` cannot be subtracted, so these are recomputed from the kept rows.
+const COUNTS_AND_MAX: &str = "        emit n = count(*)\n        emit last = max(employee)";
+
+/// An aggregate that groups by some of the fields of a `correlation_key`, or by
+/// none, writes what a run over only the good rows writes. The order of the
+/// key's fields does not matter: the rows arrive sorted by the key, and where
+/// `site` leads they are in an order an aggregate without a key would stream.
+/// Both spellings of a site are one group although the key keeps them apart.
+#[test]
+fn group_by_part_of_a_compound_key_matches_a_run_over_the_good_rows() {
+    let all = "employee,site,hours\n1,s1,8\n1,S2,x\n2,S1,6\n1,S1,3\n3,S2,4\n2,S3,x\n";
+    let good = "employee,site,hours\n1,s1,8\n2,S1,6\n1,S1,3\n3,S2,4\n";
+    for emits in [COUNTS, COUNTS_AND_MAX] {
+        for group_by in ["site", ""] {
+            let (_, _, expected) = run_trips(&trips_pipeline("", group_by, emits), good);
+            for key in ["employee", "[employee, site]", "[site, employee]"] {
+                let yaml = trips_pipeline(&format!("correlation_key: {key}"), group_by, emits);
+                let (counters, _, written) = run_trips(&yaml, all);
+                assert_eq!(written, expected, "key {key}, group_by [{group_by}]");
+                assert!(counters.dlq_count >= 2, "both bad rows are dead-lettered");
+            }
+        }
+    }
+}
+
+/// A total over all rows has its one row also when no row is left, with a
+/// `correlation_key` as without one: over an empty file, and when every row is
+/// rejected after it was counted.
+#[test]
+fn a_total_over_no_remaining_rows_is_still_written() {
+    let header = "employee,site,hours\n";
+    let all_bad = "employee,site,hours\n1,S1,x\n2,S2,x\n";
+    for emits in [COUNTS, COUNTS_AND_MAX] {
+        let (_, _, expected) = run_trips(&trips_pipeline("", "", emits), header);
+        assert_eq!(expected.len(), 2, "header and one row: {expected:?}");
+        for input in [header, all_bad] {
+            let yaml = trips_pipeline("correlation_key: [employee, site]", "", emits);
+            let (_, _, written) = run_trips(&yaml, input);
+            assert_eq!(written, expected, "input {input:?}");
+        }
+    }
+}
+
+/// A total a later step rejects is dead-lettered once. Taking its rows back out
+/// must not put a total over no rows in its place.
+#[test]
+fn a_rejected_total_is_not_replaced_by_a_total_over_no_rows() {
+    let yaml = trips_pipeline("correlation_key: employee", "", COUNTS)
+        .replace("    input: totals\n", "    input: limit\n")
+        + r#"  - type: transform
+    name: limit
+    input: totals
+    config:
+      cxl: |
+        emit ok = (if n > 1 then "too many" else "1").to_int()
+"#;
+    let (counters, rows, written) = run_trips(&yaml, "employee,site,hours\n1,S1,8\n2,S2,4\n");
+    assert_eq!(rows.len(), 1, "the total, once");
+    assert_eq!(counters.dlq_count, 1);
+    assert!(
+        written.iter().all(|line| !line.starts_with('0')),
+        "no total over no rows: {written:?}"
+    );
+}

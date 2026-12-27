@@ -126,6 +126,7 @@ pub(crate) fn detect_retract_scope(
     // buffer borrow ends.
     let mut synthetic_ck_lookups: u64 = 0;
     let mut synthetic_ck_rows_expanded: u64 = 0;
+    let mut aggregates_with_rejected_row: Vec<NodeIndex> = Vec::new();
     for key in &trigger_keys {
         let Some(group) = buffers.get(key) else {
             continue;
@@ -187,6 +188,7 @@ pub(crate) fn detect_retract_scope(
                             // expansion needed here.
                             continue;
                         };
+                        aggregates_with_rejected_row.push(node_idx);
                         if let Some(rows) = retained.aggregator.input_rows_by_group_index(group_idx)
                         {
                             synthetic_ck_rows_expanded += rows.len() as u64;
@@ -235,6 +237,11 @@ pub(crate) fn detect_retract_scope(
     ctx.counters
         .retraction
         .synthetic_ck_fanout_rows_expanded_total += synthetic_ck_rows_expanded;
+    for node_idx in aggregates_with_rejected_row {
+        if let Some(retained) = ctx.relaxed_aggregator_states.get_mut(&node_idx) {
+            retained.aggregator.note_row_rejected();
+        }
+    }
 
     // Aggregates: every relaxed-CK aggregate in the DAG, populated
     // eagerly so the orchestrator's cascading-retraction loop can route

@@ -424,6 +424,10 @@ pub struct HashAggregator {
     /// a record. Used by the global-fold empty-input special case in
     /// `finalize` (D12, D44).
     rows_seen: u64,
+    /// Whether a later step rejected a row this aggregate wrote, reported by
+    /// the correlation commit through [`Self::note_row_rejected`]. Read only
+    /// by [`Self::finalize_in_place`] for a total over all rows.
+    row_rejected: bool,
     /// Heap one live group holds outside the group table, its key and
     /// accumulator row. With the tables' allocations it makes up the resident
     /// footprint that callers budgeting an in-memory-only aggregate read.
@@ -604,6 +608,7 @@ impl HashAggregator {
             output_schema,
             transform_name,
             rows_seen: 0,
+            row_rejected: false,
             heap_bytes_per_group: heap_per_group,
             table_share: memory_budget.saturating_mul(60) / 100,
             records_since_rss_check: 0,
@@ -756,6 +761,16 @@ impl HashAggregator {
                 .find(|s| s.group_index == group_index)
                 .map(|s| s.input_rows.as_slice())
         }
+    }
+
+    /// Record that a later step rejected a row this aggregate wrote.
+    ///
+    /// The commit takes the records behind such a row back out. For a total
+    /// over all rows that leaves none, and the total was already written to the
+    /// dead letters, so [`Self::finalize_in_place`] must not write another one
+    /// over no rows in its place.
+    pub(crate) fn note_row_rejected(&mut self) {
+        self.row_rejected = true;
     }
 
     /// Group-by column indices in the input record schema. Mirrors the
@@ -1409,6 +1424,7 @@ impl HashAggregator {
         // Emitting that identity row leaks a "phantom" group into the output
         // (e.g. `total=0, n=0`) that the user never produced; skipping aligns
         // with a strict-path baseline that never saw the failing source rows.
+        let emitted_before = out.len();
         if self.buffer_mode {
             self.emit_in_key_order(
                 self.buffered_groups.len(),
@@ -1421,7 +1437,7 @@ impl HashAggregator {
                     self.finalized_row(key, &folded, ctx).map(Some)
                 },
                 out,
-            )
+            )?;
         } else {
             self.emit_in_key_order(
                 self.groups.len(),
@@ -1433,8 +1449,21 @@ impl HashAggregator {
                     self.finalized_row(key, state, ctx).map(Some)
                 },
                 out,
-            )
+            )?;
         }
+        // A total over all rows has one row also when no row is left, as in
+        // [`Self::finalize`]: its group is not named by any value of the input,
+        // so leaving it out would hide the total instead of a phantom. Not when
+        // the total itself was rejected: that one is in the dead letters.
+        if self.group_by_indices.is_empty() && out.len() == emitted_before && !self.row_rejected {
+            let record =
+                empty_global_fold_row(&self.factory, &self.output_schema, &self.transform_name)?;
+            out.push((
+                record,
+                crate::executor::stream_event::SourceRowId::synthetic(),
+            ));
+        }
+        Ok(())
     }
 
     /// Spill the groups resident now to one new run, as the table's own

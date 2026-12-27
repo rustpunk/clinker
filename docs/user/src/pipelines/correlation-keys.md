@@ -129,7 +129,7 @@ When an aggregate's `group_by` covers every correlation-key field, the aggregate
       emit total = sum(amount)
 ```
 
-When an aggregate's `group_by` **omits** a correlation-key field, the engine automatically retracts only the failing records and recomputes the affected groups, so the surviving contributions still produce a correct aggregate row. You do not configure this — the engine picks the path from the `group_by` content. (One restriction: this mode cannot be combined with `strategy: streaming`, which is rejected at compile time.)
+When an aggregate's `group_by` **omits** a correlation-key field, as `[site]` does with a key of `[employee_id, site]` and an empty `group_by` does with any key, the engine automatically retracts only the failing records and recomputes the affected groups, so the surviving contributions still produce a correct aggregate row. You do not configure this — the engine picks the path from the `group_by` content. (One restriction: this mode cannot be combined with `strategy: streaming`, which is rejected at compile time.)
 
 ```yaml
 - type: aggregate
