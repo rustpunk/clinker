@@ -4,6 +4,9 @@
 
 #![cfg(feature = "test-utils")]
 
+#[path = "common/dlq_sink.rs"]
+mod dlq_sink;
+
 use clinker_bench_support::io::SharedBuffer;
 use clinker_exec::executor::{
     ExecutionReport, MemoryTestOverrides, PipelineExecutor, PipelineRunParams, SourceReaders,
@@ -25,7 +28,7 @@ struct Case<'a> {
     /// The steps behind the Sources and the Sinks, by name with their input.
     nodes: &'a str,
     sinks: &'a [(&'a str, &'a str)],
-    /// More of every Sink's `config`.
+    /// More of the out Sink's `config`.
     sink_config: &'a str,
     compositions: &'a [(&'a str, &'a str)],
     error_handling: &'a str,
@@ -52,7 +55,7 @@ impl Case<'_> {
             yaml += &format!(
                 "- {{ type: sink, name: {name}, input: {input}, config: {{ name: {name}, \
                  type: csv, path: {name}.csv{} }} }}\n",
-                self.sink_config
+                if *name == "out" { self.sink_config } else { "" }
             );
         }
         yaml
@@ -69,6 +72,24 @@ impl Case<'_> {
         limit: &str,
         capacity: Option<u64>,
     ) -> (Result<ExecutionReport, PipelineError>, Written) {
+        let mut rows = String::from("id,g,x\n");
+        for row in 0..ROWS {
+            rows += &format!("{row},g{},{}\n", row % 50, row % 7);
+        }
+        let (ended, written, _) = self.run_rows(limit, capacity, rows);
+        (ended, written)
+    }
+
+    fn run_rows(
+        &self,
+        limit: &str,
+        capacity: Option<u64>,
+        rows: String,
+    ) -> (
+        Result<ExecutionReport, PipelineError>,
+        Written,
+        Vec<dlq_sink::DlqRow>,
+    ) {
         let workspace = tempfile::tempdir().expect("a workspace");
         for (file, body) in self.compositions {
             std::fs::write(workspace.path().join(file), body).expect("write a composition");
@@ -82,10 +103,6 @@ impl Case<'_> {
                 PathBuf::new(),
             ))
             .unwrap_or_else(|e| panic!("{yaml}\n{e:?}"));
-        let mut rows = String::from("id,g,x\n");
-        for row in 0..ROWS {
-            rows += &format!("{row},g{},{}\n", row % 50, row % 7);
-        }
         let mut limits = String::from("low,high\n");
         for row in 0..ROWS / 3 {
             limits += &format!("{},{}\n", row * 3, row * 3 + 9);
@@ -121,13 +138,18 @@ impl Case<'_> {
             }),
             ..Default::default()
         };
-        let ended =
-            PipelineExecutor::run_plan_with_readers_writers(&plan, readers, writers, &params);
+        let dlq = dlq_sink::CollectingDlqSink::new();
+        let ended = PipelineExecutor::run_plan_with_readers_writers(
+            &plan,
+            readers,
+            dlq_sink::registry(writers, &dlq),
+            &params,
+        );
         let written = buffers
             .into_iter()
             .map(|(name, buffer)| (name, buffer.as_string()))
             .collect();
-        (ended, written)
+        (ended, written, dlq.rows())
     }
 }
 
@@ -493,17 +515,388 @@ fn either_port_of_a_cull_at_the_commit_may_be_the_output() {
 /// than handing on the rows of one of them.
 #[test]
 fn a_cull_port_that_does_not_exist_is_no_output() {
-    let part = body("keep.other", CULL);
-    let composed = Case {
+    for (nodes, row_key) in [(CULL.to_owned(), ""), (grouped("keep", 3000), KEY)] {
+        let part = body("keep.other", &nodes);
+        let composed = Case {
+            nodes: CALL,
+            sinks: &[("out", "call")],
+            compositions: &[("part.comp.yaml", &part)],
+            row_key,
+            ..PLAIN
+        };
+        let (ended, _) = composed.try_run("512M", None);
+        let error = ended.expect_err("no such port").to_string();
+        assert!(
+            error.contains("'keep'") && error.contains("other"),
+            "{error}"
+        );
+    }
+}
+
+const KEY: &str = "    correlation_key: id\n";
+const CONTINUE: &str = "error_handling: { strategy: continue }\n";
+const FAIL_FAST: &str = "error_handling: { strategy: fail_fast }\n";
+const RANKED: &str = ", include_unmapped: false, mapping: [label, ordinal, size_seen]";
+
+fn rank(name: &str, input: &str) -> String {
+    format!(
+        r#"- type: transform
+  name: {name}
+  input: {input}
+  config:
+    analytic_window: {{ group_by: [bucket], sort_by: [{{ field: most }}] }}
+    cxl: |
+      emit label = g
+      emit ordinal = $window.row_number()
+      emit size_seen = $window.count()
+"#
+    )
+}
+
+fn grouped(output: &str, threshold: usize) -> String {
+    let mut nodes = format!("{SUMS}      emit bucket = min(x)\n");
+    if output != "sums" {
+        nodes += &LATE.replace("2975", &threshold.to_string());
+    }
+    nodes
+}
+
+/// Every group contains all seven x values. Its greatest id is 2950
+/// plus its group number, so the numeric order differs from label order.
+fn ranks(groups: std::ops::Range<usize>) -> Vec<String> {
+    let mut expected = vec!["label,ordinal,size_seen".to_owned()];
+    for (i, g) in groups.clone().enumerate() {
+        expected.push(format!("g{g},{},{}", i + 1, groups.len()));
+    }
+    expected.sort();
+    expected
+}
+
+fn check_ranked(output: &str, groups: std::ops::Range<usize>) {
+    let expected = ranks(groups);
+    let nodes = grouped(output, 2975);
+    let part = body(output, &nodes);
+    let outer = body("inner", INNER);
+    for compositions in [
+        &[("part.comp.yaml", part.as_str())][..],
+        &[("part.comp.yaml", &outer), ("inner.comp.yaml", &part)],
+        &[],
+    ] {
+        let steps = if compositions.is_empty() {
+            format!("{nodes}{}", rank("ranked", output))
+        } else {
+            format!("{CALL}{}", rank("ranked", "call"))
+        };
+        for row_key in [KEY, ""] {
+            for error_handling in [CONTINUE, FAIL_FAST] {
+                let case = Case {
+                    nodes: &steps,
+                    sinks: &[("out", "ranked")],
+                    sink_config: RANKED,
+                    compositions,
+                    row_key,
+                    error_handling,
+                };
+                let desc = format!(
+                    "{output}, depth {}, {row_key:?}, {error_handling:?}",
+                    compositions.len()
+                );
+                let (ample, resident) = case.run("512M", None);
+                assert_eq!(ample.counters.dlq_count, 0, "{desc}");
+                assert!(
+                    ample
+                        .per_stage_spill_bytes_written
+                        .values()
+                        .all(|&n| n == 0),
+                    "{desc}"
+                );
+                assert_eq!(sorted(&resident), expected, "{desc}");
+                let (low, spilled) = case.run("3M", None);
+                assert_eq!(low.counters.dlq_count, 0, "{desc}");
+                assert_eq!(resident, spilled, "{desc}");
+                let root = if compositions.is_empty() {
+                    output.split('.').next().unwrap()
+                } else {
+                    "call"
+                };
+                let bytes = &low.per_stage_spill_bytes_written;
+                assert!(bytes.get(root).is_some_and(|&n| n > 0), "{desc}: {bytes:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn caller_window_ranks_the_settled_cull_port() {
+    for output in ["keep", "keep.main", "keep.gone"] {
+        check_ranked(output, if output == "keep.gone" { 0..25 } else { 25..50 });
+    }
+}
+
+#[test]
+fn caller_window_reads_keys_only_the_window_needs() {
+    check_ranked("sums", 0..50);
+}
+
+#[test]
+fn forwarded_empty_cull_port_is_still_an_output() {
+    let outer = body("inner", INNER);
+    for (output, threshold) in [("keep", 3000), ("keep.main", 3000), ("keep.gone", 0)] {
+        let part = body(output, &grouped(output, threshold));
+        for (limit, error_handling) in [("512M", CONTINUE), ("3M", FAIL_FAST)] {
+            let (report, written) = Case {
+                nodes: CALL,
+                sinks: &[("out", "call")],
+                compositions: &[("part.comp.yaml", &outer), ("inner.comp.yaml", &part)],
+                row_key: KEY,
+                error_handling,
+                ..PLAIN
+            }
+            .run(limit, None);
+            assert_eq!(report.counters.dlq_count, 0);
+            assert_eq!(report.counters.records_written, 0);
+            assert!(written[0].1.lines().count() <= 1);
+        }
+    }
+}
+
+const DETAILS: &str =
+    ", include_unmapped: false, mapping: [label, ordinal, size_seen, prev, following, running]";
+const DELTAS: &str = "      emit prev = $window.lag(1).most\n      emit following = $window.lead(1).most\n      emit running = $window.cumulative_sum(most)\n";
+
+const VALIDATE: &str = "- { type: transform, name: validate, input: rows, config: { cxl: 'emit ok = 1 / (x - 99)' } }\n";
+const WITH_DLQ: &str = "error_handling: { strategy: continue, dlq: { path: errors.csv } }\n";
+
+fn detail_body(output: &str) -> String {
+    body(
+        output,
+        &grouped(output, 15)
+            .replace("max(id)", "max(x)")
+            .replace("min(x)", "0"),
+    )
+}
+
+/// Rejecting the detail with x=99 on a sibling branch leaves A below
+/// the cutoff. The other detail with the same key is valid, and its x
+/// is smaller than the maximum from a different key.
+#[test]
+fn retracted_details_move_between_cull_ports_before_ranking() {
+    let steps = format!("{CALL}{VALIDATE}{}{DELTAS}", rank("ranked", "call"));
+    let good = "id,g,x\n1,A,10\n2,B,20\n3,C,30\n4,D,5\n";
+    for (output, expected) in [
+        ("keep", ["B,1,2,,30,20", "C,2,2,20,,50"]),
+        ("keep.gone", ["A,2,2,5,,15", "D,1,2,,10,5"]),
+    ] {
+        let part = detail_body(output);
+        for key in ["id", "[id, g]", "[g, id]"] {
+            let case = Case {
+                nodes: &steps,
+                sinks: &[("out", "ranked"), ("checked", "validate")],
+                sink_config: DETAILS,
+                error_handling: WITH_DLQ,
+                row_key: &format!("    correlation_key: {key}\n"),
+                compositions: &[("part.comp.yaml", &part)],
+            };
+            let run = |csv: String| {
+                let (report, written, dlq) = case.run_rows("512M", None, csv);
+                (report.unwrap(), written, dlq)
+            };
+            let (_, baseline, clean) = run(good.to_owned());
+            assert!(clean.is_empty());
+            let (report, actual, dlq) = run(format!("{good}9,A,3\n9,A,99\n"));
+            assert_eq!(report.counters.dlq_count, 2, "{dlq:?}");
+            assert_eq!(dlq.len(), 2);
+            assert_eq!(dlq.iter().filter(|d| d.trigger()).count(), 1);
+            assert!(
+                report.counters.retraction.groups_recomputed > 0,
+                "{key} {actual:?} {dlq:?}"
+            );
+            assert_eq!(sorted(&actual), sorted(&baseline));
+            assert_eq!(actual[1], baseline[1]);
+            let mut rows: Vec<_> = actual[0].1.lines().skip(1).collect();
+            rows.sort_unstable();
+            assert_eq!(rows, expected);
+        }
+    }
+}
+
+/// A failure *after* the window retracts both details of group B.
+/// The second pass must publish and index the survivors, even if empty.
+#[test]
+fn caller_window_is_rebuilt_on_each_retraction_iteration() {
+    let outer = body("inner", INNER);
+    let part = detail_body("keep");
+    let steps = format!(
+        "{CALL}{}{DELTAS}      emit ok = 1 / (most - 30)\n",
+        rank("ranked", "call")
+    );
+    let case = Case {
+        nodes: &steps,
+        sinks: &[("out", "ranked")],
+        sink_config: DETAILS,
+        error_handling: WITH_DLQ,
+        row_key: KEY,
+        compositions: &[("part.comp.yaml", &outer), ("inner.comp.yaml", &part)],
+    };
+    for survivors in ["1,A,20\n3,C,40\n", ""] {
+        let good = format!("id,g,x\n4,D,5\n{survivors}");
+        let (clean, baseline, errors) = case.run_rows("512M", None, good.clone());
+        assert_eq!(clean.unwrap().counters.dlq_count, 0);
+        assert!(errors.is_empty());
+        let (report, actual, dlq) = case.run_rows("512M", None, format!("{good}2,B,25\n2,B,30\n"));
+        let report = report.unwrap();
+        assert_eq!(report.counters.retraction.iterations, 2);
+        assert_eq!(report.counters.dlq_count, 1, "{dlq:?}");
+        assert_eq!(dlq.len(), 1);
+        assert!(dlq[0].trigger());
+        assert_eq!(sorted(&actual), sorted(&baseline));
+        let sizes: Vec<_> = report
+            .stages
+            .iter()
+            .filter(|stage| matches!(stage.name, clinker_exec::StageName::ArenaBuild))
+            .map(|s| s.records_in)
+            .collect();
+        let n = survivors.lines().count() as u64;
+        assert!(sizes.ends_with(&[n + 1, n]), "{sizes:?}");
+    }
+}
+
+/// Merge reads the producer slots, while each window gets its own copy.
+/// Verify the internal windows too: a wrong partition rejects a row.
+#[test]
+fn harvest_shares_both_cull_ports_with_windows_and_merge() {
+    let both = "- { type: merge, name: both, inputs: [keep, keep.gone] }\n";
+    for output in ["keep", "keep.gone"] {
+        let mut nodes = grouped(output, 2975);
+        for (name, port) in [("late", "keep"), ("early", "keep.gone")] {
+            nodes += &rank(name, port);
+            nodes += "      emit checked = 1 / (if $window.count() == 25 then 1 else 0)\n";
+        }
+        nodes += both;
+        let part = body(output, &nodes);
+        let steps = format!("{CALL}{}", rank("ranked", "call"));
+        let case = Case {
+            nodes: &steps,
+            sinks: &[("out", "ranked")],
+            sink_config: RANKED,
+            error_handling: FAIL_FAST,
+            row_key: KEY,
+            compositions: &[("part.comp.yaml", &part)],
+        };
+        let groups = if output == "keep" { 25..50 } else { 0..25 };
+        let expected = ranks(groups);
+        for limit in ["512M", "3M"] {
+            let (report, written) = case.run(limit, None);
+            assert_eq!(report.counters.dlq_count, 0);
+            assert_eq!(sorted(&written), expected);
+            if limit == "3M" {
+                assert!(report.per_stage_spill_bytes_written["keep"] > 0);
+            }
+        }
+    }
+}
+
+#[test]
+fn cull_spills_with_a_shared_harvest_reader() {
+    let both = "- { type: merge, name: both, inputs: [keep, keep.gone] }\n";
+    for output in ["keep", "keep.gone"] {
+        let part = body(output, &format!("{CULL}{both}"));
+        let case = Case {
+            nodes: CALL,
+            sinks: &[("out", "call")],
+            compositions: &[("part.comp.yaml", &part)],
+            ..PLAIN
+        };
+        let (ample, expected) = case.run("512M", None);
+        let (low, actual) = case.run("3M", None);
+        assert!(ample.per_node_peak_charged_bytes["keep"] > 0);
+        assert_eq!(ample.counters.dlq_count, 0);
+        assert!(
+            ample
+                .per_stage_spill_bytes_written
+                .values()
+                .all(|&n| n == 0)
+        );
+        assert!(
+            low.per_stage_spill_bytes_written
+                .get("keep")
+                .is_some_and(|&n| n > 0)
+        );
+        assert_eq!(low.counters.dlq_count, 0);
+        assert_eq!(actual, expected);
+        let mut oracle = vec!["id,g,x".to_owned()];
+        for id in 0..ROWS {
+            if (id % 50 < 25) == (output == "keep.gone") {
+                oracle.push(format!("{id},g{},{}", id % 50, id % 7));
+            }
+        }
+        oracle.sort();
+        assert_eq!(sorted(&actual), oracle);
+    }
+}
+
+#[test]
+fn window_in_the_enclosing_body_reads_the_inner_call() {
+    let inner = body("sums", &grouped("sums", 2975));
+    let outer = body("ranked", &format!("{INNER}{}", rank("ranked", "inner")));
+    let (report, written) = Case {
         nodes: CALL,
         sinks: &[("out", "call")],
+        sink_config: RANKED,
+        compositions: &[("part.comp.yaml", &outer), ("inner.comp.yaml", &inner)],
+        row_key: KEY,
+        error_handling: CONTINUE,
+    }
+    .run("512M", None);
+    assert_eq!(report.counters.dlq_count, 0);
+    assert_eq!(sorted(&written), ranks(0..50));
+}
+
+#[test]
+fn body_aggregate_retracts_before_exporting_a_cull_port() {
+    let part = detail_body("keep");
+    let steps = format!("{CALL}{VALIDATE}");
+    let case = Case {
+        nodes: &steps,
+        sinks: &[("out", "call"), ("checked", "validate")],
+        sink_config: ", include_unmapped: false, mapping: [g, most]",
+        error_handling: WITH_DLQ,
+        row_key: KEY,
         compositions: &[("part.comp.yaml", &part)],
-        ..PLAIN
     };
-    let (ended, _) = composed.try_run("512M", None);
-    let error = ended.expect_err("no such port").to_string();
-    assert!(
-        error.contains("'keep'") && error.contains("other"),
-        "{error}"
+    // A valid sibling is collateral at the detail Sink, but still
+    // contributes to the Aggregate that groups by g instead of id.
+    let (report, actual, dlq) = case.run_rows(
+        "512M",
+        None,
+        "id,g,x\n1,A,10\n2,B,20\n9,A,18\n9,A,99\n".to_string(),
     );
+    let report = report.unwrap();
+    assert_eq!(dlq.len(), 2, "{dlq:?}");
+    assert_eq!(
+        sorted(&actual),
+        ["A,18", "B,20", "g,most"],
+        "{:?}",
+        report.counters.retraction
+    );
+}
+
+#[test]
+fn caller_window_uses_a_projected_aggregate() {
+    let part = body(
+        "sums",
+        &format!("{SUMS}      emit unused = max(x)\n      emit bucket = min(x)\n"),
+    );
+    let steps = format!("{CALL}{}", rank("ranked", "call"));
+    let (report, written) = Case {
+        nodes: &steps,
+        sinks: &[("out", "ranked")],
+        sink_config: RANKED,
+        compositions: &[("part.comp.yaml", &part)],
+        row_key: KEY,
+        error_handling: CONTINUE,
+    }
+    .run("512M", None);
+    assert_eq!(report.counters.dlq_count, 0);
+    assert_eq!(sorted(&written), ranks(0..50));
 }

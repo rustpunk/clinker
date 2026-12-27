@@ -6,11 +6,8 @@
 //! CK field visible upstream) the orchestrator runs a
 //! cascading-retraction loop:
 //!
-//! 1. [`detect`] computes the initial retract scope. It eagerly
-//!    populates `scope.aggregates` with every relaxed-CK aggregate in
-//!    the DAG (independent of whether the forward-pass surfaced any
-//!    triggers), then folds in per-source-row IDs from the buffered
-//!    error cells via the per-cell synthetic-CK lineage.
+//! 1. [`detect`] computes the initial retract scope from buffered
+//!    errors, expanding synthetic aggregate keys to source rows.
 //! 2. [`recompute_agg`] applies the per-iteration retract delta to
 //!    each relaxed-CK aggregator via `retract_row` + `finalize_in_place`,
 //!    then projects the post-retract finalize output into the
@@ -231,7 +228,7 @@ fn orchestrate_relaxed(
         // was that iteration's; this iteration's members park their own.
         ctx.parked_generations.borrow_mut().start_iteration();
 
-        recompute_agg::recompute_aggregates(ctx, current_dag, &scope, &iteration_rows)?;
+        recompute_agg::recompute_aggregates(ctx, current_dag, &iteration_rows)?;
         // The deferred-region members route per-record errors into the
         // correlation buffer (carrying the synthetic-CK column the
         // aggregator stamped) AND push non-buffer-routed errors (e.g.
@@ -245,7 +242,7 @@ fn orchestrate_relaxed(
         // emit through its `input_rows_by_group_index` back to
         // contributing source rows — the same lineage the strict-path
         // detect uses.
-        let direct_events = dispatch::dispatch_deferred_subdag(ctx, current_dag, &scope)?;
+        let direct_events = dispatch::dispatch_deferred_subdag(ctx, current_dag, &iteration_rows)?;
         let post_dispatch_scope = detect::detect_retract_scope(ctx, current_dag);
         archive_iteration_errors(&mut error_archive, ctx.correlation_buffers.as_ref());
         let mut new_events: Vec<DlqEvent> = direct_events;

@@ -262,6 +262,27 @@ feature across the workspace build. A test that uses a `test-utils` item
 carries `#[cfg(feature = "test-utils")]` on that item, or on its file when
 every test in the file needs the feature.
 
+### Deferred composition outputs and windows
+
+Run these with the descriptor setup in section 4.
+
+```bash
+cargo test --locked --offline -p clinker-plan --lib deferred_region
+cargo test --locked --offline -p clinker-plan --lib plan_time_window_root
+cargo test --locked --offline -p clinker-exec --features test-utils \
+  --test composition_outputs --test window_input_rows --test cull_pipeline \
+  --test correlated_dlq_retract -- --test-threads=1
+```
+
+Check the deferred Aggregate's projected columns with a caller window that
+uses its keys only in `group_by` and `sort_by`. An intervening Cull requires
+every column and can hide missing window demand. Test its kept and removed
+ports separately, including an empty port forwarded by a nested call.
+Check the commit iteration count and the rows indexed after a rejection.
+Independent reruns alone do not exercise a second commit iteration.
+Use `per_stage_spill_bytes_written` to distinguish a spill at the Cull from
+one elsewhere in the pipeline.
+
 ### Memory test levers
 
 A test that needs memory pressure does not lower `memory.limit` below what

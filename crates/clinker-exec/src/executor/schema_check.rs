@@ -20,6 +20,87 @@ use std::sync::Arc;
 use clinker_record::Schema;
 
 use clinker_plan::error::PipelineError;
+use clinker_plan::plan::execution::{ExecutionPlanDag, PlanNode};
+use petgraph::Direction;
+use petgraph::graph::NodeIndex;
+
+use super::dispatch::ExecutorContext;
+
+/// Column contract for a single-input reader. During replay a producer may
+/// publish a narrower layout than its logical output. Derive the exact
+/// expected columns from the plan, independently of the records being
+/// checked. Only Transforms and single-output calls can pass on a projection:
+/// other operators demand the whole row.
+pub(super) fn expected_input_schema(
+    ctx: &ExecutorContext<'_>,
+    dag: &ExecutionPlanDag,
+    reader: NodeIndex,
+) -> Option<SharedStorage<Schema>> {
+    let expected = dag.graph[reader].expected_input_schema_in(dag)?;
+    if !ctx.in_deferred_dispatch {
+        return Some(expected.clone());
+    }
+
+    let mut graph = &dag.graph;
+    let mut regions = &dag.deferred_regions;
+    let mut node = graph
+        .neighbors_directed(reader, Direction::Incoming)
+        .next()?;
+    let mut transforms = Vec::new();
+    loop {
+        match &graph[node] {
+            PlanNode::Composition { body, .. } => {
+                let Some(body) = ctx.composition_bodies.get(body) else {
+                    break;
+                };
+                if body.output_port_to_node_idx.len() != 1 {
+                    break;
+                }
+                graph = &body.graph;
+                regions = &body.deferred_regions;
+                node = body.output_port_to_node_idx[0];
+            }
+            PlanNode::Transform {
+                resolved: Some(program),
+                ..
+            } => {
+                let Some(input) = graph.neighbors_directed(node, Direction::Incoming).next() else {
+                    break;
+                };
+                transforms.push(&program.typed.program.statements);
+                node = input;
+            }
+            PlanNode::Aggregation { output_schema, .. } => {
+                let Some(region) = regions.get(&node) else {
+                    break;
+                };
+                if region.producer != node
+                    || region.buffer_schema.len() >= output_schema.column_count()
+                {
+                    break;
+                }
+                // Match EmittedLayout: overwrites stay in place and new
+                // fields append in program order. Never accept an arbitrary
+                // subset of the wide schema.
+                let mut fields: indexmap::IndexSet<&str> =
+                    region.buffer_schema.iter().map(String::as_str).collect();
+                for statements in transforms.into_iter().rev() {
+                    cxl::ast::for_each_field_emit(statements, &mut |name, _| {
+                        fields.insert(name);
+                    });
+                }
+                return Some(
+                    fields
+                        .into_iter()
+                        .collect::<clinker_record::SchemaBuilder>()
+                        .build(),
+                );
+            }
+            _ => break,
+        }
+    }
+    Some(expected.clone())
+}
 
 /// Validate that `actual` matches `expected`. Fast-path is `SharedStorage::ptr_eq`;
 /// structural fallback compares the column-name lists. Any divergence

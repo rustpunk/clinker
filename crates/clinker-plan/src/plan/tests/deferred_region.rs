@@ -1692,6 +1692,7 @@ nodes:
     input: body_b
     config:
       cxl: |
+        emit dept = "local"
         emit total = total
   - type: sink
     name: out_b
@@ -1782,7 +1783,7 @@ nodes:
         canonical_body_id,
         "out",
         &analysis,
-        &plan.graph,
+        (&plan.graph, &plan.indices_to_build),
         &artifacts,
         &mut memo,
         &mut active,
@@ -1825,7 +1826,7 @@ nodes:
         canonical_body_id,
         "out",
         &single_analysis,
-        &plan.graph,
+        (&plan.graph, &plan.indices_to_build),
         &artifacts,
         &mut memo2,
         &mut active2,
@@ -1988,4 +1989,87 @@ nodes:
         "buffer_schema must follow producer-emit order; got {:?}, expected subsequence {:?}",
         region.buffer_schema, expected_subseq
     );
+}
+
+#[test]
+fn continuation_preserves_window_only_columns_in_the_callers_scope() {
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path().join("pipelines");
+    std::fs::create_dir(&dir).unwrap();
+    let schema = "[{ name: id, type: int }, { name: g, type: string }, { name: x, type: int }]";
+    let body = |output: &str, nodes: &str| {
+        format!(
+            "_compose:\n  name: part\n  inputs: {{ rows: {{ schema: {schema} }} }}\n  outputs: {{ out: {output} }}\n  config_schema: {{}}\nnodes:\n{nodes}"
+        )
+    };
+    let sums = r#"- type: aggregate
+  name: sums
+  input: rows
+  config:
+    group_by: [g]
+    cxl: |
+      emit g = g
+      emit most = max(id)
+      emit unused = max(x)
+      emit bucket = min(x)
+"#;
+    std::fs::write(dir.join("inner.comp.yaml"), body("sums", sums)).unwrap();
+    let inner = "- { type: composition, name: inner, use: ./inner.comp.yaml, input: rows, inputs: { rows: rows } }\n";
+    let window = |input: &str| {
+        format!(
+            r#"- type: transform
+  name: ranked
+  input: {input}
+  config:
+    analytic_window: {{ group_by: [bucket], sort_by: [{{ field: most }}] }}
+    cxl: |
+      emit label = g
+      emit ordinal = $window.row_number()
+"#
+        )
+    };
+    // The same index number belongs to a different table inside a body.
+    for in_body in [false, true] {
+        let (outer, after, sink) = if in_body {
+            (
+                body("ranked", &format!("{inner}{}", window("inner"))),
+                String::new(),
+                "call",
+            )
+        } else {
+            (body("inner", inner), window("call"), "ranked")
+        };
+        std::fs::write(dir.join("outer.comp.yaml"), outer).unwrap();
+        let yaml = format!(
+            r#"pipeline: {{ name: demand }}
+error_handling: {{ strategy: continue }}
+nodes:
+- type: source
+  name: rows
+  config: {{ name: rows, path: rows.csv, type: csv, correlation_key: id, schema: {schema} }}
+- {{ type: composition, name: call, use: ./outer.comp.yaml, input: rows, inputs: {{ rows: rows }} }}
+{after}- type: sink
+  name: out
+  input: {sink}
+  config: {{ name: out, type: csv, path: out.csv, mapping: [label, ordinal], include_unmapped: false }}
+"#
+        );
+        let compiled = compile_with_dir_full(&yaml, workspace.path());
+        let outer = compiled.body_of(body_id_for(&compiled, "call")).unwrap();
+        let inner = compiled
+            .body_of(nested_body_id_for(outer, "inner"))
+            .unwrap();
+        let idx = body_node_idx_for(inner, "sums");
+        let columns = &inner.deferred_regions[&idx].buffer_schema;
+        let visible: Vec<_> = columns
+            .iter()
+            .filter(|c| !c.starts_with('$'))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            visible,
+            ["g", "most", "bucket"],
+            "in_body={in_body}: {columns:?}"
+        );
+    }
 }

@@ -311,7 +311,7 @@ pub(crate) fn detect_deferred_regions(
                     *body_id,
                     port_name.as_str(),
                     &analysis,
-                    graph,
+                    (graph, indices_to_build),
                     artifacts,
                     &mut continuation_memo,
                     &mut continuation_active,
@@ -724,16 +724,11 @@ fn pass_b_column_prune(
     // rows, and the arena projection requires every `arena_fields`
     // entry to be present in the buffer schema.
     for &m in members {
-        if let PlanNode::Transform {
-            window_index: Some(wi),
-            ..
-        } = &graph[m]
-            && let Some(spec) = indices_to_build.get(*wi)
-        {
-            let entry = consumed.entry(m).or_default();
-            for f in &spec.arena_fields {
-                entry.insert(f.clone());
-            }
+        if let Some(fields) = window_fields(&graph[m], indices_to_build) {
+            consumed
+                .entry(m)
+                .or_default()
+                .extend(fields.iter().cloned());
         }
     }
 
@@ -831,21 +826,10 @@ fn pass_b_body(
             .graph
             .neighbors_directed(m, Direction::Outgoing)
             .any(|s| members.contains(&s));
-        let mut seed: HashSet<String> = HashSet::new();
-        if let PlanNode::Transform {
-            window_index: Some(wi),
-            ..
-        } = &body.graph[m]
-            && let Some(spec) = body_indices.get(*wi)
-        {
-            for f in &spec.arena_fields {
-                seed.insert(f.clone());
-            }
-        }
-        if has_member_successor && seed.is_empty() {
+        if has_member_successor && window_fields(&body.graph[m], body_indices).is_none() {
             continue;
         }
-        seed_from_node(&body.graph[m], &mut seed);
+        let seed = seed_from_node(&body.graph[m], body_indices);
         // Merge into the entry rather than overwrite — when `m` is
         // also an output-port node, the cross-scope seed populated
         // above must survive the body-internal seed. Plain `insert`
@@ -1024,10 +1008,27 @@ fn propagate_through_node_for_body(node: &PlanNode, set: &mut HashSet<String>) {
     }
 }
 
-/// Seed a node's own consumed-column set. Used by body Pass B to seed every
-/// leaf member, and for the steps behind a composition call.
-fn seed_from_node(node: &PlanNode, set: &mut HashSet<String>) {
-    propagate_through_node_for_body(node, set);
+/// Window slots are local to the graph that owns the Transform.
+fn window_fields<'a>(node: &PlanNode, indices: &'a [IndexSpec]) -> Option<&'a [String]> {
+    let PlanNode::Transform {
+        window_index: Some(index),
+        ..
+    } = node
+    else {
+        return None;
+    };
+    indices.get(*index).map(|spec| spec.arena_fields.as_slice())
+}
+
+/// Start with this member alone. Applying a Transform's write set to the
+/// union would erase reads made by other members or other calls.
+fn seed_from_node(node: &PlanNode, indices: &[IndexSpec]) -> HashSet<String> {
+    let mut seed = HashSet::new();
+    propagate_through_node_for_body(node, &mut seed);
+    if let Some(fields) = window_fields(node, indices) {
+        seed.extend(fields.iter().cloned());
+    }
+    seed
 }
 
 /// Union of column reads demanded by every parent operator that
@@ -1037,7 +1038,7 @@ fn seed_from_node(node: &PlanNode, set: &mut HashSet<String>) {
 /// boundaries; memoizes per `(body, port)` so deeply nested chains
 /// converge in O(call-graph edges).
 ///
-/// `parent_graph` is the top-level DAG (used for call sites whose
+/// `parent` pairs the top-level graph with its index table (used for call sites whose
 /// `scope == None`); per-body graphs are reached through
 /// `artifacts.body_of(scope)` for `scope == Some(_)` call sites.
 ///
@@ -1056,7 +1057,7 @@ pub(crate) fn continuation_support(
     body: CompositionBodyId,
     port: &str,
     analysis: &DeferredRegionAnalysis,
-    parent_graph: &DiGraph<PlanNode, PlanEdge>,
+    parent: (&DiGraph<PlanNode, PlanEdge>, &[IndexSpec]),
     artifacts: &CompileArtifacts,
     memo: &mut HashMap<(CompositionBodyId, String), HashSet<String>>,
     active: &mut HashSet<(CompositionBodyId, String)>,
@@ -1094,10 +1095,10 @@ pub(crate) fn continuation_support(
         // Resolve the graph that contains this call site's continuation
         // members. `scope=None` lives in the parent DAG; `scope=Some(s)`
         // lives in the outer body's mini-DAG.
-        let containing_graph: &DiGraph<PlanNode, PlanEdge> = match call_site.scope {
-            None => parent_graph,
+        let (containing_graph, indices) = match call_site.scope {
+            None => parent,
             Some(s) => match artifacts.body_of(s) {
-                Some(b) => &b.graph,
+                Some(b) => (&b.graph, b.body_indices_to_build.as_slice()),
                 None => continue,
             },
         };
@@ -1114,7 +1115,7 @@ pub(crate) fn continuation_support(
                                 *inner,
                                 &inner_port,
                                 analysis,
-                                parent_graph,
+                                parent,
                                 artifacts,
                                 memo,
                                 active,
@@ -1123,7 +1124,7 @@ pub(crate) fn continuation_support(
                         }
                     }
                 } else {
-                    seed_from_node(member_node, &mut acc);
+                    acc.extend(seed_from_node(member_node, indices));
                 }
             }
             // A Sink reads the columns that pass through those steps, or
@@ -1153,7 +1154,7 @@ pub(crate) fn continuation_support(
                             s,
                             outer_port.as_str(),
                             analysis,
-                            parent_graph,
+                            parent,
                             artifacts,
                             memo,
                             active,
