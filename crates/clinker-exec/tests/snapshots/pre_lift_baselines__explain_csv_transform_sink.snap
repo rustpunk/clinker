@@ -59,7 +59,7 @@ Transform 'tier_flag': (types inferred at compile time)
 
 === Memory Budget ===
 
-Memory limit: default
+Memory limit: 512M (536870912 bytes) [default]
 Worker threads: 4
 
 === DAG Topology ===

@@ -92,7 +92,7 @@ Row counts:
 
 === Memory Budget ===
 
-Memory limit: default
+Memory limit: 64K (65536 bytes) [pipeline.memory.limit]
 Worker threads: 4
 
 === DAG Topology ===
