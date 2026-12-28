@@ -99,10 +99,9 @@ fn construction_budget_checks_limits_before_committing_growth() {
 /// Parse → resolve → typecheck a CXL program against the given input
 /// field names, attaching the source text so error spans render with the
 /// program source through the compiled evaluator. Returns `None` when the
-/// program fails to parse, resolve, or typecheck — the proptest uses this
-/// to discard generated programs that are not well-typed CXL (e.g. a field
-/// used as both numeric and string), since the evaluator is not defined on
-/// them.
+/// program fails to parse, resolve, or typecheck — used by the hand-written
+/// corpus fail-closed check and to assert that type-directed proptests
+/// produce well-typed CXL programs with zero global rejects.
 fn try_type_program(src: &str, fields: &[&str]) -> Option<TypedProgram> {
     let parsed = Parser::parse(src);
     if !parsed.errors.is_empty() {
@@ -3200,7 +3199,7 @@ enum GenExpr {
     BoolLit(bool),
     NullLit,
     StrLit(String),
-    Field(&'static str),
+    Field(ExprType, usize),
     /// A reference to an earlier `let v<i>` binding, rendered as the bare
     /// identifier `v<i>`. Only the statement-sequence proptest emits this,
     /// and only for an index already bound earlier in the same program, so
@@ -3225,95 +3224,304 @@ enum GenExpr {
 }
 
 impl GenExpr {
-    /// Render to CXL source text. Every binary/unary form is fully
-    /// parenthesized so the generated precedence is unambiguous and the
-    /// parser reconstructs exactly the generated tree.
-    fn render(&self) -> String {
+    /// Render to CXL source text under `env` (`[a, b, c]` types). Every
+    /// binary/unary form is fully parenthesized so the generated precedence
+    /// is unambiguous and the parser reconstructs exactly the generated tree.
+    fn render(&self, env: [ExprType; 3]) -> String {
         match self {
             GenExpr::IntLit(n) => n.to_string(),
             GenExpr::BoolLit(b) => b.to_string(),
             GenExpr::NullLit => "null".to_string(),
             GenExpr::StrLit(s) => format!("\"{s}\""),
-            GenExpr::Field(name) => name.to_string(),
+            GenExpr::Field(ty, idx) => {
+                let matching: Vec<&str> = [("a", env[0]), ("b", env[1]), ("c", env[2])]
+                    .into_iter()
+                    .filter(|(_, field_ty)| field_ty == ty)
+                    .map(|(name, _)| name)
+                    .collect();
+                if matching.is_empty() {
+                    match ty {
+                        ExprType::Int => ((*idx as i64 % 200) - 100).to_string(),
+                        ExprType::Bool => (idx % 2 == 0).to_string(),
+                        ExprType::String => format!("\"k{idx}\""),
+                    }
+                } else {
+                    matching[idx % matching.len()].to_string()
+                }
+            }
             GenExpr::LetVar(i) => format!("v{i}"),
-            GenExpr::Binary(op, l, r) => format!("({} {} {})", l.render(), op, r.render()),
-            GenExpr::Not(e) => format!("(not {})", e.render()),
-            GenExpr::Neg(e) => format!("(-{})", e.render()),
-            GenExpr::Coalesce(l, r) => format!("({} ?? {})", l.render(), r.render()),
+            GenExpr::Binary(op, l, r) => format!("({} {} {})", l.render(env), op, r.render(env)),
+            GenExpr::Not(e) => format!("(not {})", e.render(env)),
+            GenExpr::Neg(e) => format!("(-{})", e.render(env)),
+            GenExpr::Coalesce(l, r) => format!("({} ?? {})", l.render(env), r.render(env)),
             GenExpr::If(c, t, e) => {
                 format!(
                     "(if {} then {} else {})",
-                    c.render(),
-                    t.render(),
-                    e.render()
+                    c.render(env),
+                    t.render(env),
+                    e.render(env)
                 )
             }
-            GenExpr::Method(name, recv) => format!("({}).{}()", recv.render(), name),
+            GenExpr::Method(name, recv) => format!("({}).{}()", recv.render(env), name),
             GenExpr::Catch(recv, default) => {
-                format!("({}).catch({})", recv.render(), default.render())
+                format!("({}).catch({})", recv.render(env), default.render(env))
             }
         }
     }
 }
 
-/// Leaf generator: literals (with nulls and strings) and the three input
-/// field refs `a` / `b` / `c`.
-fn leaf_strategy() -> impl Strategy<Value = GenExpr> {
+/// Static type assigned to a generated expression or input field so the
+/// proptest generator produces well-typed CXL programs by construction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ExprType {
+    Int,
+    Bool,
+    String,
+}
+
+fn expr_type_strategy() -> impl Strategy<Value = ExprType> {
     prop_oneof![
-        (-1000i64..1000).prop_map(GenExpr::IntLit),
-        any::<bool>().prop_map(GenExpr::BoolLit),
-        Just(GenExpr::NullLit),
-        "[a-z]{0,4}".prop_map(GenExpr::StrLit),
-        Just(GenExpr::Field("a")),
-        Just(GenExpr::Field("b")),
-        Just(GenExpr::Field("c")),
+        Just(ExprType::Int),
+        Just(ExprType::Bool),
+        Just(ExprType::String),
     ]
 }
 
-/// Recursive expression generator with real nesting: up to 4 levels
-/// deep, branching into binary / unary / coalesce / if forms over the
-/// full operator set the scalar core supports.
-fn expr_strategy() -> impl Strategy<Value = GenExpr> {
-    leaf_strategy().prop_recursive(4, 48, 4, |inner| {
-        prop_oneof![
-            (
-                prop_oneof![
-                    Just("+"),
-                    Just("-"),
-                    Just("*"),
-                    Just("/"),
-                    Just("%"),
-                    Just("=="),
-                    Just("!="),
-                    Just(">"),
-                    Just("<"),
-                    Just(">="),
-                    Just("<="),
-                    Just("and"),
-                    Just("or"),
-                ],
-                inner.clone(),
-                inner.clone(),
-            )
-                .prop_map(|(op, l, r)| GenExpr::Binary(op, Box::new(l), Box::new(r))),
-            inner.clone().prop_map(|e| GenExpr::Not(Box::new(e))),
-            inner.clone().prop_map(|e| GenExpr::Neg(Box::new(e))),
-            (inner.clone(), inner.clone())
-                .prop_map(|(l, r)| GenExpr::Coalesce(Box::new(l), Box::new(r))),
-            (inner.clone(), inner.clone(), inner.clone()).prop_map(|(c, t, e)| GenExpr::If(
-                Box::new(c),
-                Box::new(t),
-                Box::new(e)
-            )),
-            (
-                prop_oneof![Just("to_string"), Just("is_null"), Just("type_of")],
-                inner.clone(),
-            )
-                .prop_map(|(name, recv)| GenExpr::Method(name, Box::new(recv))),
-            (inner.clone(), inner.clone())
-                .prop_map(|(recv, default)| GenExpr::Catch(Box::new(recv), Box::new(default))),
+fn field_env_strategy() -> impl Strategy<Value = [ExprType; 3]> {
+    (
+        expr_type_strategy(),
+        expr_type_strategy(),
+        expr_type_strategy(),
+    )
+        .prop_map(|(a, b, c)| [a, b, c])
+}
+
+/// Leaf generator constrained to `ty` (plus `null` when `allow_null` is
+/// true) and symbolic field references resolved later against `env`.
+fn leaf_strategy_for(ty: ExprType, allow_null: bool) -> BoxedStrategy<GenExpr> {
+    let field_strat = (0usize..6).prop_map(move |idx| GenExpr::Field(ty, idx));
+    match (ty, allow_null) {
+        (ExprType::Int, true) => prop_oneof![
+            (-1000i64..1000).prop_map(GenExpr::IntLit),
+            Just(GenExpr::NullLit),
+            field_strat,
         ]
-    })
+        .boxed(),
+        (ExprType::Int, false) => {
+            prop_oneof![(-1000i64..1000).prop_map(GenExpr::IntLit), field_strat].boxed()
+        }
+        (ExprType::Bool, true) => prop_oneof![
+            any::<bool>().prop_map(GenExpr::BoolLit),
+            Just(GenExpr::NullLit),
+            field_strat,
+        ]
+        .boxed(),
+        (ExprType::Bool, false) => {
+            prop_oneof![any::<bool>().prop_map(GenExpr::BoolLit), field_strat].boxed()
+        }
+        (ExprType::String, true) => prop_oneof![
+            "[a-z]{0,4}".prop_map(GenExpr::StrLit),
+            Just(GenExpr::NullLit),
+            field_strat,
+        ]
+        .boxed(),
+        (ExprType::String, false) => {
+            prop_oneof![("[a-z]{0,4}").prop_map(GenExpr::StrLit), field_strat].boxed()
+        }
+    }
+}
+
+/// Type-directed recursive expression generator up to `depth` levels,
+/// memoized across `(ty, allow_null, allow_cmp, depth)` so strategy
+/// construction builds at most 60 nodes once with zero per-sample
+/// `prop_flat_map` allocations.
+fn expr_strategy_memo(
+    ty: ExprType,
+    allow_null: bool,
+    allow_cmp: bool,
+    depth: u32,
+    memo: &mut HashMap<(ExprType, bool, bool, u32), BoxedStrategy<GenExpr>>,
+) -> BoxedStrategy<GenExpr> {
+    let key = (ty, allow_null, allow_cmp, depth);
+    if let Some(cached) = memo.get(&key) {
+        return cached.clone();
+    }
+
+    let leaf = leaf_strategy_for(ty, allow_null);
+    if depth == 0 {
+        memo.insert(key, leaf.clone());
+        return leaf;
+    }
+
+    let next = depth - 1;
+    let bool_cond = expr_strategy_memo(ExprType::Bool, true, true, next, memo);
+    let same_t = expr_strategy_memo(ty, allow_null, true, next, memo);
+    let same_e = expr_strategy_memo(ty, allow_null, true, next, memo);
+
+    let recv_any_null = proptest::strategy::Union::new(vec![
+        expr_strategy_memo(ExprType::Int, true, true, next, memo),
+        expr_strategy_memo(ExprType::Bool, true, true, next, memo),
+        expr_strategy_memo(ExprType::String, true, true, next, memo),
+    ])
+    .boxed();
+
+    let mut weighted: Vec<(u32, BoxedStrategy<GenExpr>)> = vec![
+        (5, leaf),
+        (
+            1,
+            (bool_cond, same_t, same_e.clone())
+                .prop_map(|(c, t, e)| GenExpr::If(Box::new(c), Box::new(t), Box::new(e)))
+                .boxed(),
+        ),
+        (
+            1,
+            (recv_any_null.clone(), same_e)
+                .prop_map(|(recv, default)| GenExpr::Catch(Box::new(recv), Box::new(default)))
+                .boxed(),
+        ),
+    ];
+
+    if allow_null {
+        let lhs = expr_strategy_memo(ty, true, true, next, memo);
+        let rhs = expr_strategy_memo(ty, true, true, next, memo);
+        weighted.push((
+            1,
+            (lhs, rhs)
+                .prop_map(|(l, r)| GenExpr::Coalesce(Box::new(l), Box::new(r)))
+                .boxed(),
+        ));
+    }
+
+    match ty {
+        ExprType::Int => {
+            let sub = expr_strategy_memo(ExprType::Int, allow_null, true, next, memo);
+            weighted.push((
+                1,
+                sub.clone().prop_map(|e| GenExpr::Neg(Box::new(e))).boxed(),
+            ));
+            weighted.push((
+                2,
+                (
+                    prop_oneof![Just("+"), Just("-"), Just("*"), Just("/"), Just("%")],
+                    sub.clone(),
+                    sub,
+                )
+                    .prop_map(|(op, l, r)| GenExpr::Binary(op, Box::new(l), Box::new(r)))
+                    .boxed(),
+            ));
+        }
+        ExprType::Bool => {
+            let sub = expr_strategy_memo(ExprType::Bool, allow_null, true, next, memo);
+            weighted.push((
+                1,
+                sub.clone().prop_map(|e| GenExpr::Not(Box::new(e))).boxed(),
+            ));
+            weighted.push((
+                1,
+                (prop_oneof![Just("and"), Just("or")], sub.clone(), sub)
+                    .prop_map(|(op, l, r)| GenExpr::Binary(op, Box::new(l), Box::new(r)))
+                    .boxed(),
+            ));
+            if allow_cmp {
+                // `==` / `!=` always typecheck as non-nullable `Bool`, even when operands are nullable.
+                // Disallow comparison ASTs as direct `lhs` because CXL comparisons are non-chainable.
+                let eq_pairs = proptest::strategy::Union::new(vec![
+                    (
+                        expr_strategy_memo(ExprType::Int, true, false, next, memo),
+                        expr_strategy_memo(ExprType::Int, true, true, next, memo),
+                    )
+                        .boxed(),
+                    (
+                        expr_strategy_memo(ExprType::Bool, true, false, next, memo),
+                        expr_strategy_memo(ExprType::Bool, true, true, next, memo),
+                    )
+                        .boxed(),
+                    (
+                        expr_strategy_memo(ExprType::String, true, false, next, memo),
+                        expr_strategy_memo(ExprType::String, true, true, next, memo),
+                    )
+                        .boxed(),
+                ]);
+                weighted.push((
+                    1,
+                    (prop_oneof![Just("=="), Just("!=")], eq_pairs)
+                        .prop_map(|(op, (l, r))| GenExpr::Binary(op, Box::new(l), Box::new(r)))
+                        .boxed(),
+                ));
+                // Ordering comparisons propagate nullability, so require non-null operands when `allow_null` is false.
+                let ord_pairs = proptest::strategy::Union::new(vec![
+                    (
+                        expr_strategy_memo(ExprType::Int, allow_null, false, next, memo),
+                        expr_strategy_memo(ExprType::Int, allow_null, true, next, memo),
+                    )
+                        .boxed(),
+                    (
+                        expr_strategy_memo(ExprType::Bool, allow_null, false, next, memo),
+                        expr_strategy_memo(ExprType::Bool, allow_null, true, next, memo),
+                    )
+                        .boxed(),
+                    (
+                        expr_strategy_memo(ExprType::String, allow_null, false, next, memo),
+                        expr_strategy_memo(ExprType::String, allow_null, true, next, memo),
+                    )
+                        .boxed(),
+                ]);
+                weighted.push((
+                    1,
+                    (
+                        prop_oneof![Just(">"), Just("<"), Just(">="), Just("<=")],
+                        ord_pairs,
+                    )
+                        .prop_map(|(op, (l, r))| GenExpr::Binary(op, Box::new(l), Box::new(r)))
+                        .boxed(),
+                ));
+            }
+            // `.is_null()` always returns non-nullable `Bool`.
+            weighted.push((
+                1,
+                recv_any_null
+                    .prop_map(|recv| GenExpr::Method("is_null", Box::new(recv)))
+                    .boxed(),
+            ));
+        }
+        ExprType::String => {
+            let recv_to_string = if allow_null {
+                recv_any_null.clone()
+            } else {
+                proptest::strategy::Union::new(vec![
+                    expr_strategy_memo(ExprType::Int, false, true, next, memo),
+                    expr_strategy_memo(ExprType::Bool, false, true, next, memo),
+                    expr_strategy_memo(ExprType::String, false, true, next, memo),
+                ])
+                .boxed()
+            };
+            weighted.push((
+                1,
+                recv_to_string
+                    .prop_map(|recv| GenExpr::Method("to_string", Box::new(recv)))
+                    .boxed(),
+            ));
+            weighted.push((
+                1,
+                recv_any_null
+                    .prop_map(|recv| GenExpr::Method("type_of", Box::new(recv)))
+                    .boxed(),
+            ));
+        }
+    }
+
+    let strat = proptest::strategy::Union::new_weighted(weighted).boxed();
+    memo.insert(key, strat.clone());
+    strat
+}
+
+fn expr_strategy() -> impl Strategy<Value = GenExpr> {
+    let mut memo = HashMap::new();
+    proptest::strategy::Union::new(vec![
+        expr_strategy_memo(ExprType::Int, true, true, 4, &mut memo),
+        expr_strategy_memo(ExprType::Bool, true, true, 4, &mut memo),
+        expr_strategy_memo(ExprType::String, true, true, 4, &mut memo),
+    ])
 }
 
 /// Random input values for the `a` / `b` / `c` fields, spanning every
@@ -3330,6 +3538,8 @@ fn value_strategy() -> impl Strategy<Value = Value> {
 }
 
 proptest! {
+    // Type-directed generation holds reject rate at 0/2000 against proptest's
+    // default 1024 global-reject ceiling, so all 2000 cases execute.
     #![proptest_config(ProptestConfig::with_cases(2000))]
 
     /// For any generated scalar-core expression and any random a/b/c
@@ -3341,19 +3551,15 @@ proptest! {
     /// across runs, or depends on `HashMap` iteration order fails here.
     #[test]
     fn compiled_eval_is_deterministic(
+        env in field_env_strategy(),
         expr in expr_strategy(),
         a in value_strategy(),
         b in value_strategy(),
         c in value_strategy(),
     ) {
-        let src = format!("emit out = {}", expr.render());
-        // Discard programs that are not well-typed CXL (e.g. a field used
-        // as both numeric and string): the evaluator is not defined on
-        // them, so they are out of scope.
-        let typed_a = match try_type_program(&src, &["a", "b", "c"]) {
-            Some(t) => t,
-            None => return Err(TestCaseError::reject("not well-typed")),
-        };
+        let src = format!("emit out = {}", expr.render(env));
+        let typed_a = try_type_program(&src, &["a", "b", "c"])
+            .unwrap_or_else(|| panic!("generated expression must be well-typed:\n{src}"));
         let typed_b = try_type_program(&src, &["a", "b", "c"]).expect("second type-check agrees");
         let record = HashMap::from([
             ("a".to_string(), a),
@@ -3409,18 +3615,42 @@ enum GenStmt {
 }
 
 impl GenStmt {
-    fn render(&self) -> String {
+    fn render(&self, env: [ExprType; 3]) -> String {
         match self {
-            GenStmt::Let(i, e) => format!("let v{i} = {}", e.render()),
-            GenStmt::EmitField(i, e) => format!("emit out{i} = {}", e.render()),
-            GenStmt::EmitRecord(i, e) => format!("emit $record.r{i} = {}", e.render()),
-            GenStmt::EmitPipeline(i, e) => format!("emit $pipeline.p{i} = {}", e.render()),
-            GenStmt::EmitSource(i, e) => format!("emit $source.s{i} = {}", e.render()),
+            GenStmt::Let(i, e) => format!("let v{i} = {}", e.render(env)),
+            GenStmt::EmitField(i, e) => format!("emit out{i} = {}", e.render(env)),
+            GenStmt::EmitRecord(i, e) => format!("emit $record.r{i} = {}", e.render(env)),
+            GenStmt::EmitPipeline(i, e) => format!("emit $pipeline.p{i} = {}", e.render(env)),
+            GenStmt::EmitSource(i, e) => format!("emit $source.s{i} = {}", e.render(env)),
         }
     }
 }
 
+/// Generates an optional leading `filter` predicate (non-null `Bool`) and
+/// 1..6 statements (`let` / `emit`) using the memoized type-directed
+/// generator, with zero per-sample `prop_flat_map` allocations.
+fn statement_seq_strategy() -> impl Strategy<Value = (Option<GenExpr>, Vec<(usize, GenExpr, bool)>)>
+{
+    let mut memo = HashMap::new();
+    let filter_strat = proptest::option::of(expr_strategy_memo(
+        ExprType::Bool,
+        false,
+        true,
+        4,
+        &mut memo,
+    ));
+    let stmt_expr_strat = proptest::strategy::Union::new(vec![
+        expr_strategy_memo(ExprType::Int, true, true, 4, &mut memo),
+        expr_strategy_memo(ExprType::Bool, true, true, 4, &mut memo),
+        expr_strategy_memo(ExprType::String, true, true, 4, &mut memo),
+    ]);
+    let stmts_strat = proptest::collection::vec((0usize..5, stmt_expr_strat, any::<bool>()), 1..6);
+    (filter_strat, stmts_strat)
+}
+
 proptest! {
+    // Type-directed generation holds reject rate at 0/2000 against proptest's
+    // default 1024 global-reject ceiling, so all 2000 cases execute.
     #![proptest_config(ProptestConfig::with_cases(2000))]
 
     /// For any generated statement *sequence* — an optional leading
@@ -3433,21 +3663,19 @@ proptest! {
     /// accumulate, and the filter short-circuit) under fuzz.
     #[test]
     fn compiled_statement_seq_is_deterministic(
-        leading_filter in proptest::option::of(expr_strategy()),
+        env in field_env_strategy(),
         // Each statement carries its own independent expr (kind, rhs,
         // ref_earlier_let) so the fuzz varies the RHS across the sequence
-        // rather than reusing one shared filler for every statement.
-        stmts in proptest::collection::vec(
-            (0usize..5, expr_strategy(), any::<bool>()),
-            1..6,
-        ),
+        // rather than reusing one shared filler for every statement, while
+        // sharing one consistent per-field type assignment with `filter`.
+        (leading_filter, stmts) in statement_seq_strategy(),
         a in value_strategy(),
         b in value_strategy(),
         c in value_strategy(),
     ) {
         let mut lines: Vec<String> = Vec::new();
         if let Some(f) = &leading_filter {
-            lines.push(format!("filter {}", f.render()));
+            lines.push(format!("filter {}", f.render(env)));
         }
         // Track which `let v<i>` indices are in scope so an emit RHS can
         // reference an earlier binding — exercising env-read after env-write
@@ -3475,7 +3703,7 @@ proptest! {
                 3 => GenStmt::EmitPipeline(i, rhs),
                 _ => GenStmt::EmitSource(i, rhs),
             };
-            lines.push(stmt.render());
+            lines.push(stmt.render(env));
         }
         // Ensure at least one field emit so a non-skipped program produces
         // an observable output channel (otherwise every emit could route
@@ -3483,10 +3711,8 @@ proptest! {
         lines.push("emit final = a".to_string());
         let src = lines.join("\n");
 
-        let typed_a = match try_type_program(&src, &["a", "b", "c"]) {
-            Some(t) => t,
-            None => return Err(TestCaseError::reject("not well-typed")),
-        };
+        let typed_a = try_type_program(&src, &["a", "b", "c"])
+            .unwrap_or_else(|| panic!("generated statement sequence must be well-typed:\n{src}"));
         let typed_b = try_type_program(&src, &["a", "b", "c"]).expect("second type-check agrees");
         let record = HashMap::from([
             ("a".to_string(), a),
