@@ -345,24 +345,58 @@ impl<'src> Lexer<'src> {
                 }
                 let escaped = self.source[self.pos];
                 match escaped {
-                    b'\'' => content.push('\''),
-                    b'"' => content.push('"'),
-                    b'\\' => content.push('\\'),
-                    b'n' => content.push('\n'),
-                    b't' => content.push('\t'),
-                    b'r' => content.push('\r'),
-                    _ => {
+                    b'\'' => {
+                        content.push('\'');
+                        self.pos += 1;
+                    }
+                    b'"' => {
+                        content.push('"');
+                        self.pos += 1;
+                    }
+                    b'\\' => {
                         content.push('\\');
-                        content.push(escaped as char);
+                        self.pos += 1;
+                    }
+                    b'n' => {
+                        content.push('\n');
+                        self.pos += 1;
+                    }
+                    b't' => {
+                        content.push('\t');
+                        self.pos += 1;
+                    }
+                    b'r' => {
+                        content.push('\r');
+                        self.pos += 1;
+                    }
+                    _ => {
+                        // `self.source` comes from `&str` and `\` is ASCII, so `self.pos` sits on
+                        // a UTF-8 char boundary; decode the full scalar instead of one byte.
+                        let rest = std::str::from_utf8(&self.source[self.pos..])
+                            .expect("lexer source is valid UTF-8");
+                        let next_ch = rest.chars().next().expect("bounds checked above");
+                        content.push('\\');
+                        content.push(next_ch);
+                        self.pos += next_ch.len_utf8();
                     }
                 }
-                self.pos += 1;
             } else if ch == b'\n' || ch == b'\r' {
                 // Unterminated — newline before closing quote
                 return (Token::Error, Span::new(start, self.pos));
             } else {
-                content.push(ch as char);
-                self.pos += 1;
+                // Delimiters (`quote`, `\`, `\n`, `\r`) are ASCII (< 0x80), so scanning to the
+                // next delimiter always stops on a UTF-8 char boundary.
+                let run_start = self.pos;
+                while self.pos < self.source.len() {
+                    let byte = self.source[self.pos];
+                    if byte == quote || byte == b'\\' || byte == b'\n' || byte == b'\r' {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                let run = std::str::from_utf8(&self.source[run_start..self.pos])
+                    .expect("lexer source is valid UTF-8");
+                content.push_str(run);
             }
         }
     }
@@ -648,6 +682,56 @@ mod tests {
     fn test_lex_string_single_quoted() {
         let tokens = Lexer::tokenize(r"'it\'s'");
         assert_eq!(tokens[0].0, Token::StringLit("it's".into()));
+    }
+
+    #[test]
+    fn test_lex_string_non_ascii_utf8() {
+        let cases = [
+            (r#""Zürich""#, "Zürich"),
+            (r#""é""#, "é"),
+            (r#"'Zürich'"#, "Zürich"),
+            (r#""日本""#, "日本"),
+            (r#""€""#, "€"),
+            (r#""🎉""#, "🎉"),
+            (
+                r#""Zürich\n\"日本\"\t€\r🎉\\""#,
+                "Zürich\n\"日本\"\t€\r🎉\\",
+            ),
+        ];
+
+        for (src, expected) in cases {
+            let tokens = Lexer::tokenize(src);
+            assert_eq!(
+                tokens.as_slice(),
+                &[
+                    (Token::StringLit(expected.into()), Span::new(0, src.len())),
+                    (Token::Eof, Span::new(src.len(), src.len())),
+                ],
+                "failed for source {src:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_lex_string_unknown_escape_preserves_non_ascii() {
+        let cases = [
+            (r#""\é""#, r"\é"),
+            (r#""\日本""#, r"\日本"),
+            (r#""\🎉""#, r"\🎉"),
+            (r#""\q""#, r"\q"),
+        ];
+
+        for (src, expected) in cases {
+            let tokens = Lexer::tokenize(src);
+            assert_eq!(
+                tokens.as_slice(),
+                &[
+                    (Token::StringLit(expected.into()), Span::new(0, src.len())),
+                    (Token::Eof, Span::new(src.len(), src.len())),
+                ],
+                "failed for source {src:?}"
+            );
+        }
     }
 
     #[test]
