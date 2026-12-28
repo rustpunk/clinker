@@ -1198,7 +1198,7 @@ pub struct StreamingAggregator<Op: AccumulatorOp> {
     /// `CompiledAggregate.bindings[]` order. Folded per record by the
     /// `dispatch_binding` hot loop.
     compiled_bindings: Vec<CompiledBindingArg>,
-    transform_name: String,
+    transform_name: Arc<str>,
     rows_seen: u64,
     boundary: crate::pipeline::streaming_merge::GroupBoundary,
     /// Output buffer — drained on every `add_record` call into the
@@ -1223,7 +1223,7 @@ impl StreamingAggregator<AddRaw> {
         compiled: Arc<CompiledAggregate>,
         evaluator: ProgramEvaluator,
         output_schema: SharedStorage<Schema>,
-        transform_name: impl Into<String>,
+        transform_name: impl Into<Arc<str>>,
         input_order: Vec<SortField>,
     ) -> Self {
         let group_by_indices = compiled.group_by_indices.clone();
@@ -1440,7 +1440,7 @@ impl StreamingAggregator<MergeState> {
         compiled: Arc<CompiledAggregate>,
         evaluator: ProgramEvaluator,
         output_schema: SharedStorage<Schema>,
-        transform_name: impl Into<String>,
+        transform_name: impl Into<Arc<str>>,
     ) -> Self {
         let group_by_indices = compiled.group_by_indices.clone();
         let group_by_fields = compiled.group_by_fields.clone();
@@ -1485,6 +1485,11 @@ impl<Op: AccumulatorOp> StreamingAggregator<Op> {
     /// bounded to {0, 1} — that bound IS the O(1) memory invariant.
     pub fn current_row_count(&self) -> usize {
         if self.boundary.is_group_open() { 1 } else { 0 }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn transform_name_arc_for_test(&self) -> &Arc<str> {
+        &self.transform_name
     }
 }
 
